@@ -5,6 +5,7 @@
 #include <chrono>
 #include <ctime>
 #include <cstdio>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <fcntl.h>
 
@@ -19,8 +20,15 @@ public:
         if (fd_ >= 0) { ::close(fd_); fd_ = -1; }
 
         fd_ = ::open(path.c_str(),
-                     O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC,
+                     O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NONBLOCK | O_NOCTTY,
                      0600);
+        if (fd_ >= 0) {
+            struct stat info{};
+            if (fstat(fd_, &info) != 0 || !S_ISREG(info.st_mode) || info.st_nlink > 1) {
+                ::close(fd_);
+                fd_ = -1;
+            }
+        }
         min_ = min;
         return fd_ >= 0;
     }

@@ -84,6 +84,25 @@ print('Domain Name: example.test')
     os.mkfifo(fifo)
     run('--subdomain', 'example.test', '--wordlist', str(fifo), code=2)
     run('--subdomain', 'example.test', '--wordlist', str(root), code=2)
+    incumbent_report = root / 'example.test_subdomains_checkpoint.json'
+    incumbent_report.write_bytes(b'first process report')
+    report_alias = root / 'report-link.json'
+    report_alias.symlink_to(incumbent_report)
+    for module in ('--dns', '--subdomain'):
+        for flag in ('--output', '--log-file'):
+            for path in (incumbent_report, report_alias):
+                result = run(module, 'other.test', flag, str(path), code=2)
+                assert 'conflicts with' in result.stderr
+                assert incumbent_report.read_bytes() == b'first process report'
+    hardlink_log = root / 'linked.log'
+    hardlink_log.hardlink_to(incumbent_report)
+    run('--dns', 'other.test', '--log-file', str(hardlink_log), code=1)
+    assert incumbent_report.read_bytes() == b'first process report'
+    for site, error in (('::1', 'site intelligence currently requires IPv4'),
+                        ('http://[::1]:8080/', 'site intelligence currently requires IPv4'),
+                        ('https://', 'invalid site hostname')):
+        report = json.loads(run('--site', site, '--quiet', '--output', '-', code=1).stdout)
+        assert report['status'] == 'failed' and report['errors'] == [error]
     assert not calls.exists(), 'informational/invalid commands invoked a network helper'
     result = run('--dns', 'example.test', '--output', '-')
     report = json.loads(result.stdout)
@@ -109,6 +128,16 @@ print('Domain Name: example.test')
     result = run('--whois', 'example.test')
     assert 'Domain Name' in result.stdout
     assert 'whois example.test' in calls.read_text()
+    run('--dns', 'example.test.', '--quiet', '--output', '-')
+    calls_before = len(calls.read_text().splitlines())
+    run('--whois', 'example.test.')
+    whois_calls = calls.read_text().splitlines()[calls_before:]
+    assert whois_calls == ['whois example.test'], whois_calls
+    for bad_target in (('--dns', '127.0.0.1.'), ('--whois', '127.0.0.1.'),
+                       ('--subdomain', 'example.test..'), ('--subdomain', '127.0.0.1.')):
+        before_bad = calls.read_text()
+        run(*bad_target, code=2)
+        assert calls.read_text() == before_bad, bad_target
     fed = subprocess.run([binary, '--whois', 'example.test'], cwd=root, env=environment,
                          input='UPSTREAM_INPUT', capture_output=True, text=True, timeout=20)
     assert fed.returncode == 0 and 'LEAKED_STDIN' not in fed.stdout
@@ -129,4 +158,16 @@ print('Domain Name: example.test')
     assert log.exists()
     for line in log.read_text().splitlines():
         json.loads(line)
+    alias = root / 'alias'
+    alias.symlink_to(root, target_is_directory=True)
+    calls_before_collision = calls.read_text()
+    new_whois_out = root / 'new_whois.json'
+    for log_arg in (str(new_whois_out), str(alias / 'new_whois.json')):
+        conflict = run('--whois', 'example.test', '-q', '--log-file', log_arg, '--output', str(new_whois_out), code=2)
+        assert 'conflicts with' in conflict.stderr and not new_whois_out.exists()
+    marked = root / 'marked_whois.json'
+    marked.write_text('KEEP_WHOIS\n')
+    marked_conflict = run('--whois', 'example.test', '-q', '--log-file', str(marked), '--output', str(marked), code=2)
+    assert 'conflicts with' in marked_conflict.stderr and marked.read_text() == 'KEEP_WHOIS\n'
+    assert calls.read_text() == calls_before_collision
 print(f'{checks} process checks passed (fake network helpers)')

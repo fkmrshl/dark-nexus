@@ -171,11 +171,12 @@ def main():
         assert timeout['timed_out'] and timeout['http_code'] == 200 and not timeout['success'], timeout
         assert timeout['headers_complete'] and not timeout['body_complete'], timeout
         assert timeout['elapsed_ms'] < 1800, timeout
-        deadline = run('deadline', '/hang')
+        fixture_host = f'http://bound.example.test:{server.server_port}'
+        deadline = run('deadline', url=fixture_host + '/hang', addresses=['127.0.0.1'])
         assert deadline['timed_out'] and not deadline['body_complete'] and not deadline['global_cancelled'], deadline
         assert deadline['elapsed_ms'] < 1000, deadline
         before = len(Handler.calls)
-        expired = run('pre-deadline', '/')
+        expired = run('pre-deadline', url=fixture_host + '/', addresses=['127.0.0.1'])
         assert expired['timed_out'] and not expired['global_cancelled'] and len(Handler.calls) == before, expired
         stalled = run('timeout', '/header-stall')
         assert stalled['http_code'] == 200 and stalled['timed_out'] and not stalled['headers_complete'], stalled
@@ -214,6 +215,16 @@ def main():
         proxy_env = {'NO_PROXY': '', 'no_proxy': '', 'http_proxy': origin, 'https_proxy': origin,
                      'HTTP_PROXY': origin, 'HTTPS_PROXY': origin, 'ALL_PROXY': origin, 'all_proxy': origin}
         before = len(Handler.calls)
+        for host in ('127.0.0.1', '[::ffff:127.0.0.1]'):
+            blocked = run('scoped-deadline', url=f'http://{host}:{server.server_port}/', extra_env=proxy_env)
+            assert not blocked['success'] and blocked['http_code'] == 0 and not blocked['primary_ip'], blocked
+            assert len(Handler.calls) == before, Handler.calls
+        pinned_deadline = run('pinned-deadline', url=f'http://{name}/', extra_env=proxy_env,
+                              addresses=['127.0.0.1'])
+        assert pinned_deadline['success'] and pinned_deadline['dns_pinned'], pinned_deadline
+        assert pinned_deadline['primary_ip'] == '127.0.0.1', pinned_deadline
+        assert Handler.hosts[-1] == name and len(Handler.calls) == before + 1, Handler.calls
+        before = len(Handler.calls)
         pinned = run('pinned-probe', url=name, extra_env=proxy_env, addresses=['127.0.0.2', '127.0.0.1'])
         assert pinned['success'] and pinned['dns_pinned'] and pinned['primary_ip'] == '127.0.0.1', pinned
         assert all(a['dns_pinned'] for a in pinned['attempts']), pinned
@@ -240,12 +251,73 @@ def main():
             try:
                 bound6 = run('pinned-probe', url='bound.example.test:' + str(ipv6.server_port), addresses=['::1'])
                 assert bound6['success'] and bound6['primary_ip'] == '::1' and bound6['dns_pinned'], bound6
+                before = len(Handler.calls)
+                blocked6 = run('scoped-deadline', url=f'http://[::1]:{ipv6.server_port}/', extra_env=proxy_env)
+                assert not blocked6['success'] and blocked6['http_code'] == 0 and not blocked6['primary_ip'], blocked6
+                assert len(Handler.calls) == before, Handler.calls
             finally:
                 ipv6.shutdown()
                 ipv6.server_close()
         title = run('title')['title']
         assert 'café' in title and '\ufffd' in title and '\x1b' not in title, title
         assert run('warnings')['count'] == 64
+
+        def fp(headers='', body='', cookies=None):
+            nonlocal checks
+            payload = {'headers': headers, 'body': body}
+            if cookies is not None:
+                payload['cookies'] = cookies
+            res = subprocess.run([fixture, 'fingerprints'], input=json.dumps(payload),
+                                 env=env, capture_output=True, text=True, timeout=8)
+            assert res.returncode == 0, res.stderr
+            checks += 1
+            return json.loads(res.stdout)
+
+        # WAF true positives
+        assert fp('HTTP/1.1 200 OK\r\nServer: cloudflare\r\nCF-RAY: 123-FRA\r\n')['waf_name'] == 'Cloudflare'
+        assert fp('HTTP/1.1 200 OK\r\nX-Akamai-Transformed: 9 - 0\r\nSet-Cookie: ak_bmsc=1; Path=/\r\n')['waf_name'] == 'Akamai'
+        assert fp('HTTP/1.1 200 OK\r\nX-Iinfo: 1-2-3\r\n')['waf_name'] == 'Imperva'
+        assert fp('HTTP/1.1 200 OK\r\nSet-Cookie: BIGipServerpool=1; Path=/\r\n')['waf_name'] == 'F5 BIG-IP'
+        assert fp('HTTP/1.1 200 OK\r\nX-Sucuri-ID: 123\r\n')['waf_name'] == 'Sucuri'
+        assert fp('HTTP/1.1 200 OK\r\nSet-Cookie: FORTIWAFSID=abc; Path=/\r\n')['waf_name'] == 'Fortinet'
+        assert fp('HTTP/1.1 403 Forbidden\r\nX-Amzn-Waf-Action: block\r\n')['waf_name'] == 'AWS WAF'
+
+        # WAF false-positive rejections
+        assert fp('HTTP/1.1 200 OK\r\nX-Fastly-Request-Id: abc\r\n')['waf_name'] == ''
+        assert fp('HTTP/1.1 200 OK\r\nContent-Security-Policy: script-src https://cdnjs.cloudflare.com\r\n')['waf_name'] == ''
+        cf_s3 = fp('HTTP/1.1 403 Forbidden\r\nX-Amz-Cf-Id: abc\r\nX-Amzn-RequestId: 123\r\n', '<Message>Access Denied</Message>')
+        assert cf_s3['waf_name'] == '' and 'AWS' in cf_s3['stack'] and 'AWS CloudFront' in cf_s3['stack'], cf_s3
+        varnish = fp('HTTP/1.1 200 OK\r\nX-Varnish: 12345\r\nVia: 1.1 varnish\r\n')
+        assert varnish['waf_name'] == '' and 'Varnish' in varnish['stack'], varnish
+        assert fp('HTTP/1.1 200 OK\r\nX-Check-Cacheable: YES\r\n')['waf_name'] == ''
+        assert fp('HTTP/1.1 200 OK\r\n', '<p>Discussion of ModSecurity, NOYB, FortiGate, DDoS-Guard and Access Denied.</p>')['waf_name'] == ''
+        proxy_final = fp('HTTP/1.1 200 Connection established\r\nServer: cloudflare\r\n\r\nHTTP/1.1 200 OK\r\nServer: nginx/1.25\r\n')
+        assert proxy_final['waf_name'] == '' and proxy_final['stack'] == ['nginx'], proxy_final
+
+        # Tech/stack true positives
+        php_laravel = fp('HTTP/1.1 200 OK\r\nServer:nginx/1.25\r\nX-Powered-By:PHP/8.3\r\nSet-Cookie: PHPSESSID=1; HttpOnly\r\nSet-Cookie: laravel_session=2\r\n')
+        assert php_laravel['language'] == 'PHP' and php_laravel['session_cookie'] == 'PHPSESSID', php_laravel
+        assert set(php_laravel['stack']) == {'Laravel', 'PHP', 'nginx'}, php_laravel
+        dj = fp('HTTP/1.1 200 OK\r\nSet-Cookie: csrftoken=abc; Path=/\r\n')
+        assert dj['language'] == 'Python' and 'Django' in dj['stack'], dj
+        wp = fp('HTTP/1.1 200 OK\r\n', '<meta name="generator" content="WordPress 6.5"><div id="__next"></div><script src="/jquery-3.7.1.min.js"></script>')
+        assert wp['cms'] == 'WordPress' and {'Next.js', 'jQuery'} <= set(wp['stack']), wp
+        drupal = fp('HTTP/1.1 200 OK\r\nX-Drupal-Cache: HIT\r\n', '<div data-drupal-selector="edit-1"></div>')
+        assert drupal['cms'] == 'Drupal', drupal
+        joomla = fp('HTTP/1.1 200 OK\r\n', '<script src="/media/jui/js/jquery.min.js"></script>')
+        assert joomla['cms'] == 'Joomla' and 'jQuery' in joomla['stack'], joomla
+        shopify = fp('HTTP/1.1 200 OK\r\nX-ShopId: 42\r\n')
+        assert shopify['cms'] == 'Shopify', shopify
+        magento = fp('HTTP/1.1 200 OK\r\nX-Magento-Vary: abc\r\n')
+        assert magento['cms'] == 'Magento', magento
+        bitrix = fp('HTTP/1.1 200 OK\r\n', '<script src="/bitrix/js/main/core.js"></script>')
+        assert bitrix['cms'] == 'Bitrix', bitrix
+
+        # Tech/stack false-positive rejections
+        cors_fp = fp('HTTP/1.1 200 OK\r\nAccess-Control-Allow-Headers: X-CSRFToken, X-Amz-Date, X-Goog-Api-Key\r\nLocation: /bike_rails\r\n')
+        assert cors_fp['language'] == '' and cors_fp['stack'] == [], cors_fp
+        prose_fp = fp('HTTP/1.1 200 OK\r\n', '<article>Migrating from Joomla, Drupal, Magento, Bitrix, jQuery, __next and ng-version.</article>')
+        assert prose_fp['cms'] == '' and prose_fp['stack'] == [], prose_fp
         openssl = shutil.which('openssl')
         assert openssl, 'openssl executable required for the TLS verification fixture'
         with tempfile.TemporaryDirectory(prefix='dark-nexus-http-tls-') as temporary:

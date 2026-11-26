@@ -1,5 +1,6 @@
 #pragma once
 
+#include "subdomain_profile.hpp"
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -23,7 +24,9 @@ struct Options {
     Family family = Family::Auto;
     int timing = 3, threads = 0, timeout_ms = 0, retries = -1;
     int banner_timeout_ms = 0;
-    int dns_concurrency = 0, dns_retries = 1, dns_timeout_ms = 500;
+    int dns_concurrency = 0;
+    int dns_retries = subdomain_profile::FAST_DNS_DEFAULTS.retries;
+    int dns_timeout_ms = subdomain_profile::FAST_DNS_DEFAULTS.timeout_ms;
     int js_workers = 4, js_budget_seconds = 30;
     std::vector<int> ports;
     std::set<int> exclude_ports;

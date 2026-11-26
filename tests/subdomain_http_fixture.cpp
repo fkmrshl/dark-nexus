@@ -39,7 +39,27 @@ int main(int argc, char** argv) {
         curl_global_cleanup();
         return 0;
     }
-    if (argc < 3 || (argc > 3 && command != "pinned-probe")) return 2;
+    if (command == "fingerprints") {
+        std::string payload((std::istreambuf_iterator<char>(std::cin)), std::istreambuf_iterator<char>());
+        const auto input = nlohmann::json::parse(payload);
+        const std::string headers = input.value("headers", std::string{});
+        const std::string body = input.value("body", std::string{});
+        const std::string cookies = input.contains("cookies") ? input.value("cookies", std::string{}) : headers;
+        const auto waf = detect_waf(headers, body, cookies);
+        const auto tech = detect_tech(headers, body, cookies);
+        std::cout << nlohmann::json({
+            {"waf_name", waf.name},
+            {"waf_confidence", waf.confidence},
+            {"language", tech.language},
+            {"cms", tech.cms},
+            {"session_cookie", tech.session_cookie},
+            {"stack", tech.stack},
+        }).dump() << '\n';
+        curl_global_cleanup();
+        return 0;
+    }
+    if (argc < 3 || (argc > 3 && command != "pinned-probe" && command != "pinned-deadline" &&
+        command != "deadline" && command != "pre-deadline")) return 2;
     std::vector<std::string> addresses;
     for (int i = 3; i < argc; ++i) addresses.emplace_back(argv[i]);
     if (command == "pre-cancel") g_cancel_token.cancelled = true;
@@ -49,7 +69,11 @@ int main(int argc, char** argv) {
     });
     const auto start = std::chrono::steady_clock::now();
     const auto response = command == "deadline" || command == "pre-deadline"
-        ? libcurl_get_deadline(argv[2], start + std::chrono::milliseconds(command == "deadline" ? 100 : -1))
+        ? libcurl_get_deadline(argv[2], start + std::chrono::milliseconds(command == "deadline" ? 100 : -1), addresses)
+        : command == "scoped-deadline"
+        ? libcurl_get_deadline(argv[2], start + std::chrono::seconds(5))
+        : command == "pinned-deadline"
+        ? libcurl_get_deadline(argv[2], start + std::chrono::seconds(5), addresses)
         : command == "probe" || command == "head-probe" || command == "pinned-probe"
         ? fast_probe(argv[2], 5, command == "head-probe", addresses)
         : libcurl_get(argv[2], "", "fixture", command == "timeout" ? 1 : 5, {},

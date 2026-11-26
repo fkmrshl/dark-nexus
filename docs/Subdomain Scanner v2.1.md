@@ -6,8 +6,9 @@ Source baseline was refreshed to `c97eaf22c41b80bd37566d56c70f6a88f8892161` from
 
 ## DNS recovery
 
-- Default active candidate-query limits are 256 in fast mode and 512 in deep mode. These limits cover A and AAAA together and bound concurrency rather than queries per second.
-- Temporary errors receive one bounded retry by default, with lower concurrency, a longer query timeout and shifted resolver order. Previously successful address families are preserved.
+- Current active candidate-query limits are 256 in fast mode and 64 in deep mode. These limits cover A and AAAA together and bound concurrency rather than queries per second. Deep mode uses 64 after the DNS degradation follow-up; explicit CLI values override the profile defaults.
+- Temporary errors receive one bounded retry by default in fast mode and up to two in deep mode, with lower concurrency, longer query timeouts and shifted resolver order. Previously successful address families are preserved.
+- The initial query timeout defaults to 500 ms in fast mode and 1500 ms in deep mode. See [DNS degradation follow-up](subdomain-dns-degradation.md) for the operational rationale and limits.
 - Candidate batches adapt their concurrency to temporary failures. `--dns-concurrency`, `--dns-retries` and `--dns-timeout` expose the relevant controls.
 - Remaining failures produce an aggregate diagnostic, with separate partial and empty observations and retry/recovery counters.
 
@@ -21,7 +22,7 @@ Source baseline was refreshed to `c97eaf22c41b80bd37566d56c70f6a88f8892161` from
 ## DNS/HTTP consistency and wildcard uncertainty
 
 - HTTP enrichment is pinned to the scanner's observed IPv4/IPv6 set. The original hostname still controls Host, SNI and TLS certificate verification; HTTPS and HTTP fallback share the same addresses. JSON/CSV/checkpoint observations retain `primary_ip` and `dns_pinned`.
-- Pinned target probes connect directly and ignore proxy environment settings. API, DoH and uncached JS requests retain their own HTTP behavior. Invalid address sets and numeric-host pinning are rejected before connecting. Enrichment samples the selected peer; it does not test every DNS address.
+- Pinned target probes connect directly and ignore proxy environment settings. Uncached JS fetches connect directly and only to public IP addresses, including at each redirect. CNAME service HTTP checks reuse the target’s observed A/AAAA set. Invalid address sets and numeric-host pinning are rejected before connecting. Enrichment samples the selected peer; it does not test every DNS address.
 - Wildcard probes now use configured retries for temporary failures, preserve successful families, and account for queued queries in a bounded five-to-30-second batch deadline. Completed positive wildcard evidence is never erased by a retry. Exhausted or inconsistent probes leave the scope uncertain.
 - Native wildcard results do not certify another DoH provider's DNS view. DoH-only observations remain `uncertain` candidates and receive no enrichment or generated follow-ups. A later successful native lookup in a clear scope can promote the name, replacing the DoH addresses before enrichment. Partial native observations retain the successful family and report the missing family without merging another DNS view.
 - A DNS observation can legitimately have HTTP 404, a redirect, or a failed HTTP connection. These are reported as separate DNS and HTTP evidence, rather than a claim that every found hostname is a working website.

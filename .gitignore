@@ -46,3 +46,10 @@ docs/Thumbs.db
 docs/desktop.ini
 docs/Zone.Identifier
 docs/*:Zone.Identifier
+
+__pycache__/
+*.py[cod]
+
+*_subdomains.json
+*_subdomains.csv
+*_subdomains_checkpoint.json

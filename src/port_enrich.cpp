@@ -253,17 +253,26 @@ bool ssl_connect_with_timeout(SSL* ssl, int fd, int timeout_ms, const std::strin
 void populate_tls_cert_fields(TLSInfo& tls, X509* cert) {
     if (!cert) return;
 
-    char buf[256];
-    X509_NAME* subj = X509_get_subject_name(cert);
-    if (subj) {
-        if (X509_NAME_get_text_by_NID(subj, NID_commonName, buf, sizeof(buf)) > 0)
-            tls.cn = InputGuard::sanitize_output(buf);
-    }
-    X509_NAME* issuer_name = X509_get_issuer_name(cert);
-    if (issuer_name) {
-        if (X509_NAME_get_text_by_NID(issuer_name, NID_commonName, buf, sizeof(buf)) > 0)
-            tls.issuer = InputGuard::sanitize_output(buf);
-    }
+    auto asn1_length = [](const ASN1_STRING* value) -> size_t {
+#if OPENSSL_VERSION_NUMBER >= 0x40100000L
+        return ASN1_STRING_get_length(value);
+#else
+        return static_cast<size_t>(ASN1_STRING_length(value));
+#endif
+    };
+    auto common_name = [&](const X509_NAME* name) -> std::string {
+        if (!name) return {};
+        const int index = X509_NAME_get_index_by_NID(name, NID_commonName, -1);
+        if (index < 0) return {};
+        const auto* entry = X509_NAME_get_entry(name, index);
+        const auto* value = entry ? X509_NAME_ENTRY_get_data(entry) : nullptr;
+        if (!value || !ASN1_STRING_get0_data(value)) return {};
+        return InputGuard::sanitize_output(std::string(
+            reinterpret_cast<const char*>(ASN1_STRING_get0_data(value)),
+            std::min<size_t>(asn1_length(value), 255)));
+    };
+    tls.cn = common_name(X509_get_subject_name(cert));
+    tls.issuer = common_name(X509_get_issuer_name(cert));
 
     STACK_OF(GENERAL_NAME)* sans = static_cast<STACK_OF(GENERAL_NAME)*>(
         X509_get_ext_d2i(cert, NID_subject_alt_name, nullptr, nullptr));
@@ -274,7 +283,7 @@ void populate_tls_cert_fields(TLSInfo& tls, X509* cert) {
             if (gen && gen->type == GEN_DNS) {
                 std::string san(
                     reinterpret_cast<const char*>(ASN1_STRING_get0_data(gen->d.dNSName)),
-                    static_cast<size_t>(ASN1_STRING_length(gen->d.dNSName)));
+                    asn1_length(gen->d.dNSName));
                 tls.sans.push_back(InputGuard::sanitize_output(san));
             }
         }

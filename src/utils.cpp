@@ -25,8 +25,11 @@ std::string resolve_for_scan(const std::string& host, ScanAddrFamily family) {
         return host;
     }
 
+    std::string query_host = host;
+    if (!query_host.empty() && query_host.back() == '.') query_host.pop_back();
+
     if (family == ScanAddrFamily::IPv4 || family == ScanAddrFamily::Auto) {
-        auto ips = DnsEngine::get().resolve(host);
+        auto ips = DnsEngine::get().resolve(query_host);
         for (const auto& ip : ips) {
             if (InputGuard::is_valid_ipv4(ip)) return ip;
         }
@@ -34,12 +37,12 @@ std::string resolve_for_scan(const std::string& host, ScanAddrFamily family) {
     }
 
     if (family == ScanAddrFamily::IPv6 || family == ScanAddrFamily::Auto) {
-        auto v6 = DnsEngine::get().resolve_aaaa(host);
+        auto v6 = DnsEngine::get().resolve_aaaa(query_host);
         if (!v6.empty()) return v6[0];
     }
 
     if (family == ScanAddrFamily::Auto) {
-        auto ips = DnsEngine::get().resolve(host);
+        auto ips = DnsEngine::get().resolve(query_host);
         return ips.empty() ? "" : ips[0];
     }
     return "";

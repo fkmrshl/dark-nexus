@@ -33,15 +33,21 @@ int main(int argc, char** argv) {
     std::string html = "<html><body>";
     for (int i = 0; i < 50; ++i) html += "<script src='/script/" + std::to_string(i) + ".js'></script>";
     html += "</body></html>";
+    const std::string fixture_origin = "http://localhost:" + std::to_string(port) + "/";
     std::vector<SubdomainJsTarget> targets;
     for (int i = 0; i < 32; ++i) {
-        targets.push_back({"http://localhost:" + std::to_string(port) + "/page/" + std::to_string(i),
+        targets.push_back({fixture_origin + "page/" + std::to_string(i),
                            cached ? std::optional<std::string>(html) : std::nullopt});
     }
     SubdomainJsOptions options;
     options.workers = workers;
     options.budget_ms = 30000;
-    const auto result = scrape_js_subdomains(targets, "localhost", options);
+    // Keep every request on the Python fixture's loopback address and port.
+    const auto fetch_fixture = [fixture_origin](const std::string& url, std::chrono::steady_clock::time_point deadline) {
+        if (url.rfind(fixture_origin, 0) != 0) return CurlResponse{};
+        return libcurl_get_deadline(url, deadline, {"127.0.0.1"});
+    };
+    const auto result = scrape_js_subdomains(targets, "localhost", options, {}, fetch_fixture);
     const auto& p = result.progress;
     const nlohmann::json output = {
         {"candidates", result.names},

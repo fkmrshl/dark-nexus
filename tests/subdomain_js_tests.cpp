@@ -1,7 +1,9 @@
 #include "subdomain_common.hpp"
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <future>
 #include <map>
 #include <mutex>
 #include <thread>
@@ -23,7 +25,9 @@ CurlResponse response(long status, const std::string& headers, const std::string
 void reset() { assert(active == 0); fixtures.clear(); calls.clear(); warnings.clear(); maximum = 0; active = 0; delay_ms = 0; g_cancel_token.cancelled = false; }
 }
 void subdomain_warning(const std::string& warning) { std::lock_guard<std::mutex> lock(mutex); warnings.push_back(warning); }
-CurlResponse libcurl_get_deadline(const std::string& url, std::chrono::steady_clock::time_point deadline) {
+CurlResponse libcurl_get_deadline(const std::string& url, std::chrono::steady_clock::time_point deadline,
+                                 const std::vector<std::string>& addresses) {
+    assert(addresses.empty());
     const int n = ++active; int old = maximum.load();
     while (old < n && !maximum.compare_exchange_weak(old, n)) {}
     int remaining = delay_ms.load();
@@ -33,6 +37,11 @@ CurlResponse libcurl_get_deadline(const std::string& url, std::chrono::steady_cl
     }
     std::lock_guard<std::mutex> lock(mutex);
     ++calls[url]; --active;
+    if (g_cancel_token.cancelled) {
+        CurlResponse cancelled;
+        cancelled.cancelled = true;
+        return cancelled;
+    }
     const auto it = fixtures.find(url); return it == fixtures.end() ? CurlResponse{} : it->second;
 }
 int main() {
@@ -57,6 +66,7 @@ int main() {
     fixtures["http://example.test/a.js"] = response(200, "", "good.example.test");
     result = scrape_js_subdomains(targets, "example.test");
     assert(result.progress.pages_attempted == 33 && result.progress.pages_processed == 1 && result.names.count("good.example.test"));
+    assert(result.progress.page_downloads_ok == 1 && result.progress.page_downloads_failed == 32);
     reset();
     fixtures["http://example.test/"] = response(302, "Location: http://foreign.test/x\r\n", "");
     result = scrape_js_subdomains({{"http://example.test/", {}}}, "example.test");
@@ -111,6 +121,25 @@ int main() {
     fixtures["http://example.test/one.js"] = incomplete;
     result = scrape_js_subdomains({{"http://example.test/", "<script src='/one.js'></script>"}}, "example.test");
     assert(result.names.empty());
+    assert(result.progress.script_downloads_ok == 0 && result.progress.script_downloads_failed == 1);
+    reset();
+    fixtures["http://example.test/empty"] = response(204, "", "");
+    fixtures["http://example.test/unavailable"] = response(503, "", "");
+    fixtures["http://example.test/partial"] = incomplete;
+    fixtures["http://example.test/empty.js"] = response(204, "", "");
+    fixtures["http://example.test/unavailable.js"] = response(503, "", "");
+    fixtures["http://example.test/partial.js"] = incomplete;
+    result = scrape_js_subdomains({
+        {"http://example.test/empty", {}}, {"http://example.test/unavailable", {}},
+        {"http://example.test/partial", {}},
+        {"http://example.test/cached",
+         "<script src='/empty.js'></script><script src='/unavailable.js'></script><script src='/partial.js'></script>"},
+    }, "example.test");
+    assert(result.names.empty() && result.progress.pages_processed == 1 && result.progress.cached_pages == 1);
+    assert(result.progress.page_downloads_ok == 1 && result.progress.page_downloads_failed == 2);
+    assert(result.progress.scripts_completed == 3 && result.progress.script_downloads_ok == 1 &&
+           result.progress.script_downloads_failed == 2);
+    assert(warnings == std::vector<std::string>{"JS discovery download failures: pages=2, scripts=2"});
     reset();
     options = {}; options.script_limit = 0;
     result = scrape_js_subdomains({{"http://example.test/", {}}}, "example.test", options);
@@ -137,6 +166,20 @@ int main() {
                                   {"http://example.test/two", second_scripts}}, "example.test", options);
     assert(result.progress.scripts_total == 50 && result.progress.scripts_completed == 50 && calls.size() == 50);
     assert(calls.count("http://example.test/asset50.js") == 0);
+    const std::string limit_warning = "JS discovery script limit reached; remaining scripts skipped";
+    assert(std::count(warnings.begin(), warnings.end(), limit_warning) == 1);
+    reset();
+    const auto duplicates_and_invalid = first_scripts +
+        "<script src='/asset0.js#duplicate'></script><script src='https://foreign.test/invalid.js'></script>";
+    result = scrape_js_subdomains({{"http://example.test/one", duplicates_and_invalid}}, "example.test", options);
+    assert(result.progress.scripts_total == 50 && calls.size() == 50);
+    assert(std::count(warnings.begin(), warnings.end(), limit_warning) == 0);
+    reset();
+    result = scrape_js_subdomains({{"http://example.test/one", duplicates_and_invalid + second_scripts}},
+                                  "example.test", options);
+    assert(result.progress.scripts_total == 50 && calls.size() == 50);
+    assert(calls.count("http://example.test/asset50.js") == 0);
+    assert(std::count(warnings.begin(), warnings.end(), limit_warning) == 1);
     reset();
     std::string many_names;
     for (int i = 0; i < 5001; ++i) many_names += "name" + std::to_string(i) + ".example.test ";
@@ -161,5 +204,25 @@ int main() {
     cancel.join();
     assert(std::chrono::steady_clock::now() - started < std::chrono::seconds(2));
     assert(active == 0 && calls.size() <= 2 && result.names.empty());
+    reset();
+    std::promise<void> fast_downloaded;
+    auto fast_done = fast_downloaded.get_future();
+    result = scrape_js_subdomains({
+        {"http://example.test/", "<script src='/a.js'></script><script src='/b.js'></script>"},
+    }, "example.test", options, {}, [&](const std::string& url, auto) {
+        if (url == "http://example.test/b.js") {
+            auto downloaded = response(200, "", "finished.example.test");
+            fast_downloaded.set_value();
+            return downloaded;
+        }
+        assert(fast_done.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+        g_cancel_token.cancelled = true;
+        CurlResponse cancelled;
+        cancelled.cancelled = true;
+        return cancelled;
+    });
+    assert(result.names.empty() && result.progress.scripts_completed == 2);
+    assert(result.progress.script_downloads_ok == 1 && result.progress.script_downloads_failed == 0);
+    assert(warnings.empty());
     std::cout << "bounded JS discovery, cache, scope, redirects, deadlines and cancellation passed\n";
 }

@@ -2,23 +2,17 @@
 
 Network reconnaissance and infrastructure analysis from a single C++17 command-line tool for Linux.
 
-Explicit flags, module-specific help, and JSON, CSV, or text reports. Run one module per invocation; running without arguments shows help.
+Run one module per invocation and export results as JSON, CSV, or text. Use `dark-nexus --help` for module-specific options.
 
 [CLI reference](docs/cli.md) · [Module guide](#modules) · [Benchmarks](docs/benchmarks/subdomain.md) · [License](LICENSE)
 
 ## Subdomain benchmarks
 
-Repeated local-fixture measurements, C++17 Release build. Public CPU label supplied by the owner: Intel Core i5-13500HX; this label is not independently verified benchmark hardware metadata.
+![Archived subdomain benchmark comparing DNS and JavaScript workloads on local fixtures](assets/subdomain-benchmark.png)
 
-| Workload | Median result | Verified work |
-| --- | --- | --- |
-| DNS-only CLI, 10,000 candidate names | **179 ms · 55.8k names/s** | All 20,000 A/AAAA queries; known tail record found |
-| JS discovery, four workers | **493 ms · 3.58× speedup over one worker** | 32 HTML pages, 50 scripts, 50 candidate names |
-| JS discovery with cached HTML, four workers | **316 ms** | 50 scripts, 50 candidate names; cache population excluded |
+These archived measurements are from 2026-11-03 and cover the pinned revisions listed in the benchmark report. On the healthy loopback DNS fixture, checking 10,000 candidate names took **179 ms** at the median. The JavaScript fixture took **493 ms** with four workers and **316 ms** with four workers and cached HTML.
 
-Five measured runs after warm-up; medians shown. DNS uses predominantly negative loopback replies and disables web enrichment. JS requests have a controlled 20 ms service delay. Median sampled DNS-process peak RSS is **17.5 MiB**. The report also includes delayed/lossy/unavailable DNS cases, baseline comparisons and every measured run.
-
-[Full benchmark, methodology and raw data](docs/benchmarks/subdomain.md). Real Internet deep-scan time depends on DNS, passive providers, target services and wordlist size.
+Real scan times depend on DNS, passive providers, target services and wordlist size. [Benchmark methodology and raw measurements](docs/benchmarks/subdomain.md)
 
 ## Install
 
@@ -28,8 +22,7 @@ Install or update with one command (Linux, with `curl` and `sudo`):
 curl -fsSLm120 https://raw.githubusercontent.com/fkmrshl/dark-nexus/main/install.sh | sudo bash
 ```
 
-Then run `dark-nexus --help`; no separate build command is needed. The installer downloads the source, installs missing dependencies, compiles and installs the application, installs the DNS wordlist, and attempts to configure raw socket capabilities. In a terminal it shows a compact progress panel with the current stage, elapsed time, recent activity and real compilation task counts. Full output is saved to the printed log path; redirected output stays plain.
-
+Then run `dark-nexus --help`. The installer builds the application, installs the DNS wordlist and attempts to configure raw socket capabilities. It prints the path to its installation log.
 
 For a local build or installation from a checkout:
 
@@ -125,20 +118,29 @@ dark-nexus --portscan 127.0.0.1 --ports 22,80,8000-8010 --connect --timeout 500
 </details>
 
 <details>
-<summary><strong>Subdomains</strong> — domain discovery and web metadata</summary>
+<summary><strong>Subdomain scan</strong> — DNS discovery and web metadata</summary>
 
-Combine passive sources with A/AAAA resolution. Fast mode uses 322 built-in words. Deep mode streams an external DNS wordlist automatically and enables additional passive sources, bounded permutations, CNAME inspection, web metadata, technologies, JavaScript discovery and service hints. The installer supplies the large list; without a readable external list, deep stops with instructions instead of falling back to the small one. `--wordlist PATH` overrides either profile. Wildcard DNS and inconclusive checks keep generated names out of the discovery list; independently sourced names remain separate candidates for review. Both modes send DNS queries and, by default, HTTP requests. Service fingerprints require manual verification.
+Start with the default fast profile, which combines passive sources, a built-in list of 322 words, A/AAAA checks and HTTP metadata. Replace the reserved example with a domain you own or have permission to test.
 
 ```sh
+dark-nexus --subdomain example.test
 dark-nexus --subdomain example.test --mode deep
-dark-nexus --subdomain example.test --mode deep --no-js --no-service-hints
-dark-nexus --subdomain example.test --mode fast --cname --tech
-dark-nexus --subdomain example.test --mode deep --passive-only --no-enrich
+dark-nexus --subdomain example.test --output names.json
+dark-nexus --help subdomain
 ```
 
-Individual stages have `--stage` / `--no-stage` switches. Terminal output shows the first address per family and an extra-address count; `--full-addresses` shows all addresses. Saved reports always retain the full observed address lists.
+| Option | Behavior |
+| --- | --- |
+| `--mode fast\|deep` | Fast is the default. Deep enables additional stages and requires a readable wordlist. The installer supplies one. The `F` and `D` aliases still work. |
+| `--wordlist PATH` | Select a DNS wordlist for either profile. |
+| `--passive-only` | Skip wordlists, permutations and JavaScript discovery. DNS checks and HTTP enrichment can still run. |
+| `--no-enrich`, `--no-js`, `--no-service-hints` | Disable all enrichment or individual optional stages. |
+| `--output PATH`, `--format json\|csv\|txt` | Request an export. Use `--output -` for stdout. |
+| `--full-addresses` | Print every retained address instead of the compact address count. |
 
-[Subdomain options](docs/cli.md#subdomains)
+DNS defaults are **256 concurrent queries, 1 retry and 500 ms** initial timeout in fast mode and **64, 2 and 1500 ms** in deep mode. Both profiles write JSON, CSV and a checkpoint in the working directory. The reports separate confirmed DNS observations from uncertain candidates.
+
+[All Subdomain Scan options](docs/cli.md#subdomains)
 
 </details>
 

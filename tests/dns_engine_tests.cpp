@@ -13,6 +13,13 @@ std::string safe_exec(const std::vector<std::string>&, int) {
     throw std::logic_error("DNS engine tests must never execute helpers");
 }
 
+struct DnsEngineTestAccess {
+    static void set_resolvers(DnsEngine& engine, std::vector<std::string> endpoints) {
+        std::lock_guard<std::mutex> lock(engine.custom_resolvers_mtx_);
+        engine.custom_resolvers_ = std::move(endpoints);
+    }
+};
+
 namespace {
 using Bytes = std::vector<unsigned char>;
 int checks = 0;
@@ -37,10 +44,10 @@ void name(Bytes& bytes, const std::string& host) {
     bytes.push_back(0);
 }
 struct RR { std::string owner; int type; Bytes value; };
-RR address(const std::string& host, int type) {
+RR address(const std::string& host, int type, const char* ipv4 = "192.0.2.10") {
     RR rr{host, type, Bytes(type == ns_t_a ? 4 : 16)};
     inet_pton(type == ns_t_a ? AF_INET : AF_INET6,
-              type == ns_t_a ? "192.0.2.10" : "2001:db8::10", rr.value.data());
+              type == ns_t_a ? ipv4 : "2001:db8::10", rr.value.data());
     return rr;
 }
 RR alias(const std::string& host, const std::string& target) {
@@ -69,7 +76,7 @@ public:
     std::atomic<bool> silent{false};
     std::atomic<int> requests{0};
     std::string endpoint;
-    LocalDns() {
+    explicit LocalDns(std::string ipv4 = "192.0.2.10") {
         fd_ = socket(AF_INET, SOCK_DGRAM, 0);
         if (fd_ < 0) throw std::runtime_error("socket fixture failed");
         sockaddr_in local{}; local.sin_family = AF_INET; local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -81,7 +88,7 @@ public:
         endpoint = "127.0.0.1:" + std::to_string(ntohs(local.sin_port));
         timeval timeout{0, 50000};
         setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-        worker_ = std::thread([this] {
+        worker_ = std::thread([this, ipv4 = std::move(ipv4)] {
             while (!stop_) {
                 unsigned char packet[4096]{};
                 sockaddr_in peer{}; socklen_t length = sizeof(peer);
@@ -112,7 +119,7 @@ public:
                     records.push_back(alias(host, "edge.test"));
                     if (type == ns_t_a || type == ns_t_aaaa) records.push_back(address("edge.test", type));
                 } else if (type == ns_t_a || type == ns_t_aaaa)
-                    records.push_back(address(host == "foreign.test" ? "unrelated.test" : host, type));
+                    records.push_back(address(host == "foreign.test" ? "unrelated.test" : host, type, ipv4.c_str()));
                 auto output = reply(host, type, status, records);
                 output[0] = packet[0]; output[1] = packet[1];
                 sendto(fd_, output.data(), output.size(), 0, reinterpret_cast<sockaddr*>(&peer), length);
@@ -271,6 +278,133 @@ int main() {
         check(parse_checked_address_reply(ARES_ENOTFOUND, bytes.data(), bytes.size(), "wire.test", ns_t_a).failed, "NXDOMAIN with positive data rejected");
         bytes.resize(5);
         check(parse_checked_address_reply(ARES_SUCCESS, bytes.data(), bytes.size(), "wire.test", ns_t_a).failed, "malformed wire packet rejected");
+
+        write(server.endpoint + '\n');
+        engine.load_resolvers(file.string());
+        std::vector<std::string> same_shard_hosts;
+        same_shard_hosts.reserve(DnsEngine::MAX_CACHE_ENTRIES_PER_SHARD + 32);
+        std::string extra_shard0;
+        for (std::size_t idx = 0; extra_shard0.empty(); ++idx) {
+            std::string candidate = "cache" + std::to_string(idx) + ".test";
+            if (shard_idx(candidate) != 0) continue;
+            if (same_shard_hosts.size() < DnsEngine::MAX_CACHE_ENTRIES_PER_SHARD + 32) {
+                same_shard_hosts.push_back(std::move(candidate));
+            } else {
+                extra_shard0 = std::move(candidate);
+            }
+        }
+        engine.clear_cache();
+        check(engine.cache_size() == 0, "cleared DNS cache starts empty");
+        const std::unordered_set<std::string> no_doh;
+        const auto cached_batch = engine.resolve_batch(same_shard_hosts, 32, &no_doh);
+        check(cached_batch.size() == same_shard_hosts.size() &&
+              std::all_of(cached_batch.begin(), cached_batch.end(), [](const auto& entry) { return !entry.second.empty(); }),
+              "all shard-0 hosts resolved on loopback fixture");
+        check(engine.cache_size() == DnsEngine::MAX_CACHE_ENTRIES_PER_SHARD,
+              "DNS cache enforces per-shard entry capacity");
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        check(!engine.resolve(extra_shard0).empty() &&
+              engine.cache_size() == DnsEngine::MAX_CACHE_ENTRIES_PER_SHARD,
+              "inserting past shard limit evicts oldest entry without exceeding cap");
+        const int before_hit = server.requests.load();
+        check(!engine.resolve(extra_shard0).empty() &&
+              server.requests.load() == before_hit &&
+              engine.cache_size() == DnsEngine::MAX_CACHE_ENTRIES_PER_SHARD,
+              "newly inserted shard entry hits cache without exceeding shard cap");
+        engine.clear_cache();
+        check(engine.cache_size() == 0, "clear_cache resets bounded cache size");
+
+        {
+            const std::string host = "engine-isolation.test";
+            check(engine.resolve(host) == std::vector<std::string>{"192.0.2.10"},
+                  "first engine caches the original resolver's answer");
+            {
+                LocalDns alternate("192.0.2.20");
+                DnsEngine second;
+                write(alternate.endpoint + '\n');
+                second.load_resolvers(file.string());
+                check(second.active_resolvers() == std::vector<std::string>{alternate.endpoint} &&
+                      engine.active_resolvers() == std::vector<std::string>{server.endpoint},
+                      "loading a second engine leaves the original resolver pool intact");
+                check(second.resolve(host) == std::vector<std::string>{"192.0.2.20"} &&
+                      engine.resolve(host) == std::vector<std::string>{"192.0.2.10"},
+                      "same hostname is cached independently per engine");
+            }
+            check(engine.resolve("engine-after-destruction.test") == std::vector<std::string>{"192.0.2.10"},
+                  "original engine can still query after the second engine is destroyed");
+        }
+
+        const auto loopback_index = if_nametoindex("lo");
+        check(loopback_index != 0, "loopback interface has a scope index");
+        const auto resolv_file = root / "resolv.conf";
+        {
+            std::ofstream out(resolv_file);
+            out << "# generated resolv.conf\n"
+                << "search hgw.local\n"
+                << "nameserver 10.64.0.1 # inline comment\n"
+                << "nameserver 10.64.0.1\n"
+                << "nameserver 2001:0db8:0:0::1 ; semicolon comment\n"
+                << "nameserver FE80:0:0:0::1%lo\n"
+                << "nameserver fe80::1%" << loopback_index << " # same interface\n"
+                << "nameserver fe80::2%dnx-bad-if\n"
+                << "nameserver fe80::3%0\n"
+                << "nameserver fe80::4%4294967296\n"
+                << "nameserver fe80::5%\n"
+                << "nameserver fe80::6%lo%lo\n"
+                << "nameserver fe80::7\n"
+                << "nameserver 2001:db8::2%lo\n"
+                << "nameserver 192.0.2.1%lo\n"
+                << "nameserver 999.1.1.1\n"
+                << "nameserver\n"
+                << "options edns0\n";
+        }
+        const auto system_resolvers = read_system_resolvers(resolv_file.string());
+        check(system_resolvers ==
+              std::vector<std::string>({"10.64.0.1", "[2001:db8::1]", "[fe80::1]%" + std::to_string(loopback_index)}),
+              "system resolvers preserve and deduplicate valid zones and reject invalid ones");
+        {
+            AresChannelGuard channel;
+            check(ares_init_options(&channel.channel, nullptr, 0) == ARES_SUCCESS,
+                  "initialize c-ares for scoped resolver");
+            check(ares_set_servers_ports_csv(channel.channel, system_resolvers.back().c_str()) == ARES_SUCCESS,
+                  "c-ares accepts the normalized scoped resolver");
+            std::unique_ptr<char, decltype(&ares_free_string)> selected(ares_get_servers_csv(channel.channel),
+                                                                       &ares_free_string);
+            check(selected && std::string(selected.get()) == "[fe80::1]:53%lo", "c-ares retains the IPv6 zone");
+        }
+        check(read_system_resolvers((root / "missing-resolv.conf").string()).empty(),
+              "missing system resolv.conf returns empty");
+        check(read_system_resolvers(root.string()).empty(),
+              "directory system resolv.conf returns empty");
+        check(read_system_resolvers(fifo.string()).empty(),
+              "FIFO system resolv.conf returns empty without blocking");
+        {
+            LocalDns sys_srv;
+            bool used_system = true;
+            const auto kept_builtin = select_default_resolvers({server.endpoint}, {sys_srv.endpoint}, used_system, 150);
+            check(!used_system && kept_builtin == std::vector<std::string>({server.endpoint}),
+                  "healthy built-in resolvers skip system fallback");
+            const auto fb_selected = select_default_resolvers({unhealthy.endpoint}, {sys_srv.endpoint}, used_system, 150);
+            check(used_system && fb_selected == std::vector<std::string>({sys_srv.endpoint}),
+                  "unhealthy built-in resolvers fall back to healthy system resolver");
+            const auto none_selected = select_default_resolvers({unhealthy.endpoint}, {unhealthy.endpoint}, used_system, 150);
+            check(!used_system && none_selected.empty(),
+                  "unhealthy built-in and system resolvers yield empty pool");
+        }
+        check(!engine.using_system_resolvers(),
+              "custom loaded resolvers do not report system fallback");
+
+        {
+            LocalDns first, second;
+            const auto zone = '%' + std::to_string(loopback_index);
+            DnsEngineTestAccess::set_resolvers(engine, {first.endpoint, "[fe80::1]:5353" + zone,
+                                                       second.endpoint, "[fe80::2]:5353" + zone});
+            for (int attempt = 0; attempt < 4; ++attempt)
+                engine.resolve_cname("scoped-rotation-" + std::to_string(attempt) + ".test");
+            check(first.requests == 1 && second.requests == 1,
+                  "CNAME queries rotate one endpoint at a time when the pool contains scoped addresses");
+        }
+
         std::filesystem::remove_all(root);
         std::cout << checks << " DNS engine checks passed (loopback fixtures only)\n";
         return 0;

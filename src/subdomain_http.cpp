@@ -10,6 +10,7 @@
 #include <limits>
 #include <memory>
 #include <nlohmann/json.hpp>
+#include <sys/socket.h>
 #include <thread>
 #include <utility>
 
@@ -42,6 +43,42 @@ void http_jitter() {
 }
 
 namespace {
+bool public_http_peer(const curl_sockaddr& peer) {
+    if (peer.family == AF_INET && peer.addrlen == sizeof(sockaddr_in)) {
+        sockaddr_in address{};
+        std::memcpy(&address, &peer.addr, sizeof(address));
+        const auto ip = ntohl(address.sin_addr.s_addr);
+        const auto first = ip >> 24;
+        const auto second = (ip >> 16) & 0xff;
+        const auto prefix = ip >> 8;
+        return first != 0 && first != 10 && first != 127 && first < 224 &&
+            !(first == 100 && second >= 64 && second <= 127) &&
+            !(first == 169 && second == 254) &&
+            !(first == 172 && second >= 16 && second <= 31) &&
+            !(first == 192 && second == 168) &&
+            !(first == 198 && (second == 18 || second == 19)) &&
+            prefix != 0xc00000 && prefix != 0xc00002 && prefix != 0xc05863 &&
+            prefix != 0xc63364 && prefix != 0xcb0071;
+    }
+    if (peer.family == AF_INET6 && peer.addrlen == sizeof(sockaddr_in6)) {
+        sockaddr_in6 address{};
+        std::memcpy(&address, &peer.addr, sizeof(address));
+        const auto* bytes = address.sin6_addr.s6_addr;
+        // Allow global unicast and reject special-purpose and documentation prefixes.
+        return (bytes[0] & 0xe0) == 0x20 &&
+            !(bytes[0] == 0x20 && bytes[1] == 0x01 &&
+              (bytes[2] < 2 || (bytes[2] == 0x0d && bytes[3] == 0xb8))) &&
+            !(bytes[0] == 0x20 && bytes[1] == 0x02) &&
+            !(bytes[0] == 0x3f && bytes[1] == 0xff && (bytes[2] & 0xf0) == 0);
+    }
+    return false;
+}
+
+curl_socket_t open_public_http_socket(void*, curlsocktype purpose, curl_sockaddr* peer) {
+    if (purpose != CURLSOCKTYPE_IPCXN || !public_http_peer(*peer)) return CURL_SOCKET_BAD;
+    return socket(peer->family, peer->socktype | SOCK_CLOEXEC, peer->protocol);
+}
+
 struct Transfer {
     CurlResponse response;
     std::size_t body_limit = 1024 * 1024, header_limit = 64 * 1024;
@@ -110,7 +147,7 @@ CurlResponse request(const std::string& url, const std::string& host, const std:
                      const std::vector<std::string>& headers, SubdomainHttpMode mode,
                      const std::string* post = nullptr, const std::string& credentials = "", bool head = false,
                      std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt,
-                     const std::vector<std::string>& addresses = {}) {
+                     const std::vector<std::string>& addresses = {}, bool restrict_unpinned = false) {
     Transfer transfer;
     transfer.deadline = deadline;
     transfer.response.requested_url = url;
@@ -143,6 +180,12 @@ CurlResponse request(const std::string& url, const std::string& host, const std:
     std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> owner(curl_easy_init(), &curl_easy_cleanup);
     CURL* handle = owner.get();
     if (!handle) { transfer.response.error = "cannot initialize HTTP client"; return transfer.response; }
+    if (restrict_unpinned && addresses.empty() &&
+        (curl_easy_setopt(handle, CURLOPT_PROXY, "") != CURLE_OK ||
+         curl_easy_setopt(handle, CURLOPT_OPENSOCKETFUNCTION, open_public_http_socket) != CURLE_OK)) {
+        transfer.response.error = "cannot restrict HTTP destination";
+        return transfer.response;
+    }
     for (const auto& header : headers) {
         if (header.find_first_of("\r\n") != std::string::npos || header.find('\0') != std::string::npos) {
             transfer.response.error = "invalid HTTP header";
@@ -262,8 +305,10 @@ CurlResponse libcurl_get(const std::string& url, const std::string& host, const 
     return request(url, host, ua, timeout_s, headers, mode);
 }
 
-CurlResponse libcurl_get_deadline(const std::string& url, std::chrono::steady_clock::time_point deadline) {
-    return request(url, "", random_ua(), 5, {}, SubdomainHttpMode::Verified, nullptr, "", false, deadline);
+CurlResponse libcurl_get_deadline(const std::string& url, std::chrono::steady_clock::time_point deadline,
+                                 const std::vector<std::string>& addresses) {
+    return request(url, "", random_ua(), 5, {}, SubdomainHttpMode::Verified, nullptr, "", false,
+                   deadline, addresses, true);
 }
 
 CurlResponse libcurl_post(const std::string& url, const std::string& ua, int timeout_s,
@@ -284,97 +329,504 @@ CurlResponse fast_probe(const std::string& sub, int timeout_s, bool head, const 
         attempts.push_back(response);
     }
     response.attempts = std::move(attempts);
-    if (!response.cancelled && !response.body_complete)
-        subdomain_warning("HTTP enrichment for " + sub + ": " + response.error);
     return response;
 }
 
-long fast_check(const std::string& sub, int timeout_s) {
-    return fast_probe(sub, timeout_s, true).http_code;
+namespace {
+
+std::string to_lower_ascii(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return s;
 }
 
-struct WAFSig {
-    std::string name, confidence;
-    std::vector<std::pair<std::string,std::string>> headers;
-    std::vector<std::string> cookies, body_kw;
+std::string trim_ascii_ws(const std::string& s) {
+    const auto first = s.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return "";
+    const auto last = s.find_last_not_of(" \t\r\n");
+    return s.substr(first, last - first + 1);
+}
+
+bool is_token_char(char ch) {
+    const auto c = static_cast<unsigned char>(ch);
+    return std::isalnum(c) != 0 || c == '-' || c == '_' || c == '.';
+}
+
+bool is_cookie_attr(const std::string& name) {
+    return name == "path" || name == "domain" || name == "expires" || name == "max-age" ||
+           name == "samesite" || name == "secure" || name == "httponly" ||
+           name == "priority" || name == "partitioned";
+}
+
+struct ParsedHttp {
+    std::vector<std::pair<std::string, std::string>> headers;
+    std::vector<std::string> cookie_names;
+
+    bool has_header(const std::string& name) const {
+        for (const auto& h : headers) if (h.first == name) return true;
+        return false;
+    }
+
+    bool has_header_prefix(const std::string& prefix) const {
+        for (const auto& h : headers) if (h.first.rfind(prefix, 0) == 0) return true;
+        return false;
+    }
+
+    bool header_contains(const std::string& name, const std::string& substr) const {
+        for (const auto& h : headers) {
+            if (h.first == name && h.second.find(substr) != std::string::npos) return true;
+        }
+        return false;
+    }
+
+    bool header_has_token(const std::string& name, const std::string& token) const {
+        if (token.empty()) return false;
+        for (const auto& h : headers) {
+            if (h.first != name) continue;
+            std::size_t pos = 0;
+            while ((pos = h.second.find(token, pos)) != std::string::npos) {
+                const bool left_ok = pos == 0 || !is_token_char(h.second[pos - 1]);
+                const std::size_t end = pos + token.size();
+                const bool right_ok = end == h.second.size() || !is_token_char(h.second[end]);
+                if (left_ok && right_ok) return true;
+                pos += token.size();
+            }
+        }
+        return false;
+    }
+
+    bool has_cookie_exact(const std::string& name) const {
+        for (const auto& c : cookie_names) if (c == name) return true;
+        return false;
+    }
+
+    bool has_cookie_prefix(const std::string& prefix) const {
+        for (const auto& c : cookie_names) if (c.rfind(prefix, 0) == 0) return true;
+        return false;
+    }
 };
 
-static const std::vector<WAFSig>& waf_db() {
-    static const std::vector<WAFSig> db = {
-        {"Cloudflare",  "high",{{"server","cloudflare"},{"cf-ray",""},{"cf-cache-status",""}},{"__cfduid","cf_clearance"},{}},
-        {"Akamai",      "high",{{"x-check-cacheable",""},{"akamai-origin-hop",""},{"x-akamai-transformed",""}},{"ak_bmsc","bm_sz"},{"AkamaiGHost"}},
-        {"AWS WAF",     "high",{{"x-amzn-requestid",""},{"x-amz-cf-id",""},{"x-amzn-trace-id",""}},{},{"Access Denied"}},
-        {"Imperva",     "high",{{"x-iinfo",""},{"x-cdn","Incapsula"}},{"incap_ses","visid_incap"},{"Incapsula incident"}},
-        {"F5 BIG-IP",   "high",{{"x-wa-info",""},{"server","BigIP"}},{"BIGipServer","F5_ST"},{}},
-        {"Sucuri",      "high",{{"x-sucuri-id",""},{"x-sucuri-cache",""},{"server","Sucuri"}},{},{"Sucuri WebSite Firewall"}},
-        {"Barracuda",   "medium",{{"server","barracuda"}},{"barra_counter_session"},{"Barracuda Web Application Firewall"}},
-        {"ModSecurity", "medium",{{"x-mod-security-message",""}},{},{"ModSecurity","NOYB"}},
-        {"Fortinet",    "high",{{"x-waf-event-info",""}},{"FORTIWAFSID"},{"FortiGate","FortiWEB"}},
-        {"Citrix ADC",  "medium",{{"via","NS-CACHE"}},{"NSC_"},{}},
-        {"DDoS-Guard",  "medium",{{"server","ddos-guard"}},{},{"DDoS-Guard"}},
-        {"Qrator",      "medium",{{"server","qrator"}},{},{}},
-        {"Wallarm",     "medium",{{"x-wallarm-node",""}},{},{}},
-        {"Reblaze",     "medium",{{"x-reblaze-protection",""}},{"rbzid"},{}},
-        {"Fastly",      "low",{{"x-fastly-request-id",""},{"x-varnish",""},{"via","varnish"}},{},{}},
-        {"StackPath",   "medium",{{"x-sp-url",""},{"server","StackPath"}},{},{}},
+ParsedHttp parse_http_context(const std::string& raw_headers, const std::string& raw_cookies) {
+    ParsedHttp ctx;
+    std::size_t start = 0;
+    while (start < raw_headers.size()) {
+        const auto nl = raw_headers.find('\n', start);
+        const auto end = nl == std::string::npos ? raw_headers.size() : nl;
+        std::string line = raw_headers.substr(start, end - start);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const std::string lc_line = to_lower_ascii(line);
+        if (lc_line.rfind("http/", 0) == 0) {
+            // Keep only the final HTTP response block (discard proxy CONNECT / 1xx interim headers).
+            ctx.headers.clear();
+            ctx.cookie_names.clear();
+        } else {
+            const auto colon = lc_line.find(':');
+            if (colon != std::string::npos) {
+                const std::string name = trim_ascii_ws(lc_line.substr(0, colon));
+                if (!name.empty() && name.find_first_of(" \t") == std::string::npos) {
+                    const std::string val = trim_ascii_ws(lc_line.substr(colon + 1));
+                    ctx.headers.emplace_back(name, val);
+                    if (name == "set-cookie") {
+                        const auto semi = val.find(';');
+                        const std::string pair = val.substr(0, semi);
+                        const auto eq = pair.find('=');
+                        if (eq != std::string::npos) {
+                            const std::string cname = trim_ascii_ws(pair.substr(0, eq));
+                            if (!cname.empty()) ctx.cookie_names.push_back(cname);
+                        }
+                    }
+                }
+            }
+        }
+        if (nl == std::string::npos) break;
+        start = nl + 1;
+    }
+
+    if (!raw_cookies.empty() && raw_cookies != raw_headers) {
+        const std::string lc_cookies = to_lower_ascii(raw_cookies);
+        if (lc_cookies.find("set-cookie:") != std::string::npos) {
+            std::size_t pos = 0;
+            while (pos < lc_cookies.size()) {
+                const auto nl = lc_cookies.find('\n', pos);
+                const auto end = nl == std::string::npos ? lc_cookies.size() : nl;
+                std::string line = trim_ascii_ws(lc_cookies.substr(pos, end - pos));
+                if (line.rfind("set-cookie:", 0) == 0) {
+                    const std::string rest = trim_ascii_ws(line.substr(11));
+                    const auto semi = rest.find(';');
+                    const std::string pair = rest.substr(0, semi);
+                    const auto eq = pair.find('=');
+                    if (eq != std::string::npos) {
+                        const std::string cname = trim_ascii_ws(pair.substr(0, eq));
+                        if (!cname.empty()) ctx.cookie_names.push_back(cname);
+                    }
+                }
+                if (nl == std::string::npos) break;
+                pos = nl + 1;
+            }
+        } else {
+            std::size_t pos = 0;
+            while (pos < lc_cookies.size()) {
+                const auto sep = lc_cookies.find_first_of(";\n", pos);
+                const auto end = sep == std::string::npos ? lc_cookies.size() : sep;
+                const std::string seg = lc_cookies.substr(pos, end - pos);
+                const auto eq = seg.find('=');
+                if (eq != std::string::npos) {
+                    const std::string cname = trim_ascii_ws(seg.substr(0, eq));
+                    if (!cname.empty() && cname.find_first_of(" \t:") == std::string::npos && !is_cookie_attr(cname)) {
+                        ctx.cookie_names.push_back(cname);
+                    }
+                }
+                if (sep == std::string::npos) break;
+                pos = sep + 1;
+            }
+        }
+    }
+
+    std::sort(ctx.cookie_names.begin(), ctx.cookie_names.end());
+    ctx.cookie_names.erase(std::unique(ctx.cookie_names.begin(), ctx.cookie_names.end()), ctx.cookie_names.end());
+    return ctx;
+}
+
+std::string extract_html_generators(const std::string& body_lower) {
+    std::string out;
+    std::size_t cursor = 0;
+    const std::size_t limit = body_lower.size();
+    while (cursor < limit) {
+        const auto lt = body_lower.find('<', cursor);
+        if (lt == std::string::npos) break;
+        if (lt + 5 >= limit || body_lower.compare(lt, 5, "<meta") != 0) {
+            cursor = lt + 1;
+            continue;
+        }
+        const unsigned char after = static_cast<unsigned char>(body_lower[lt + 5]);
+        if (!std::isspace(after) && after != '>' && after != '/') {
+            cursor = lt + 5;
+            continue;
+        }
+        const auto gt = body_lower.find('>', lt + 5);
+        const std::size_t tag_end = gt == std::string::npos ? limit : gt;
+        std::size_t p = lt + 5;
+        std::string meta_name;
+        std::string meta_content;
+        while (p < tag_end) {
+            while (p < tag_end && (std::isspace(static_cast<unsigned char>(body_lower[p])) || body_lower[p] == '/')) ++p;
+            const std::size_t attr_start = p;
+            while (p < tag_end && !std::isspace(static_cast<unsigned char>(body_lower[p])) &&
+                   body_lower[p] != '=' && body_lower[p] != '>') ++p;
+            if (p == attr_start) { ++p; continue; }
+            const std::string attr = body_lower.substr(attr_start, p - attr_start);
+            while (p < tag_end && std::isspace(static_cast<unsigned char>(body_lower[p]))) ++p;
+            if (p >= tag_end || body_lower[p] != '=') continue;
+            ++p;
+            while (p < tag_end && std::isspace(static_cast<unsigned char>(body_lower[p]))) ++p;
+            if (p >= tag_end) break;
+            std::string val;
+            if (body_lower[p] == '"' || body_lower[p] == '\'') {
+                const char q = body_lower[p++];
+                const auto v_end = body_lower.find(q, p);
+                const std::size_t end_idx = (v_end == std::string::npos || v_end > tag_end) ? tag_end : v_end;
+                val = body_lower.substr(p, end_idx - p);
+                p = end_idx < tag_end ? end_idx + 1 : tag_end;
+            } else {
+                const std::size_t v_start = p;
+                while (p < tag_end && !std::isspace(static_cast<unsigned char>(body_lower[p]))) ++p;
+                val = body_lower.substr(v_start, p - v_start);
+            }
+            if (attr == "name") meta_name = trim_ascii_ws(val);
+            else if (attr == "content") meta_content = trim_ascii_ws(val);
+        }
+        if (meta_name == "generator" && !meta_content.empty()) {
+            out += meta_content;
+            out.push_back('\n');
+        }
+        cursor = tag_end < limit ? tag_end + 1 : limit;
+    }
+    return out;
+}
+
+struct WafSignal {
+    enum Kind { HeaderExists, HeaderToken, HeaderContains, CookieExact, CookiePrefix, BodyPhrase };
+    Kind kind;
+    const char* key;
+    const char* value;
+    int weight;
+    bool strong;
+};
+
+struct WafRule {
+    const char* name;
+    const char* confidence;
+    std::vector<WafSignal> signals;
+};
+
+const std::vector<WafRule>& waf_db() {
+    static const std::vector<WafRule> db = {
+        {"Cloudflare", "high", {
+            {WafSignal::HeaderExists,   "cf-ray",          "",                              2, true},
+            {WafSignal::HeaderToken,    "server",          "cloudflare",                    1, false},
+            {WafSignal::HeaderExists,   "cf-cache-status", "",                              1, false},
+            {WafSignal::HeaderExists,   "cf-mitigated",    "",                              1, false},
+            {WafSignal::CookieExact,    "cf_clearance",    "",                              2, true},
+            {WafSignal::CookieExact,    "__cf_bm",         "",                              2, true},
+            {WafSignal::CookieExact,    "__cfduid",        "",                              1, false},
+            {WafSignal::BodyPhrase,     "",                "attention required! | cloudflare", 2, true},
+            {WafSignal::BodyPhrase,     "",                "cloudflare ray id:",            2, true},
+        }},
+        {"Akamai", "high", {
+            {WafSignal::HeaderExists,   "akamai-origin-hop",    "",                      2, true},
+            {WafSignal::HeaderExists,   "x-akamai-transformed", "",                      2, true},
+            {WafSignal::HeaderExists,   "akamai-grn",           "",                      2, true},
+            {WafSignal::HeaderToken,    "server",               "akamaighost",           2, true},
+            {WafSignal::HeaderExists,   "x-check-cacheable",    "",                      1, false},
+            {WafSignal::CookieExact,    "ak_bmsc",              "",                      2, true},
+            {WafSignal::CookieExact,    "bm_sz",                "",                      2, true},
+            {WafSignal::BodyPhrase,     "",                     "access denied - akamai", 2, true},
+        }},
+        {"AWS WAF", "high", {
+            {WafSignal::HeaderExists,   "x-amzn-waf-action", "",                              2, true},
+            {WafSignal::HeaderContains, "x-amzn-errortype",  "webacl",                        2, true},
+            {WafSignal::CookieExact,    "aws-waf-token",     "",                              2, true},
+            {WafSignal::CookiePrefix,   "awswaf",            "",                              2, true},
+            {WafSignal::BodyPhrase,     "",                  "request blocked by aws waf",    2, true},
+        }},
+        {"Imperva", "high", {
+            {WafSignal::HeaderExists,   "x-iinfo",       "",                      2, true},
+            {WafSignal::HeaderContains, "x-cdn",         "incapsula",             2, true},
+            {WafSignal::HeaderContains, "x-cdn",         "imperva",               2, true},
+            {WafSignal::CookiePrefix,   "incap_ses_",    "",                      2, true},
+            {WafSignal::CookiePrefix,   "visid_incap_",  "",                      2, true},
+            {WafSignal::BodyPhrase,     "",              "incapsula incident id", 2, true},
+            {WafSignal::BodyPhrase,     "",              "powered by incapsula",  2, true},
+        }},
+        {"F5 BIG-IP", "high", {
+            {WafSignal::HeaderExists,   "x-wa-info",   "",                              2, true},
+            {WafSignal::HeaderToken,    "server",      "bigip",                         2, true},
+            {WafSignal::HeaderToken,    "server",      "big-ip",                        2, true},
+            {WafSignal::CookiePrefix,   "bigipserver", "",                              2, true},
+            {WafSignal::CookiePrefix,   "f5_st",       "",                              2, true},
+            {WafSignal::BodyPhrase,     "",            "the requested url was rejected. please consult with your administrator.", 2, true},
+        }},
+        {"Sucuri", "high", {
+            {WafSignal::HeaderExists,   "x-sucuri-id",    "",                                         2, true},
+            {WafSignal::HeaderExists,   "x-sucuri-cache", "",                                         2, true},
+            {WafSignal::HeaderToken,    "server",         "sucuri",                                   2, true},
+            {WafSignal::BodyPhrase,     "",               "sucuri website firewall - access denied",  2, true},
+            {WafSignal::BodyPhrase,     "",               "access denied - sucuri website firewall",  2, true},
+        }},
+        {"Barracuda", "medium", {
+            {WafSignal::HeaderToken,    "server",                  "barracuda",                        2, true},
+            {WafSignal::CookieExact,    "barra_counter_session",   "",                                 2, true},
+            {WafSignal::CookieExact,    "bni__barracuda_lb_cookie","",                                 2, true},
+            {WafSignal::BodyPhrase,     "",                        "barracuda web application firewall", 2, true},
+        }},
+        {"ModSecurity", "medium", {
+            {WafSignal::HeaderExists,   "x-mod-security-message", "",                                       2, true},
+            {WafSignal::HeaderToken,    "server",                 "mod_security",                           2, true},
+            {WafSignal::HeaderToken,    "server",                 "modsecurity",                            2, true},
+            {WafSignal::BodyPhrase,     "",                       "this error was generated by mod_security", 2, true},
+        }},
+        {"Fortinet", "high", {
+            {WafSignal::HeaderExists,   "x-waf-event-info", "",                              2, true},
+            {WafSignal::CookieExact,    "fortiwafsid",      "",                              2, true},
+            {WafSignal::BodyPhrase,     "",                 "fortiweb application firewall", 2, true},
+            {WafSignal::BodyPhrase,     "",                 "fortigate application control", 2, true},
+        }},
+        {"Citrix ADC", "medium", {
+            {WafSignal::HeaderContains, "via",  "ns-cache", 2, true},
+            {WafSignal::CookiePrefix,   "nsc_", "",         2, true},
+        }},
+        {"DDoS-Guard", "medium", {
+            {WafSignal::HeaderToken,    "server",   "ddos-guard", 2, true},
+            {WafSignal::CookiePrefix,   "__ddg1_",  "",           2, true},
+            {WafSignal::CookiePrefix,   "__ddg2_",  "",           2, true},
+        }},
+        {"Qrator", "medium", {
+            {WafSignal::HeaderToken,    "server", "qrator", 2, true},
+        }},
+        {"Wallarm", "medium", {
+            {WafSignal::HeaderExists,   "x-wallarm-node", "", 2, true},
+        }},
+        {"Reblaze", "medium", {
+            {WafSignal::HeaderExists,   "x-reblaze-protection", "", 2, true},
+            {WafSignal::CookieExact,    "rbzid",                "", 2, true},
+        }},
+        {"StackPath", "medium", {
+            {WafSignal::HeaderExists,   "x-sp-url", "",          2, true},
+            {WafSignal::HeaderToken,    "server",   "stackpath", 2, true},
+        }},
     };
     return db;
 }
 
+} // namespace
+
 WAFInfo detect_waf(const std::string& hdrs, const std::string& body, const std::string& cookies) {
-    auto lc = [](std::string s){ std::transform(s.begin(),s.end(),s.begin(),[](unsigned char c){ return static_cast<char>(std::tolower(c)); }); return s; };
-    std::string h=lc(hdrs), b=lc(body), c=lc(cookies);
-    for (auto& sig : waf_db()) {
-        int score=0, max=0;
-        for (auto& [hn,hv] : sig.headers) {
-            max++;
-            std::string hnl=lc(hn), hvl=lc(hv);
-            if (hvl.empty()) { if (h.find(hnl+":") != std::string::npos) score++; }
-            else             { if (h.find(hvl) != std::string::npos) score++; }
+    const ParsedHttp http = parse_http_context(hdrs, cookies);
+    const std::string b = to_lower_ascii(body.substr(0, 50000));
+    std::string best_name;
+    std::string best_conf;
+    int best_score = 0;
+
+    for (const auto& rule : waf_db()) {
+        int score = 0;
+        bool strong_non_body = false;
+        for (const auto& sig : rule.signals) {
+            bool matched = false;
+            switch (sig.kind) {
+                case WafSignal::HeaderExists:   matched = http.has_header(sig.key); break;
+                case WafSignal::HeaderToken:    matched = http.header_has_token(sig.key, sig.value); break;
+                case WafSignal::HeaderContains: matched = http.header_contains(sig.key, sig.value); break;
+                case WafSignal::CookieExact:    matched = http.has_cookie_exact(sig.key); break;
+                case WafSignal::CookiePrefix:   matched = http.has_cookie_prefix(sig.key); break;
+                case WafSignal::BodyPhrase:     matched = b.find(sig.value) != std::string::npos; break;
+            }
+            if (!matched) continue;
+            score += sig.weight;
+            if (sig.strong && sig.kind != WafSignal::BodyPhrase) strong_non_body = true;
         }
-        for (auto& ck : sig.cookies) { max++; if (c.find(lc(ck)) != std::string::npos) score++; }
-        for (auto& kw : sig.body_kw) { max++; if (b.find(lc(kw)) != std::string::npos) score++; }
-        if (max > 0 && float(score)/float(max) >= 0.5f) return {sig.name, sig.confidence};
+        if (score >= 2 && score > best_score) {
+            best_score = score;
+            best_name = rule.name;
+            if (strong_non_body) {
+                best_conf = (score >= 4 && std::string(rule.confidence) == "medium") ? "high" : rule.confidence;
+            } else {
+                best_conf = "medium";
+            }
+        }
     }
+    if (best_score >= 2) return {best_name, best_conf};
     return {};
 }
 
 TechInfo detect_tech(const std::string& headers, const std::string& body, const std::string& cookies) {
     TechInfo info;
-    auto lc = [](std::string s){ std::transform(s.begin(),s.end(),s.begin(),[](unsigned char c){ return static_cast<char>(std::tolower(c)); }); return s; };
-    std::string h=lc(headers), b=lc(body), c=lc(cookies);
-    if      (h.find("x-powered-by: php")      != std::string::npos) { info.language="PHP";     info.stack.push_back("PHP"); }
-    else if (h.find("x-powered-by: asp.net")  != std::string::npos) { info.language="C#/.NET"; info.stack.push_back("ASP.NET"); }
-    else if (h.find("x-powered-by: express")  != std::string::npos) { info.language="Node.js"; info.stack.push_back("Express"); }
-    else if (h.find("x-powered-by: next.js")  != std::string::npos) { info.language="Node.js"; info.stack.push_back("Next.js"); }
-    if      (c.find("phpsessid")         != std::string::npos) { info.session_cookie="PHPSESSID";  if(info.language.empty()) info.language="PHP"; }
-    else if (c.find("jsessionid")        != std::string::npos) { info.session_cookie="JSESSIONID"; info.language="Java"; info.stack.push_back("Java/Servlet"); }
-    else if (c.find("asp.net_sessionid") != std::string::npos) { info.session_cookie="ASP.NET_Session"; if(info.language.empty()) info.language="C#/.NET"; }
-    else if (c.find("laravel_session")   != std::string::npos) { info.stack.push_back("Laravel"); if(info.language.empty()) info.language="PHP"; }
-    else if (c.find("csrftoken")         != std::string::npos) { info.stack.push_back("Django"); if(info.language.empty()) info.language="Python"; }
-    else if (c.find("_rails")            != std::string::npos) { info.stack.push_back("Rails"); if(info.language.empty()) info.language="Ruby"; }
-    if      (h.find("server: nginx")             != std::string::npos) info.stack.push_back("nginx");
-    else if (h.find("server: apache")            != std::string::npos) info.stack.push_back("Apache");
-    else if (h.find("server: microsoft-iis")     != std::string::npos) { info.stack.push_back("IIS"); if(info.language.empty()) info.language="C#/.NET"; }
-    else if (h.find("server: litespeed")         != std::string::npos) info.stack.push_back("LiteSpeed");
-    else if (h.find("server: openresty")         != std::string::npos) info.stack.push_back("OpenResty");
-    else if (h.find("server: caddy")             != std::string::npos) info.stack.push_back("Caddy");
-    else if (h.find("server: gunicorn")          != std::string::npos) { info.stack.push_back("Gunicorn"); if(info.language.empty()) info.language="Python"; }
-    if (b.find("wp-content")  != std::string::npos) info.cms="WordPress";
-    else if (b.find("joomla") != std::string::npos) info.cms="Joomla";
-    else if (b.find("drupal") != std::string::npos || h.find("x-drupal-cache") != std::string::npos) info.cms="Drupal";
-    else if (b.find("cdn.shopify") != std::string::npos)  info.cms="Shopify";
-    else if (b.find("ghost-url")   != std::string::npos)  info.cms="Ghost";
-    else if (b.find("magento")     != std::string::npos)  info.cms="Magento";
-    else if (b.find("bitrix")      != std::string::npos)  info.cms="Bitrix";
-    if (b.find("__react")    != std::string::npos) info.stack.push_back("React");
-    if (b.find("__vue__")    != std::string::npos) info.stack.push_back("Vue.js");
-    if (b.find("ng-version") != std::string::npos) info.stack.push_back("Angular");
-    if (b.find("__next")     != std::string::npos) info.stack.push_back("Next.js");
-    if (b.find("jquery")     != std::string::npos) info.stack.push_back("jQuery");
-    if (h.find("x-amz-")    != std::string::npos) info.stack.push_back("AWS");
-    if (h.find("x-ms-")     != std::string::npos) info.stack.push_back("Azure");
-    if (h.find("x-goog-")   != std::string::npos) info.stack.push_back("GCP");
+    const ParsedHttp http = parse_http_context(headers, cookies);
+    const std::string b = to_lower_ascii(body.substr(0, 50000));
+    const std::string generators = extract_html_generators(b);
+
+    if (http.header_contains("x-powered-by", "php"))     { info.language = "PHP";     info.stack.push_back("PHP"); }
+    if (http.header_contains("x-powered-by", "asp.net")) { info.language = "C#/.NET"; info.stack.push_back("ASP.NET"); }
+    if (http.header_contains("x-powered-by", "express")) { info.language = "Node.js"; info.stack.push_back("Express"); }
+    if (http.header_contains("x-powered-by", "next.js")) { info.language = "Node.js"; info.stack.push_back("Next.js"); }
+
+    if (http.has_cookie_exact("phpsessid")) {
+        info.session_cookie = "PHPSESSID";
+        if (info.language.empty()) info.language = "PHP";
+    }
+    if (http.has_cookie_exact("jsessionid")) {
+        if (info.session_cookie.empty()) info.session_cookie = "JSESSIONID";
+        if (info.language.empty()) info.language = "Java";
+        info.stack.push_back("Java/Servlet");
+    }
+    if (http.has_cookie_exact("asp.net_sessionid")) {
+        if (info.session_cookie.empty()) info.session_cookie = "ASP.NET_Session";
+        if (info.language.empty()) info.language = "C#/.NET";
+    }
+    if (http.has_cookie_exact("laravel_session")) {
+        info.stack.push_back("Laravel");
+        if (info.language.empty()) info.language = "PHP";
+    }
+    if (http.has_cookie_exact("csrftoken")) {
+        info.stack.push_back("Django");
+        if (info.language.empty()) info.language = "Python";
+    }
+    if (http.has_cookie_prefix("_rails")) {
+        info.stack.push_back("Rails");
+        if (info.language.empty()) info.language = "Ruby";
+    }
+
+    if (http.header_has_token("server", "nginx"))         info.stack.push_back("nginx");
+    if (http.header_has_token("server", "apache"))        info.stack.push_back("Apache");
+    if (http.header_has_token("server", "microsoft-iis")) { info.stack.push_back("IIS"); if (info.language.empty()) info.language = "C#/.NET"; }
+    if (http.header_has_token("server", "litespeed"))     info.stack.push_back("LiteSpeed");
+    if (http.header_has_token("server", "openresty"))     info.stack.push_back("OpenResty");
+    if (http.header_has_token("server", "caddy"))         info.stack.push_back("Caddy");
+    if (http.header_has_token("server", "gunicorn"))      { info.stack.push_back("Gunicorn"); if (info.language.empty()) info.language = "Python"; }
+    if (http.header_has_token("server", "envoy"))         info.stack.push_back("Envoy");
+    if (http.header_has_token("server", "traefik"))       info.stack.push_back("Traefik");
+
+    if (http.has_header("x-varnish") || http.header_has_token("via", "varnish")) info.stack.push_back("Varnish");
+    if (http.has_header("x-amz-cf-id")) {
+        info.stack.push_back("AWS CloudFront");
+        info.stack.push_back("AWS");
+    }
+    if (http.has_header_prefix("x-amz-") || http.has_header_prefix("x-amzn-")) info.stack.push_back("AWS");
+    if (http.has_header_prefix("x-ms-"))   info.stack.push_back("Azure");
+    if (http.has_header_prefix("x-goog-")) info.stack.push_back("GCP");
+
+    if (generators.find("wordpress") != std::string::npos ||
+        http.header_contains("link", "wp-json") ||
+        b.find("/wp-content/") != std::string::npos ||
+        b.find("/wp-includes/") != std::string::npos) {
+        info.cms = "WordPress";
+    } else if (generators.find("joomla") != std::string::npos ||
+               b.find("/media/jui/") != std::string::npos ||
+               b.find("/components/com_") != std::string::npos ||
+               b.find("/media/system/js/") != std::string::npos) {
+        info.cms = "Joomla";
+    } else if (generators.find("drupal") != std::string::npos ||
+               http.has_header("x-drupal-cache") ||
+               http.has_header("x-drupal-dynamic-cache") ||
+               http.header_contains("x-generator", "drupal") ||
+               b.find("/sites/default/files/") != std::string::npos ||
+               b.find("drupal-settings-json") != std::string::npos ||
+               b.find("data-drupal-selector") != std::string::npos) {
+        info.cms = "Drupal";
+    } else if (http.has_header("x-shopid") ||
+               http.has_header("x-shopify-stage") ||
+               b.find("cdn.shopify.com/") != std::string::npos) {
+        info.cms = "Shopify";
+    } else if (generators.find("ghost") != std::string::npos ||
+               http.has_header("x-ghost-cache-status") ||
+               b.find("ghost-url") != std::string::npos ||
+               b.find("/ghost/api/") != std::string::npos) {
+        info.cms = "Ghost";
+    } else if (http.has_header("x-magento-vary") ||
+               http.has_header("x-magento-tags") ||
+               b.find("text/x-magento-init") != std::string::npos ||
+               b.find("mage/cookies") != std::string::npos) {
+        info.cms = "Magento";
+    } else if (http.header_contains("x-powered-cms", "bitrix") ||
+               b.find("/bitrix/js/") != std::string::npos ||
+               b.find("/bitrix/templates/") != std::string::npos ||
+               b.find("/bitrix/cache/") != std::string::npos) {
+        info.cms = "Bitrix";
+    }
+
+    if (http.has_header("x-nextjs-cache") ||
+        http.has_header("x-nextjs-matched-path") ||
+        b.find("id=\"__next\"") != std::string::npos ||
+        b.find("id='__next'") != std::string::npos ||
+        b.find("/_next/static/") != std::string::npos ||
+        b.find("__next_data__") != std::string::npos) {
+        info.stack.push_back("Next.js");
+    }
+    if (b.find("data-reactroot") != std::string::npos ||
+        b.find("data-reactid") != std::string::npos ||
+        b.find("__react_devtools_global_hook__") != std::string::npos ||
+        b.find("react-dom") != std::string::npos) {
+        info.stack.push_back("React");
+    }
+    if (b.find("__vue__") != std::string::npos ||
+        b.find("data-v-app") != std::string::npos ||
+        b.find("vue.runtime") != std::string::npos ||
+        b.find("vue.global") != std::string::npos) {
+        info.stack.push_back("Vue.js");
+    }
+    if (b.find("ng-version=") != std::string::npos ||
+        b.find("ng-app=") != std::string::npos ||
+        b.find("ng-server-context=") != std::string::npos) {
+        info.stack.push_back("Angular");
+    }
+    if (b.find("jquery.min.js") != std::string::npos ||
+        b.find("jquery.js") != std::string::npos ||
+        b.find("jquery.slim") != std::string::npos ||
+        b.find("jquery-1.") != std::string::npos ||
+        b.find("jquery-2.") != std::string::npos ||
+        b.find("jquery-3.") != std::string::npos ||
+        b.find("jquery-4.") != std::string::npos) {
+        info.stack.push_back("jQuery");
+    }
+
     std::sort(info.stack.begin(), info.stack.end());
     info.stack.erase(std::unique(info.stack.begin(), info.stack.end()), info.stack.end());
     return info;

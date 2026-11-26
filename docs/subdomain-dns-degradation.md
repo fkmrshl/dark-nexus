@@ -10,12 +10,15 @@ This follow-up changes DNS scheduling and diagnostics. Existing HTTP status pres
 
 ## Scheduling and retries
 
+Deep mode now defaults to 64 concurrent candidate queries, two retries and a 1500 ms initial timeout. Fast mode retains 256, one retry and 500 ms. These defaults follow the supplied rerun, which reported 47 of 47 transient candidate checks recovered and zero incomplete checks at concurrency 64; the exact command was not included, so this is supporting operational evidence rather than a controlled A/B benchmark. Explicit `--dns-concurrency`, `--dns-retries` and `--dns-timeout` values continue to override the profile defaults.
+
 - The input buffer remains bounded at 10,000 names; it is not the number submitted to one engine call.
 - Candidate and wildcard calls use `min(10000, concurrency * floor(5000 / timeout_ms) / 2)` names. Valid CLI limits make this at least eight names. This allocates at most five seconds of worst-case A/AAAA query waves.
 - The call deadline is twice the estimated wave time plus one second, capped at 30 seconds. Scheduling slack is a guard rather than a real-time guarantee under machine overload.
 - Retries are split again using their own concurrency and longer timeout. Only retryable families are submitted; completed A, AAAA, NXDOMAIN and NODATA results survive the retry.
 - Checked pipeline calls use one resolver per channel. Resolver rotation changes the assignment on subsequent calls. Legacy `resolve_aaaa` and `run_ares_batch` retain their previous four-server fallback through the private implementation.
-- Actual temporary failures affecting at least 5% of candidate names halve concurrency, with a floor of 16. A completely successful slice raises it by 64 toward the configured maximum. Local queue deadline expiry does not count as a resolver failure. Retry concurrency is the current limit capped at 256.
+- Each `subdomain_scan()` invocation owns its resolver pool and answer cache. A later invocation in the same process reads its current resolver configuration and repeats health checks, including after an earlier invocation found no healthy resolver.
+- Actual temporary failures affecting at least 5% of candidate names halve concurrency, with a floor of 16, and double the cooldown threshold (up to 8 clean slices) if a recent concurrency increase triggered those failures. After consecutive completely clean slices (initially 2), concurrency steps up gradually by `clamp(current / 4, 8, 32)` toward the configured maximum. Local queue deadline expiry does not count as a resolver failure. Retry concurrency is the current limit capped at 256.
 - Progress is printed between DNS slices. Checkpoint updates are considered there too, subject to the existing 60-second interval, even if DNS counters advance without new positive discoveries.
 
 Three consecutive candidate slices with at least eight names and at least 95% failed, addressless checks after retries stop further discovery. Reports contain an explicit stop reason and retain already collected observations. Existing enrichment is drained normally. Run status becomes `partial` if observations exist, otherwise `failed`; cancellation remains `cancelled`. Unread wordlist entries are not reported as nonexistent or counted as checked.
@@ -24,13 +27,16 @@ This guard means sustained incomplete addressless observations, not proof that e
 
 ## Canonical report diagnostics
 
-JSON, automatic reports, checkpoints and CSV metadata contain `subdomain_dns`. Old schema 3.0 reports without this additive object remain readable with zero/default values. `tool_version` now correctly identifies `dark-nexus/2.1.0` instead of the stale `dark-nexus/2.0` default.
+The terminal summary reports the wildcard-scope budget as total scopes plus clear, wildcard and uncertain classifications (broken down into `probe_failed`, `inconclusive` and `unprobeable`), and says whether the 64-scope cap skipped additional branches. A zero wildcard count means no wildcard was confirmed in the probed scopes; generated names in unprobed or uncertain branches are reported as `unchecked skipped` with per-reason counts (`probe_failure`, `inconclusive`, `unprobeable`, `scope_limit`) and are labeled as unverified. This is separate from DNS `incomplete_checks`.
+
+JSON, automatic reports, checkpoints and CSV metadata contain `subdomain_dns`. Old schema 3.0 reports without this additive object—or without `skipped_candidates` / `wildcard_scopes`—remain readable with zero/default values. `tool_version` now correctly identifies `dark-nexus/2.1.0` instead of the stale `dark-nexus/2.0` default.
 
 | Field | Meaning |
 | --- | --- |
 | `candidate_checks` | Candidate observations processed, including repeated names across discovery stages; excludes wildcard probes |
 | `incomplete_checks`, `partial_checks` | Failed observations after retries; partial means an address was retained; measured before DoH fallback |
-| `retry_checks`, `recovered_checks` | Candidate retry attempts and checks completed by retry |
+| `ipv4_failed_checks`, `ipv6_failed_checks` | Candidate checks (before DoH fallback) where the A or AAAA query failed after retries |
+| `retry_checks`, `recovered_checks` | Candidate names scheduled for retry and checks completed by retry. A name counts again each time it is scheduled. |
 | `submitted_queries` | A/AAAA operations submitted to c-ares across initial and retry calls; not an exact packet counter |
 | `unattempted_queries` | Selected operations whose call deadline expired while they were still queued |
 | `deadline_queries` | Selected operations unfinished at the call deadline, including the queued subset |
@@ -38,7 +44,14 @@ JSON, automatic reports, checkpoints and CSV metadata contain `subdomain_dns`. O
 | `batches`, `retry_batches` | Actual checked calls, separately for initial work and retries |
 | `elapsed_ms` | Sum of candidate DNS call wall times; excludes wildcard probes, retry backoff, DoH, HTTP and passive/JS discovery |
 | `concurrency_initial`, `concurrency_min`, `concurrency_final` | Adaptive primary-query limits; retry limits may differ |
-| `stopped_early`, `stop_reason` | Explicit sustained-failure stop; distinct from user cancellation |
+| `stopped_early`, `stop_reason` | Empty built-in resolver pool, custom `resolvers.txt` with zero healthy resolvers, or sustained DNS failure during discovery; cancellation (`status: "cancelled"`) takes priority over early-stop classification. |
+| `skipped_candidates` (`wildcard`, `probe_failure`, `inconclusive`, `unprobeable`, `scope_limit`) | Generated candidates skipped before candidate DNS checks, grouped by parent-scope classification or cap |
+| `wildcard_scopes` (`total`, `clear`, `wildcard`, `probe_failure`, `inconclusive`, `unprobeable`, `cancelled`, `limit`, `limit_reached`) | Parent wildcard scopes evaluated and scope-budget status |
+| `transient_failures` (`timeout_queries`, `servfail_queries`, `refused_queries`, `other_queries`, `deadline_queries`) | Candidate A/AAAA transient failure causes across initial and retry attempts, retained even when retries recover |
+| `wildcard_retries` (`retry_batches`, `retry_probes`, `recovered_probes`, `timeout_queries`, `resolver_error_queries`, `deadline_queries`) | Probe retry rounds, probes scheduled for retry, recovered probes, and cause counts even when retries are disabled. Deadline counts include selected A/AAAA queries that expired while queued. |
+| `subdomain_coverage` (`status`, `complete`, `checked_candidates`, `incomplete_dns_checks`, `wildcard_filtered_candidates`, `unchecked_candidates`, `unchecked_reasons`, `stopped_early`) | Top-level JSON / CSV metadata coverage summary distinguishing intentional confirmed-wildcard filtering from incomplete DNS or unverified scopes |
+
+If technical wildcard-probe failures (`probe_failure`) cause generated candidates to be skipped, the scan records an explicit error and completes with status `partial` (when observations remain) or `failed` (when none remain) and exit code `1`; user cancellation retains `cancelled` and exit code `130`. Confirmed wildcard filtering, scope-budget exhaustion, complete-but-inconsistent probes, unprobeable oversized scope names, and successful probe retries emit warnings where applicable and allow normal completion (`0`). All pre-check skips remain separate from `incomplete_checks`.
 
 Operation counters are cumulative and may count multiple attempts at one family. `unattempted_queries` is a subset of `deadline_queries`; neither is a count of nonexistent names. Cancellation and initialization failures are not labeled as deadline expiry.
 

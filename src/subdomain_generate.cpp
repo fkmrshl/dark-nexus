@@ -51,8 +51,9 @@ void extract_subs(const std::string& text, const std::string& domain, std::set<s
 }
 
 std::set<std::string> extract_script_urls(const std::string& html, const std::string& base_url,
-                                          const std::string& domain, std::size_t limit) {
+                                          const std::string& domain, std::size_t limit, bool* omitted) {
     std::set<std::string> output;
+    if (omitted) *omitted = false;
     limit = std::min<std::size_t>(limit, 50);
     if (!limit || g_cancel_token.cancelled) return output;
     using Url = std::unique_ptr<CURLU, decltype(&curl_url_cleanup)>;
@@ -105,7 +106,13 @@ std::set<std::string> extract_script_urls(const std::string& html, const std::st
         const auto normalized_host = dns_response::name_key(*host);
         if (curl_url_set(url.get(), CURLUPART_HOST, normalized_host.c_str(), 0) != CURLUE_OK ||
             curl_url_set(url.get(), CURLUPART_FRAGMENT, nullptr, 0) != CURLUE_OK) return;
-        if (const auto resolved = part(url.get(), CURLUPART_URL)) output.insert(*resolved);
+        if (const auto resolved = part(url.get(), CURLUPART_URL)) {
+            if (output.size() < limit) {
+                output.insert(*resolved);
+            } else if (omitted && resolved->size() <= 8192 && !output.count(*resolved)) {
+                *omitted = true;
+            }
+        }
     };
     constexpr std::size_t max_html = 1024 * 1024;
     const auto size = std::min(html.size(), max_html);
@@ -114,7 +121,8 @@ std::set<std::string> extract_script_urls(const std::string& html, const std::st
     auto whitespace = [](unsigned char ch) { return std::isspace(ch) != 0; };
     auto name_char = [](unsigned char ch) { return std::isalnum(ch) || ch == '-' || ch == '_' || ch == ':'; };
     std::size_t cursor = 0;
-    while (cursor < size && output.size() < limit && !g_cancel_token.cancelled) {
+    auto still_searching = [&] { return omitted ? !*omitted : output.size() < limit; };
+    while (cursor < size && still_searching() && !g_cancel_token.cancelled) {
         cursor = input.find('<', cursor);
         if (cursor == std::string::npos || cursor >= size) break;
         if (input.compare(cursor, 4, "<!--") == 0) {
@@ -127,7 +135,7 @@ std::set<std::string> extract_script_urls(const std::string& html, const std::st
         if (cursor >= size || !std::isalpha(static_cast<unsigned char>(html[cursor]))) continue;
         while (cursor < size && name_char(static_cast<unsigned char>(html[cursor]))) ++cursor;
         while (cursor < size && html[cursor] != '>' && html[cursor] != '<' &&
-               output.size() < limit && !g_cancel_token.cancelled) {
+               still_searching() && !g_cancel_token.cancelled) {
             if (whitespace(static_cast<unsigned char>(html[cursor])) || html[cursor] == '/') { ++cursor; continue; }
             const auto start = cursor;
             while (cursor < size && name_char(static_cast<unsigned char>(html[cursor]))) ++cursor;
@@ -158,24 +166,37 @@ std::set<std::string> extract_script_urls(const std::string& html, const std::st
     return output;
 }
 
-std::vector<std::string> doh_query(const std::string& hostname, const std::string& type, std::string* provider) {
+std::vector<std::string> doh_query(const std::string& hostname, const std::string& type,
+                                   std::string* provider, std::string* error_out) {
     if (provider) provider->clear();
-    if (!dns_response::valid_name(hostname) || (type != "A" && type != "AAAA") || g_cancel_token.cancelled.load()) return {};
+    if (error_out) error_out->clear();
+    if (!dns_response::valid_name(hostname) || (type != "A" && type != "AAAA") || g_cancel_token.cancelled.load()) {
+        if (error_out) *error_out = g_cancel_token.cancelled.load() ? "DoH lookup cancelled" : "invalid DNS question";
+        return {};
+    }
+    std::string last_error;
     for (const auto& entry : std::vector<std::pair<std::string, std::string>>{
             {"cloudflare", "https://cloudflare-dns.com/dns-query?name=" + hostname + "&type=" + type},
             {"google", "https://dns.google/resolve?name=" + hostname + "&type=" + type}}) {
-        if (g_cancel_token.cancelled.load()) break;
+        if (g_cancel_token.cancelled.load()) { last_error = "DoH lookup cancelled"; break; }
         const auto response = libcurl_get(entry.second, "", random_ua(), 6, {"Accept: application/dns-json"});
-        if (response.cancelled) break;
+        if (response.cancelled) { last_error = "DoH lookup cancelled"; break; }
         if (!response.success) {
-            subdomain_warning("DoH " + entry.first + ": " + (response.error.empty() ? "HTTP " + std::to_string(response.http_code) : response.error));
+            last_error = response.error.empty() ? "HTTP " + std::to_string(response.http_code) : response.error;
+            subdomain_warning("DoH " + entry.first + ": " + last_error);
             continue;
         }
         const auto answer = dns_response::parse_doh_response(response.body, hostname, type == "A" ? 1 : 28);
-        if (!answer.valid) { subdomain_warning("DoH " + entry.first + ": " + answer.error); continue; }
+        if (!answer.valid) {
+            last_error = answer.error;
+            subdomain_warning("DoH " + entry.first + ": " + answer.error);
+            continue;
+        }
         if (provider) *provider = entry.first;
+        if (error_out) error_out->clear();
         return answer.addresses;
     }
+    if (error_out) *error_out = last_error.empty() ? "DoH lookup failed" : last_error;
     return {};
 }
 
@@ -289,4 +310,85 @@ std::vector<std::string> generate_permutations(const std::set<std::string>& foun
         perms.insert(std::move(candidate));
     });
     return {perms.begin(), perms.end()};
+}
+
+std::optional<CnameServiceHint> match_cname_service(const std::string& cname) {
+    const std::string name = dns_response::name_key(cname);
+    if (!dns_response::valid_name(name)) return std::nullopt;
+
+    auto ends_with_domain = [&](const std::string& suffix) {
+        return name == suffix || (name.size() > suffix.size() &&
+            name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0 &&
+            name[name.size() - suffix.size() - 1] == '.');
+    };
+
+    if (ends_with_domain("amazonaws.com")) {
+        std::vector<std::string> labels;
+        std::size_t pos = 0;
+        while (pos < name.size()) {
+            const auto dot = name.find('.', pos);
+            const auto end = dot == std::string::npos ? name.size() : dot;
+            labels.push_back(name.substr(pos, end - pos));
+            if (dot == std::string::npos) break;
+            pos = dot + 1;
+        }
+        const std::size_t n = labels.size();
+        if (n >= 4 && labels[n - 2] == "amazonaws" && labels[n - 1] == "com") {
+            const std::vector<std::string> s3_fp = {"NoSuchBucket", "The specified bucket does not exist"};
+            if (labels[n - 3] == "s3") return CnameServiceHint{"AWS S3", s3_fp};
+            if ((labels[n - 3].rfind("s3-website-", 0) == 0 && labels[n - 3].size() > 11) ||
+                (n >= 5 && labels[n - 4] == "s3-website")) {
+                return CnameServiceHint{"AWS S3 Website", s3_fp};
+            }
+            if ((n >= 5 && labels[n - 4] == "s3") ||
+                (labels[n - 3].rfind("s3-", 0) == 0 && labels[n - 3].size() > 3)) {
+                return CnameServiceHint{"AWS S3", s3_fp};
+            }
+        }
+    }
+
+    struct PatternEntry {
+        const char* suffix;
+        const char* service;
+        std::vector<const char*> fingerprints;
+    };
+    static const std::vector<PatternEntry> db = {
+        {"github.io",         "GitHub Pages",   {"There isn't a GitHub Pages site here"}},
+        {"herokuapp.com",     "Heroku",         {"No such app", "herokucdn.com/error-pages/no-such-app"}},
+        {"azurewebsites.net", "Azure App Svc",  {"404 Web Site not found", "Error 404 - Web app not found."}},
+        {"cloudfront.net",    "CloudFront",     {"ERROR: The request could not be satisfied"}},
+        {"myshopify.com",     "Shopify",        {"Sorry, this shop is currently unavailable"}},
+        {"ghost.io",          "Ghost",          {"The thing you were looking for is no longer here"}},
+        {"wordpress.com",     "WordPress",      {"Do you want to register"}},
+        {"pantheon.io",       "Pantheon",       {"404 error unknown site", "The gods are wise, but do not know of the site which you seek."}},
+        {"pantheonsite.io",   "Pantheon",       {"404 error unknown site", "The gods are wise, but do not know of the site which you seek."}},
+        {"zendesk.com",       "Zendesk",        {"Help Center Closed"}},
+        {"readme.io",         "ReadMe",         {"Project doesnt exist... yet!"}},
+        {"readme.com",        "ReadMe",         {"Project doesnt exist... yet!"}},
+        {"surge.sh",          "Surge",          {"project not found"}},
+        {"bitbucket.io",      "Bitbucket",      {"Repository not found"}},
+        {"netlify.app",       "Netlify",        {"Not Found - Request ID"}},
+        {"vercel.app",        "Vercel",         {"DEPLOYMENT_NOT_FOUND"}},
+        {"fly.dev",           "Fly.io",         {"Could not find app", "The app you are looking for was not found"}},
+        {"render.com",        "Render",         {"There's nothing here, yet"}},
+        {"pages.dev",         "CF Pages",       {"There's nothing here, yet"}},
+        {"webflow.io",        "Webflow",        {"The page you are looking for doesn't exist"}},
+        {"hubspot.com",       "HubSpot",        {"Domain not found", "does not exist in our system"}},
+        {"uservoice.com",     "UserVoice",      {"This UserVoice subdomain is currently available"}},
+        {"statuspage.io",     "Statuspage",     {"Status page not found", "Better Status Communication"}},
+        {"freshdesk.com",     "Freshdesk",      {"There is no helpdesk here", "Maybe this is still fresh!"}},
+        {"fastly.net",        "Fastly",         {"Fastly error: unknown domain"}},
+        {"squarespace.com",   "Squarespace",    {"You need to assign a Custom Domain"}},
+        {"wixsite.com",       "Wix",            {"Looks like this domain isn't connected to a website yet"}},
+        {"acquia-sites.com",  "Acquia",         {"Web Site Not Configured"}},
+    };
+    for (const auto& entry : db) {
+        if (ends_with_domain(entry.suffix)) {
+            std::vector<std::string> fps;
+            fps.reserve(entry.fingerprints.size());
+            for (const char* fp : entry.fingerprints) fps.emplace_back(fp);
+            return CnameServiceHint{entry.service, std::move(fps)};
+        }
+    }
+    return std::nullopt;
 }

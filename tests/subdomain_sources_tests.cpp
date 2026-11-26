@@ -1,5 +1,6 @@
 #include "../src/subdomain_common.hpp"
 #include "dns_response.hpp"
+#include "json_guard.hpp"
 #include "process.hpp"
 #include <algorithm>
 #include <iostream>
@@ -11,6 +12,7 @@ int checks = 0, failures = 0;
 std::deque<CurlResponse> responses;
 std::vector<std::string> requested;
 std::string process_mode;
+std::vector<std::vector<std::string>> process_calls;
 void check(bool okay, const std::string& label) {
     ++checks;
     if (!okay) { ++failures; std::cerr << "FAIL: " << label << '\n'; }
@@ -42,6 +44,7 @@ CurlResponse libcurl_get(const std::string& url, const std::string&, const std::
 CurlResponse libcurl_post(const std::string& url, const std::string&, int,
                           const std::vector<std::string>&, const std::string&, const std::string&) { return next(url); }
 ProcessResult run_process(const std::vector<std::string>& args, int, const std::atomic<bool>*, std::size_t) {
+    process_calls.push_back(args);
     ProcessResult result;
     if (process_mode == "failure") { result.code = 9; return result; }
     result.code = 0;
@@ -124,13 +127,22 @@ int main() {
     check(names == std::set<std::string>({"other.example.test"}), "overlong token cannot become a suffix candidate");
 
     queue(R"([{"name_value":"api.example.test\nwww.example.test","common_name":"*.deep.example.test"},{"name_value":"evil.test\nnotexample.test"}])");
-    names.clear(); passive_crtsh("example.test", names);
+    names.clear();
+    check(passive_crtsh("example.test", names), "crt.sh accepts valid certificate entries");
     check(names == std::set<std::string>({"api.example.test", "www.example.test", "deep.example.test"}), "crt.sh JSON newlines and wildcard names decoded");
+    names.clear();
+    queue("[]");
+    check(passive_crtsh("example.test", names) && names.empty(), "empty crt.sh response is successful");
+    for (const auto* body : {"[", "{}", "[{}]"}) {
+        queue(body);
+        check(!passive_crtsh("example.test", names) && names.empty(), "malformed crt.sh response fails without names");
+    }
     queue("api.example.test,192.0.2.1\nnotexample.test,192.0.2.2\nwww.example.test.evil,192.0.2.3\n");
-    names.clear(); passive_hackertarget("example.test", names);
+    check(passive_hackertarget("example.test", names), "HackerTarget accepts valid host records");
     check(names == std::set<std::string>({"api.example.test"}), "HackerTarget hostname boundary enforced");
     queue("<html>api.example.test</html>", 429);
-    names.clear(); const auto before = g_result.warnings.size(); passive_crtsh("example.test", names);
+    names.clear(); const auto before = g_result.warnings.size();
+    check(!passive_crtsh("example.test", names), "rate-limited crt.sh response fails");
     check(names.empty() && g_result.warnings.size() > before, "rate-limited body cannot become passive evidence");
     queue("[{\"name_value\":\"api.example.test\"}]", 200, false);
     names.clear(); passive_crtsh("example.test", names);
@@ -174,13 +186,127 @@ int main() {
     }
     const auto nested = "{\"Status\":0,\"extra\":" + std::string(100, '[') + "0" + std::string(100, ']') + "}";
     check(!dns_response::parse_doh_response(nested, "example.test", 1).valid, "DoH JSON nesting capped");
+
+    {
+        auto nested_objs = [](std::size_t depth) {
+            std::string body;
+            body.reserve(depth * 6 + 2);
+            for (std::size_t i = 0; i < depth; ++i) body += "{\"a\":";
+            body += '0';
+            body.append(depth, '}');
+            return body;
+        };
+        auto shallow_array = [](std::size_t count, const std::string& elem) {
+            std::string body;
+            body.reserve(count * (elem.size() + 1) + 2);
+            body.push_back('[');
+            for (std::size_t i = 0; i < count; ++i) {
+                if (i > 0) body.push_back(',');
+                body += elem;
+            }
+            body.push_back(']');
+            return body;
+        };
+        auto dup_keys_obj = [](std::size_t count) {
+            std::string body = "{";
+            body.reserve(count * 6 + 2);
+            for (std::size_t i = 0; i < count; ++i) {
+                if (i > 0) body.push_back(',');
+                body += "\"a\":0";
+            }
+            body.push_back('}');
+            return body;
+        };
+        const auto ok_arr = json_guard::parse_bounded(std::string(32, '[') + "0" + std::string(32, ']'));
+        check(ok_arr.ok() && ok_arr.status == json_guard::Status::Ok, "depth 32 JSON arrays allowed");
+        const auto deep_arr = json_guard::parse_bounded(std::string(33, '[') + "0" + std::string(33, ']'));
+        check(!deep_arr.ok() && deep_arr.status == json_guard::Status::TooDeep, "depth 33 JSON array rejected");
+        const auto ok_obj = json_guard::parse_bounded(nested_objs(32));
+        check(ok_obj.ok() && ok_obj.status == json_guard::Status::Ok, "depth 32 JSON objects allowed");
+        const auto deep_obj = json_guard::parse_bounded(nested_objs(33));
+        check(!deep_obj.ok() && deep_obj.status == json_guard::Status::TooDeep, "depth 33 JSON object rejected");
+        const auto extreme_deep = json_guard::parse_bounded(std::string(400000, '[') + "0" + std::string(400000, ']'));
+        check(!extreme_deep.ok() && extreme_deep.status == json_guard::Status::TooDeep,
+              "400000-level JSON aborted safely without stack overflow");
+        const auto shallow_scalars = json_guard::parse_bounded(shallow_array(70000, "0"));
+        check(!shallow_scalars.ok() && shallow_scalars.status == json_guard::Status::TooManyNodes,
+              "70000-scalar shallow JSON bomb rejected");
+        const auto shallow_arrays = json_guard::parse_bounded(shallow_array(70000, "[]"));
+        check(!shallow_arrays.ok() && shallow_arrays.status == json_guard::Status::TooManyNodes,
+              "70000-array shallow JSON bomb rejected");
+        const auto dup_bomb = json_guard::parse_bounded(dup_keys_obj(70000));
+        check(!dup_bomb.ok() && dup_bomb.status == json_guard::Status::TooManyNodes,
+              "70000-duplicate-key JSON bomb rejected");
+        const auto dup_valid = json_guard::parse_bounded(R"({"a":1,"a":2})");
+        check(dup_valid.ok() && dup_valid.value["a"] == 2, "duplicate keys keep last value when within limits");
+        const auto oversized = json_guard::parse_bounded("[]" + std::string(1024 * 1024, ' '));
+        check(!oversized.ok() && oversized.status == json_guard::Status::TooLarge, "over-1MiB JSON rejected");
+        for (const std::string& bad : {std::string(""), std::string("{"), std::string("{} []")}) {
+            const auto malformed = json_guard::parse_bounded(bad);
+            check(!malformed.ok() && malformed.status == json_guard::Status::Malformed, "malformed JSON rejected");
+        }
+
+        const auto extreme_doh = "{\"Status\":0,\"extra\":" + std::string(400000, '[') + "0" + std::string(400000, ']') + "}";
+        const auto r_deep_doh = dns_response::parse_doh_response(extreme_doh, "example.test", 1);
+        check(!r_deep_doh.valid && r_deep_doh.error.find("nesting") != std::string::npos,
+              "DoH parser rejects 400000-level nested JSON");
+        const auto shallow_doh = "{\"Status\":0,\"Answer\":[],\"extra\":" + shallow_array(70000, "0") + "}";
+        const auto r_nodes_doh = dns_response::parse_doh_response(shallow_doh, "example.test", 1);
+        check(!r_nodes_doh.valid && r_nodes_doh.error.find("element count") != std::string::npos,
+              "DoH parser rejects 70000-node shallow JSON bomb");
+
+        queue(std::string(400000, '[') + "\"api.example.test\"" + std::string(400000, ']'));
+        names.clear(); g_result.warnings.clear(); passive_crtsh("example.test", names);
+        check(names.empty() && !g_result.warnings.empty() &&
+              g_result.warnings.back().find("JSON nesting exceeded limit") != std::string::npos,
+              "passive parser rejects 400000-level nested JSON");
+        queue(shallow_array(70000, "{}"));
+        names.clear(); g_result.warnings.clear(); passive_crtsh("example.test", names);
+        check(names.empty() && !g_result.warnings.empty() &&
+              g_result.warnings.back().find("JSON element count exceeded limit") != std::string::npos,
+              "passive parser rejects 70000-element shallow JSON bomb");
+        queue("[]" + std::string(1024 * 1024, ' '));
+        names.clear(); g_result.warnings.clear(); passive_crtsh("example.test", names);
+        check(names.empty() && !g_result.warnings.empty() &&
+              g_result.warnings.back().find("JSON response exceeded size limit") != std::string::npos,
+              "passive parser rejects >1MiB JSON response");
+    }
+
     queue(doh("[]", 3));
     std::string provider;
     check(doh_query("example.test", "A", &provider).empty() && provider == "cloudflare", "valid negative does not cascade to second resolver");
-    names.clear(); dns_extra_records("example.test", names);
+    names.clear();
+    check(dns_extra_records("example.test", "127.0.0.1:5353", names), "passive DNS reports successful replies");
     check(names == std::set<std::string>({"mail.example.test", "ns.example.test", "srv.example.test", "txt.example.test"}), "passive DNS records parsed by type");
+    check(process_calls.size() == 4, "passive DNS issues all four record types");
+    for (const auto& args : process_calls)
+        check(args.at(2) == "@127.0.0.1" && args.at(3) == "-p" && args.at(4) == "5353",
+              "passive DNS explicitly uses selected IPv4 address and port");
+    for (const auto* endpoint : {"[::1]", "[::1]:5353"}) {
+        process_calls.clear();
+        check(dns_extra_records("example.test", endpoint, names), "passive DNS accepts selected IPv6 endpoint");
+        for (const auto& args : process_calls)
+            check(args.at(2) == "@::1" && args.at(3) == "-p" &&
+                  args.at(4) == (std::string(endpoint) == "[::1]" ? "53" : "5353"),
+                  "passive DNS passes bare IPv6 and explicit or default port");
+    }
+    for (const auto* endpoint : {"[fe80::1]%1", "[fe80::1]:5353%1"}) {
+        process_calls.clear();
+        check(dns_extra_records("example.test", endpoint, names), "passive DNS accepts selected scoped IPv6 endpoint");
+        for (const auto& args : process_calls)
+            check(args.at(2) == "@fe80::1%1" && args.at(3) == "-p" &&
+                  args.at(4) == (std::string(endpoint) == "[fe80::1]%1" ? "53" : "5353"),
+                  "passive DNS retains the IPv6 zone and separates the port");
+    }
+    process_calls.clear();
+    for (const auto* endpoint : {"", "resolver.example.test", "127.0.0.1:0", "[::1", "[::1]junk", "[::1]:",
+                                 "127.0.0.1%1", "[::1]%1", "[2001:db8::1]%1", "[fe80::1]", "[fe80::1]%", "[fe80::1]%0",
+                                 "[fe80::1]%lo", "[fe80::1]%4294967296", "[fe80::1]%1%1"})
+        check(!dns_extra_records("example.test", endpoint, names), "passive DNS rejects invalid resolver endpoint");
+    check(process_calls.empty(), "invalid resolver endpoints never launch dig");
     process_mode = "failure";
-    names.clear(); dns_extra_records("example.test", names);
+    names.clear();
+    check(!dns_extra_records("example.test", "127.0.0.1", names), "passive DNS reports total helper failure");
     check(names.empty(), "failed DNS helper cannot become passive evidence");
     const auto count = requested.size();
     g_cancel_token.cancelled = true;
@@ -190,6 +316,34 @@ int main() {
     check(doh_query("example.test").empty() && requested.size() == count, "pre-cancelled sources start no HTTP requests");
     g_cancel_token.cancelled = false;
     check(responses.empty(), "all HTTP fixtures consumed");
+
+    check(match_cname_service("app.github.io") && match_cname_service("app.github.io")->service == "GitHub Pages",
+          "CNAME matches github.io");
+    check(match_cname_service("APP.GITHUB.IO.") && match_cname_service("APP.GITHUB.IO.")->service == "GitHub Pages",
+          "CNAME normalizes trailing dot and case");
+    check(match_cname_service("bucket.s3.amazonaws.com") &&
+          match_cname_service("bucket.s3.amazonaws.com")->service == "AWS S3",
+          "CNAME matches global s3.amazonaws.com");
+    check(match_cname_service("bucket.s3.us-east-1.amazonaws.com") &&
+          match_cname_service("bucket.s3.us-east-1.amazonaws.com")->service == "AWS S3",
+          "CNAME matches regional s3.<region>.amazonaws.com");
+    check(match_cname_service("bucket.s3-us-west-2.amazonaws.com") &&
+          match_cname_service("bucket.s3-us-west-2.amazonaws.com")->service == "AWS S3",
+          "CNAME matches regional s3-<region>.amazonaws.com");
+    check(match_cname_service("bucket.s3-website-us-east-1.amazonaws.com") &&
+          match_cname_service("bucket.s3-website-us-east-1.amazonaws.com")->service == "AWS S3 Website",
+          "CNAME matches regional s3-website-<region>.amazonaws.com");
+    check(match_cname_service("bucket.s3-website.eu-central-1.amazonaws.com") &&
+          match_cname_service("bucket.s3-website.eu-central-1.amazonaws.com")->service == "AWS S3 Website",
+          "CNAME matches regional s3-website.<region>.amazonaws.com");
+    check(match_cname_service("site.pantheonsite.io") &&
+          match_cname_service("site.pantheonsite.io")->service == "Pantheon",
+          "CNAME matches pantheonsite.io");
+    for (const auto* non_match : {"notgithub.io", "evil.s3-website.example.test",
+                                  "amazonaws.com", "s3.amazonaws.com.evil.test", "example.test"}) {
+        check(!match_cname_service(non_match), "CNAME rejects lookalike domain");
+    }
+
     std::cout << checks << " subdomain source checks, " << failures << " failures\n";
     return failures ? 1 : 0;
 }

@@ -5,6 +5,7 @@
 #include "output.hpp"
 #include "security.hpp"
 #include "terminal.hpp"
+#include <algorithm>
 #include <csignal>
 #include <filesystem>
 #include <limits>
@@ -47,23 +48,37 @@ void require_helper(const std::string& helper) {
 }
 
 void validate_target(const cli::Options& options) {
-    if (options.module == "site") {
-        if (!InputGuard::is_safe_url(options.target) && !valid_target(options.target))
-            throw cli::Error("site target must be a hostname or an http(s) URL");
-    } else if (options.module == "dns" || options.module == "whois") {
+    auto is_ip_literal = [](const std::string& value) {
         unsigned char address[sizeof(in6_addr)] = {};
-        const bool literal = inet_pton(AF_INET, options.target.c_str(), address) == 1 ||
-                             inet_pton(AF_INET6, options.target.c_str(), address) == 1;
-        std::string hostname = options.target;
-        if (!hostname.empty() && hostname.back() == '.') hostname.pop_back();
-        if (!literal && (options.target.find(':') != std::string::npos || !valid_target(hostname)))
+        return inet_pton(AF_INET, value.c_str(), address) == 1 ||
+               inet_pton(AF_INET6, value.c_str(), address) == 1;
+    };
+    auto strip_single_trailing_dot = [](std::string value) {
+        if (!value.empty() && value.back() == '.') value.pop_back();
+        return value;
+    };
+    auto is_valid_fqdn = [&](const std::string& value) {
+        if (value.empty() || value.find(':') != std::string::npos) return false;
+        const std::string stripped = strip_single_trailing_dot(value);
+        if (stripped.empty() || stripped.back() == '.') return false;
+        if (is_ip_literal(stripped) || InputGuard::is_valid_ipv4(stripped) || InputGuard::is_valid_ipv6(stripped))
+            return false;
+        return valid_target(stripped);
+    };
+
+    if (options.module == "site") {
+        if (!InputGuard::is_safe_url(options.target) && !is_ip_literal(options.target) && !is_valid_fqdn(options.target))
+            throw cli::Error("site target must be a hostname or an http(s) URL");
+    } else if (options.module == "subdomain") {
+        const std::string stripped = strip_single_trailing_dot(options.target);
+        if (is_ip_literal(options.target) || is_ip_literal(stripped) ||
+            InputGuard::is_valid_ipv4(stripped) || InputGuard::is_valid_ipv6(stripped))
+            throw cli::Error("subdomain scanning requires a domain name");
+        if (!is_valid_fqdn(options.target))
             throw cli::Error("invalid hostname or IP address: " + options.target);
-    } else if (!valid_target(options.target)) {
+    } else if (!is_ip_literal(options.target) && !is_valid_fqdn(options.target)) {
         throw cli::Error("invalid hostname or IP address: " + options.target);
     }
-    if (options.module == "subdomain" &&
-        (InputGuard::is_valid_ipv4(options.target) || InputGuard::is_valid_ipv6(options.target)))
-        throw cli::Error("subdomain scanning requires a domain name");
     if (!options.wordlist.empty()) {
         std::error_code error;
         if (!std::filesystem::is_regular_file(options.wordlist, error))
@@ -73,28 +88,91 @@ void validate_target(const cli::Options& options) {
     }
 }
 
-// Coalesce a requested automatic report instead of overwriting it in a different format.
-bool uses_automatic_subdomain_output(const cli::Options& options) {
-    if (options.module != "subdomain" || options.output.empty() || options.output == "-") return false;
-    auto domain = options.target;
+// Validate CLI log, input and report paths before opening logs or writing reports.
+bool validate_cli_paths(const cli::Options& options) {
+    const std::string log_path = (!options.no_log && !options.log_file.empty()) ? options.log_file : "";
+    const std::string explicit_out = (!options.output.empty() && options.output != "-") ? options.output : "";
+
+    if (OutputWriter::is_subdomain_lock_path(log_path) || OutputWriter::is_subdomain_lock_path(explicit_out))
+        throw cli::Error("log or output path is reserved for subdomain report locks");
+    if (OutputWriter::is_subdomain_auto_report_path(log_path))
+        throw cli::Error("--log-file conflicts with an automatic subdomain report path: " + log_path);
+    if (OutputWriter::is_subdomain_auto_report_path(explicit_out) &&
+        (options.module != "subdomain" ||
+         !OutputWriter::is_own_subdomain_auto_report_path(explicit_out, options.target)))
+        throw cli::Error("--output conflicts with a reserved automatic subdomain report path: " + explicit_out);
+
+    if (!log_path.empty() && !explicit_out.empty() && OutputWriter::paths_conflict(log_path, explicit_out))
+        throw cli::Error("--log-file conflicts with --output: " + log_path);
+
+    if (options.module != "subdomain") {
+        if (!log_path.empty()) OutputWriter::register_protected_input(g_result, log_path, "log file");
+        return false;
+    }
+
+    std::string domain = options.target;
     std::transform(domain.begin(), domain.end(), domain.begin(),
                    [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
     if (!domain.empty() && domain.back() == '.') domain.pop_back();
-    auto destination = [](const std::filesystem::path& path) {
-        const auto absolute = std::filesystem::absolute(path);
-        // Resolve parent symlinks; an atomic replacement does not follow a final-file symlink.
-        return std::filesystem::weakly_canonical(absolute.parent_path()) / absolute.filename();
+
+    const auto report_paths = OutputWriter::subdomain_report_paths(domain);
+    const std::string lock_file = OutputWriter::subdomain_lock_path(domain);
+    const std::vector<std::pair<std::string, std::string>> auto_reports = {
+        {report_paths.json_path, "json"},
+        {report_paths.csv_path, "csv"},
+        {report_paths.checkpoint_path, "json"}
     };
-    const auto requested = destination(options.output);
-    for (const auto& report : std::vector<std::pair<std::string, std::string>>{
-            {domain + "_subdomains.json", "json"}, {domain + "_subdomains.csv", "csv"},
-            {domain + "_subdomains_checkpoint.json", "json"}}) {
-        if (requested != destination(report.first)) continue;
-        if (OutputWriter::format_for(options.output, options.format) != report.second)
-            throw cli::Error("--output conflicts with automatic subdomain report format: " + report.first);
-        return true;
+
+    const std::string wordlist_in = (!options.passive_only && !options.wordlist.empty()) ? options.wordlist : "";
+    const std::string resolver_in = auto_find_resolvers();
+
+    auto check_protected = [&](const std::string& input_path, const std::string& kind) {
+        if (input_path.empty()) return;
+        if (!log_path.empty() && OutputWriter::paths_conflict(input_path, log_path))
+            throw cli::Error("log file path conflicts with " + kind + ": " + log_path);
+        if (!explicit_out.empty() && OutputWriter::paths_conflict(input_path, explicit_out))
+            throw cli::Error("report path conflicts with " + kind + ": " + options.output);
+        if (OutputWriter::paths_conflict(input_path, lock_file))
+            throw cli::Error("report lock conflicts with " + kind + ": " + lock_file);
+        for (const auto& report : auto_reports) {
+            if (OutputWriter::paths_conflict(input_path, report.first))
+                throw cli::Error("report path conflicts with " + kind + ": " + report.first);
+        }
+    };
+
+    check_protected(wordlist_in, "input wordlist");
+    check_protected(resolver_in, "input DNS resolver file");
+
+    if (!log_path.empty()) {
+        if (OutputWriter::paths_conflict(log_path, lock_file))
+            throw cli::Error("--log-file conflicts with subdomain report lock: " + lock_file);
+        for (const auto& report : auto_reports) {
+            if (OutputWriter::paths_conflict(log_path, report.first))
+                throw cli::Error("--log-file conflicts with automatic subdomain report: " + report.first);
+        }
+        for (const auto& candidate_resolver : OutputWriter::resolver_search_paths()) {
+            if (OutputWriter::paths_conflict(log_path, candidate_resolver))
+                throw cli::Error("--log-file conflicts with DNS resolver search path: " + log_path);
+        }
     }
-    return false;
+
+    bool automatic = false;
+    if (!explicit_out.empty()) {
+        if (OutputWriter::paths_conflict(explicit_out, lock_file))
+            throw cli::Error("--output conflicts with subdomain report lock: " + lock_file);
+        const std::string requested_dest = OutputWriter::normalize_destination_path(explicit_out);
+        for (const auto& report : auto_reports) {
+            if (requested_dest != OutputWriter::normalize_destination_path(report.first)) continue;
+            if (OutputWriter::format_for(options.output, options.format) != report.second)
+                throw cli::Error("--output conflicts with automatic subdomain report format: " + report.first);
+            automatic = true;
+        }
+    }
+
+    if (!wordlist_in.empty()) OutputWriter::register_protected_input(g_result, wordlist_in, "input wordlist");
+    if (!resolver_in.empty()) OutputWriter::register_protected_input(g_result, resolver_in, "input DNS resolver file");
+    if (!log_path.empty()) OutputWriter::register_protected_input(g_result, log_path, "log file");
+    return automatic;
 }
 
 void run_module(const cli::Options& options) {
@@ -107,13 +185,10 @@ void run_module(const cli::Options& options) {
     if (module == "whois") return whois_lookup(target, options.timeout_ms ? options.timeout_ms : 10000);
     if (module == "site") return site_lookup(target);
     if (module == "subdomain") {
-        std::string wordlist = options.wordlist;
-        if (wordlist.empty() && !options.passive_only && (options.deep || options.bruteforce)) {
-            wordlist = auto_find_wordlist();
-            if (wordlist.empty()) throw std::runtime_error(
+        if (options.wordlist.empty() && !options.passive_only && (options.deep || options.bruteforce))
+            throw std::runtime_error(
                 "deep / --bruteforce requires a readable DNS wordlist; use --wordlist PATH, "
                 "reinstall the project wordlist, or choose --passive-only");
-        }
         const bool enrich = !options.no_enrich;
         SubdomainFeatures features;
         features.http = enrich && !options.no_http;
@@ -123,7 +198,7 @@ void run_module(const cli::Options& options) {
         features.service_hints = features.http && features.cname &&
             (options.deep || options.service_hints) && !options.no_service_hints;
         features.full_addresses = options.full_addresses;
-        return subdomain_scan(target, wordlist, options.threads ? options.threads : 200,
+        return subdomain_scan(target, options.wordlist, options.threads ? options.threads : 200,
                               (options.deep || options.permutations) && !options.no_permutations && !options.passive_only,
                               options.deep, enrich,
                               (options.deep || options.deep_passive) && !options.no_deep_passive,
@@ -176,8 +251,10 @@ void run_module(const cli::Options& options) {
 } // namespace
 
 int main(int argc, char** argv) {
+    bool finalized = false;
+    bool scan_cancelled = false;
     try {
-        const cli::Options options = cli::parse({argv + 1, argv + argc});
+        cli::Options options = cli::parse({argv + 1, argv + argc});
         const auto color = options.color == cli::Color::Always ? terminal::ColorMode::Always :
                            options.color == cli::Color::Never ? terminal::ColorMode::Never :
                            terminal::ColorMode::Auto;
@@ -197,11 +274,23 @@ int main(int argc, char** argv) {
             return report.exit_code();
         }
         validate_target(options);
-        const bool automatic_output = uses_automatic_subdomain_output(options);
+        if (options.module == "subdomain") {
+            std::transform(options.target.begin(), options.target.end(), options.target.begin(),
+                           [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+            if (!options.target.empty() && options.target.back() == '.') options.target.pop_back();
+        }
         if (!drop_privileges()) throw std::runtime_error("failed to drop privileges");
+        if (options.module == "subdomain" && options.wordlist.empty() && !options.passive_only &&
+            (options.deep || options.bruteforce))
+            options.wordlist = auto_find_wordlist();
+        const bool automatic_output = validate_cli_paths(options);
+        if (options.module == "subdomain") {
+            OutputWriter::hold_subdomain_report_lock(g_result, options.target);
+        }
         if (!options.no_log && !options.log_file.empty()) {
             if (!Logger::get().init(options.log_file))
-                throw std::runtime_error("cannot open log file: " + options.log_file);
+                throw std::runtime_error("cannot open log file: " + options.log_file +
+                    " (expected a writable regular file without multiple hard links)");
         }
 
         struct sigaction action{};
@@ -211,12 +300,17 @@ int main(int argc, char** argv) {
         sigaction(SIGTERM, &action, nullptr);
         signal(SIGPIPE, SIG_IGN);
         g_cancel_token.cancelled = false;
-        g_result.target = options.target;
-        g_result.scan_type = options.module == "portscan" ? "port_scan" : options.module;
         const auto start = std::chrono::steady_clock::now();
         const auto start_text = now_str();
-        g_result.start_time = start_text;
-        g_result.status = "running";
+        {
+            std::lock_guard<std::mutex> lock(g_result_mtx);
+            g_result.target = options.target;
+            g_result.scan_type = options.module == "portscan" ? "port_scan" : options.module;
+            g_result.start_time = start_text;
+            g_result.status = "running";
+            g_result.duration_ms = 0;
+            g_result.monotonic_start = start;
+        }
         LOG_INFO("main", "started module=" + options.module + " target=" + options.target);
         {
             ScanOutput output(options);
@@ -227,55 +321,125 @@ int main(int argc, char** argv) {
             } catch (const std::exception& error) {
                 // Preserve collected records and finish a requested export even
                 // when a module fails or the user cancels an operation.
-                if (!interrupted) g_result.errors.push_back(sanitize(error.what()));
+                if (!interrupted) {
+                    std::lock_guard<std::mutex> lock(g_result_mtx);
+                    g_result.errors.push_back(sanitize(error.what()));
+                }
             }
         }
-        g_result.status = OutputWriter::completion_status(g_result, interrupted != 0);
+        scan_cancelled = interrupted != 0;
+        finalized = true;
         // Command metadata describes the full run, including chained modules.
-        g_result.target = options.target;
-        g_result.start_time = start_text;
-        g_result.end_time = now_str();
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - start).count();
-        g_result.duration_ms = static_cast<int>(std::min<long long>(elapsed, std::numeric_limits<int>::max()));
-
-        if (options.module == "subdomain") {
-            if (OutputWriter::write_subdomain_reports(g_result) && !options.quiet)
-                std::cerr << "Subdomain reports saved in the working directory.\n";
+        const int final_duration_ms = static_cast<int>(
+            std::min<long long>(std::max<long long>(0, elapsed), std::numeric_limits<int>::max()));
+        {
+            std::lock_guard<std::mutex> lock(g_result_mtx);
+            g_result.status = OutputWriter::completion_status(g_result, scan_cancelled);
+            g_result.target = options.target;
+            g_result.start_time = start_text;
+            g_result.end_time = now_str();
+            g_result.duration_ms = std::max(g_result.duration_ms, final_duration_ms);
+            g_result.monotonic_start.reset();
         }
-        for (const auto& error : g_result.errors) std::cerr << "dark-nexus: " << sanitize(error) << '\n';
-        if (!options.quiet)
-            for (const auto& warning : g_result.warnings) std::cerr << "dark-nexus: warning: " << sanitize(warning) << '\n';
 
+        bool saved_subdomain_reports = true;
+        if (options.module == "subdomain") {
+            saved_subdomain_reports = OutputWriter::write_subdomain_reports(g_result);
+        }
+
+        bool explicit_report_saved = false;
+        bool stdout_report_published = false;
+        std::string explicit_format;
         if (!options.output.empty() && !automatic_output) {
-            const std::string format = OutputWriter::format_for(options.output, options.format);
+            explicit_format = OutputWriter::format_for(options.output, options.format);
             if (options.output == "-") {
+                // Commit the run status before streaming: stdout cannot be rewritten.
+                if (!scan_cancelled && interrupted != 0) {
+                    scan_cancelled = true;
+                    g_result.status = OutputWriter::completion_status(g_result, true);
+                    if (options.module == "subdomain")
+                        saved_subdomain_reports = OutputWriter::write_subdomain_reports(g_result);
+                }
                 std::ostream report(terminal::stdout_buffer());
-                if (!OutputWriter::write_stream(g_result, report, format)) {
-                    g_result.errors.push_back("failed to write report to stdout");
-                    g_result.status = OutputWriter::completion_status(g_result, interrupted != 0);
-                    if (options.module == "subdomain") OutputWriter::write_subdomain_reports(g_result);
-                    throw std::runtime_error("failed to write report to stdout");
+                stdout_report_published = OutputWriter::write_stream(g_result, report, explicit_format);
+                if (!stdout_report_published) {
+                    const std::string err = "failed to write report to stdout";
+                    if (std::find(g_result.errors.begin(), g_result.errors.end(), err) == g_result.errors.end())
+                        g_result.errors.push_back(err);
+                    scan_cancelled = scan_cancelled || (interrupted != 0);
+                    g_result.status = OutputWriter::completion_status(g_result, scan_cancelled);
+                    if (options.module == "subdomain")
+                        saved_subdomain_reports = OutputWriter::write_subdomain_reports(g_result);
                 }
             } else {
                 const std::filesystem::path path(options.output);
                 std::string export_error;
                 try {
                     if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path());
-                    if (!OutputWriter::write(g_result, options.output, format))
+                    if (!OutputWriter::write(g_result, options.output, explicit_format))
                         export_error = "failed to write report: " + options.output;
                 } catch (const std::exception& error) { export_error = error.what(); }
                 if (!export_error.empty()) {
-                    g_result.errors.push_back(sanitize(export_error));
-                    g_result.status = OutputWriter::completion_status(g_result, interrupted != 0);
-                    if (options.module == "subdomain") OutputWriter::write_subdomain_reports(g_result);
-                    throw std::runtime_error(export_error);
+                    const std::string clean_err = sanitize(export_error);
+                    if (std::find(g_result.errors.begin(), g_result.errors.end(), clean_err) == g_result.errors.end())
+                        g_result.errors.push_back(clean_err);
+                    scan_cancelled = scan_cancelled || (interrupted != 0);
+                    g_result.status = OutputWriter::completion_status(g_result, scan_cancelled);
+                    if (options.module == "subdomain")
+                        saved_subdomain_reports = OutputWriter::write_subdomain_reports(g_result);
+                } else {
+                    explicit_report_saved = true;
                 }
-                if (!options.quiet) std::cerr << "Report saved: " << options.output << '\n';
             }
         }
-        if (interrupted) {
-            std::cerr << "dark-nexus: interrupted; results may be incomplete\n";
+
+        if (!stdout_report_published && !scan_cancelled && interrupted != 0) {
+            scan_cancelled = true;
+            g_result.status = OutputWriter::completion_status(g_result, true);
+            if (options.module == "subdomain")
+                saved_subdomain_reports = OutputWriter::write_subdomain_reports(g_result);
+            if (explicit_report_saved) {
+                if (!OutputWriter::write(g_result, options.output, explicit_format)) {
+                    const std::string err = "failed to write report: " + options.output;
+                    if (std::find(g_result.errors.begin(), g_result.errors.end(), err) == g_result.errors.end())
+                        g_result.errors.push_back(err);
+                    if (options.module == "subdomain")
+                        saved_subdomain_reports = OutputWriter::write_subdomain_reports(g_result);
+                }
+            }
+        }
+
+        if (options.module == "subdomain" && !options.quiet) {
+            const auto report_paths = OutputWriter::subdomain_report_paths(g_result.target);
+            const std::string status_detail =
+                g_result.status == "failed" ? "failed; scan did not complete" :
+                g_result.status == "partial" ? "partial; incomplete scan" :
+                g_result.status == "cancelled" ? "cancelled; partial scan" :
+                g_result.status;
+            if (saved_subdomain_reports) {
+                std::cerr << "Subdomain reports saved (status: " << status_detail << "): "
+                          << report_paths.json_path << ", " << report_paths.csv_path << ", "
+                          << report_paths.checkpoint_path << "\n";
+            } else {
+                std::cerr << "Subdomain reports could not all be saved (status: " << status_detail
+                          << "); see errors below.\n";
+            }
+        }
+        if (explicit_report_saved && !options.quiet)
+            std::cerr << "Report saved: " << options.output << '\n';
+        for (const auto& error : g_result.errors) std::cerr << "dark-nexus: " << sanitize(error) << '\n';
+        if (!options.quiet)
+            for (const auto& warning : g_result.warnings) std::cerr << "dark-nexus: warning: " << sanitize(warning) << '\n';
+        if (scan_cancelled) {
+            if (options.module == "subdomain" && !options.quiet && saved_subdomain_reports) {
+                std::cerr << "dark-nexus: interrupted. Partial results saved: resolved="
+                          << g_result.subdomains.size() << ", candidates=" << g_result.subdomain_candidates.size()
+                          << ", DNS name checks=" << g_result.subdomain_dns.candidate_checks << ".\n";
+            } else {
+                std::cerr << "dark-nexus: interrupted; results may be incomplete\n";
+            }
             return 130;
         }
         return g_result.errors.empty() ? 0 : 1;
@@ -284,6 +448,7 @@ int main(int argc, char** argv) {
         return 2;
     } catch (const std::exception& error) {
         std::cerr << "dark-nexus: " << error.what() << '\n';
-        return interrupted ? 130 : 1;
+        const bool report_cancelled = finalized ? scan_cancelled : (interrupted != 0);
+        return report_cancelled ? 130 : 1;
     }
 }

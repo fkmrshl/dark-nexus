@@ -5,6 +5,7 @@
 #include <vector>
 #include <thread>
 #include <mutex>
+#include <memory>
 #include <set>
 #include <atomic>
 #include <future>
@@ -15,7 +16,6 @@
 #include <iomanip>
 #include <fstream>
 #include <map>
-#include <set>
 #include <algorithm>
 #include <numeric>
 #include <cstring>
@@ -41,7 +41,6 @@
 #include <arpa/inet.h>
 #include <ares.h>
 #include <sys/select.h>
-#include <fstream>
 #include <random>
 #include <unordered_set>
 #include <unordered_map>
@@ -49,6 +48,7 @@
 
 #include "colors.hpp"
 #include "logger.hpp"
+#include "subdomain_profile.hpp"
 #include "traceroute.hpp"
 #include "thread_pool.hpp"
 
@@ -102,7 +102,8 @@ struct SubEntry {
     std::string cname;
     std::string http_code;
     std::string server;
-    std::string waf;
+    std::string waf, waf_confidence;
+    std::string cname_service, cname_service_status;
     std::string language;
     std::string cms;
     std::string source;
@@ -112,6 +113,10 @@ struct SubEntry {
     bool takeover_possible = false;
     bool wildcard_match = false;
     std::string dns_status = "resolved";
+    std::string ipv4_status;
+    std::string ipv6_status;
+    std::string ipv4_error;
+    std::string ipv6_error;
     std::vector<SubdomainHttpObservation> http_observations;
 };
 
@@ -124,15 +129,67 @@ struct TraceHop {
     std::string asn;
 };
 
+// Generated candidates skipped before any candidate DNS query, by reason.
+struct SubdomainSkipStats {
+    uint64_t wildcard = 0;       // confirmed wildcard scope
+    uint64_t probe_failure = 0;  // wildcard probes failed or returned no result after retries
+    uint64_t inconclusive = 0;   // probes completed but evidence was inconsistent
+    uint64_t unprobeable = 0;    // probe names would exceed DNS name limits
+    uint64_t scope_limit = 0;    // scope beyond the wildcard scope budget
+};
+struct SubdomainWildcardScopeStats {
+    uint64_t total = 0, clear = 0, wildcard = 0, probe_failure = 0, inconclusive = 0,
+             unprobeable = 0, cancelled = 0, limit = 0;
+    bool limit_reached = false;
+};
+
+struct SubdomainTransientFailureStats {
+    uint64_t timeout_queries = 0;
+    uint64_t servfail_queries = 0;
+    uint64_t refused_queries = 0;
+    uint64_t other_queries = 0;
+    uint64_t deadline_queries = 0;
+};
+
+struct SubdomainWildcardRetryStats {
+    uint64_t retry_batches = 0;
+    uint64_t retry_probes = 0;
+    uint64_t recovered_probes = 0;
+    uint64_t timeout_queries = 0;
+    uint64_t resolver_error_queries = 0;
+    uint64_t deadline_queries = 0;
+};
+
+struct SubdomainWordlistStats {
+    std::string source;
+    std::string path;
+    std::optional<uint64_t> size_bytes;
+    uint64_t lines_read = 0;
+};
+
 struct SubdomainDnsStats {
     uint64_t candidate_checks = 0, incomplete_checks = 0, partial_checks = 0;
+    uint64_t ipv4_failed_checks = 0, ipv6_failed_checks = 0;
+    uint64_t dropped_observations = 0, dropped_addresses = 0;
     uint64_t retry_checks = 0, recovered_checks = 0;
     uint64_t submitted_queries = 0, unattempted_queries = 0, deadline_queries = 0;
     uint64_t temporary_failures = 0, batches = 0, retry_batches = 0, elapsed_ms = 0;
     int concurrency_initial = 0, concurrency_min = 0, concurrency_final = 0;
     bool stopped_early = false;
     std::string stop_reason;
+    SubdomainSkipStats skipped_candidates;
+    SubdomainWildcardScopeStats wildcard_scopes;
+    SubdomainTransientFailureStats transient_failures;
+    SubdomainWildcardRetryStats wildcard_retries;
+    SubdomainWordlistStats wordlist;
 };
+
+struct ProtectedInputPath {
+    std::string path;
+    std::string description;
+};
+
+class SubdomainReportLock;
 
 struct ScanResult {
     std::string schema_version = "3.0";
@@ -163,6 +220,13 @@ struct ScanResult {
     std::vector<std::string> whois_records;
 
     std::vector<std::pair<int,std::string>> open_ports;
+    std::vector<ProtectedInputPath> protected_inputs;
+    std::optional<std::chrono::steady_clock::time_point> monotonic_start;
+    // Process-local state shared by copies of this run's report.
+    // Direct callers keep this result alive through their last export. Destroy or
+    // reset the result and its copies before starting an independent run.
+    std::shared_ptr<const SubdomainReportLock> subdomain_report_lock;
+    bool subdomain_report_lock_failed = false;
 };
 
 struct CancellationToken {
@@ -242,9 +306,7 @@ void dns_lookup(const std::string& domain, int timeout_ms = 6000);
 void whois_lookup(const std::string& target, int timeout_ms = 10000);
 void site_lookup(const std::string& raw);
 
-void traceroute(const std::string& target);
 void full_recon(const std::string& ip);
-std::string auto_find_wordlist();
 
 struct SubdomainFeatures {
     bool http = true;
@@ -265,8 +327,9 @@ void subdomain_scan(const std::string& domain,
                     bool passive_only = false,
                     std::optional<SubdomainFeatures> requested_features = std::nullopt,
                     int dns_concurrency = 0,
-                    int dns_retries = 1,
-                    int dns_timeout_ms = 500,
+                    int dns_retries = -1,
+                    int dns_timeout_ms = 0,
                     int js_workers = 4,
                     int js_budget_seconds = 30);
 std::string auto_find_wordlist();
+std::string auto_find_resolvers();

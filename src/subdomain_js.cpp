@@ -72,12 +72,17 @@ bool has_header(const std::string& headers, const std::string& name) {
     }
     return false;
 }
+bool complete_download(const CurlResponse& response) {
+    return response.success && !response.cancelled && response.http_code >= 200 &&
+           response.http_code < 300 && response.headers_complete && response.body_complete;
+}
 struct Fetched { CurlResponse response; std::string url; bool rejected_redirect = false; };
-Fetched fetch(std::string url, const std::string& domain, std::size_t redirects, Clock::time_point deadline) {
+Fetched fetch(std::string url, const std::string& domain, std::size_t redirects,
+              Clock::time_point deadline, const SubdomainJsFetch& fetch_override) {
     std::set<std::string> seen;
     for (std::size_t hop = 0; !g_cancel_token.cancelled && Clock::now() < deadline; ++hop) {
         if (!seen.insert(url).second) return {{}, "", true};
-        auto response = libcurl_get_deadline(url, deadline);
+        auto response = fetch_override ? fetch_override(url, deadline) : libcurl_get_deadline(url, deadline);
         const auto status = response.http_code;
         if (status != 301 && status != 302 && status != 303 && status != 307 && status != 308) return {std::move(response), url};
         if (hop >= redirects || !response.headers_complete) return {{}, "", true};
@@ -92,7 +97,7 @@ Fetched fetch(std::string url, const std::string& domain, std::size_t redirects,
 }
 
 bool is_html_response(const CurlResponse& response) {
-    if (!response.success || response.http_code < 200 || response.http_code >= 300 || !response.headers_complete || !response.body_complete) return false;
+    if (!complete_download(response)) return false;
     if (has_header(response.headers, "content-type")) {
         const auto type = header(response.headers, "content-type");
         if (!type) return false;
@@ -107,6 +112,12 @@ bool is_html_response(const CurlResponse& response) {
 
 SubdomainJsResult scrape_js_subdomains(const std::vector<SubdomainJsTarget>& targets, const std::string& domain,
     const SubdomainJsOptions& options, const std::function<void(const SubdomainJsProgress&)>& callback) {
+    return scrape_js_subdomains(targets, domain, options, callback, {});
+}
+
+SubdomainJsResult scrape_js_subdomains(const std::vector<SubdomainJsTarget>& targets, const std::string& domain,
+    const SubdomainJsOptions& options, const std::function<void(const SubdomainJsProgress&)>& callback,
+    const SubdomainJsFetch& fetch_override) {
     SubdomainJsResult result;
     auto& p = result.progress;
     const auto workers = static_cast<std::size_t>(std::clamp(options.workers, 1, 8));
@@ -126,6 +137,16 @@ SubdomainJsResult scrape_js_subdomains(const std::vector<SubdomainJsTarget>& tar
     std::size_t index = 0;
     bool script_limited = false, candidate_limited = false;
     std::size_t rejected_redirects = 0;
+    auto record_download = [&](const Fetched& got, std::size_t& ok, std::size_t& failed) {
+        if (got.rejected_redirect) ++rejected_redirects;
+        if (got.url.empty() || got.response.cancelled) return false;
+        if (complete_download(got.response)) {
+            ++ok;
+            return true;
+        }
+        ++failed;
+        return false;
+    };
     ThreadPool pool(workers);
     while (index < targets.size() && p.pages_processed < page_limit && p.pages_attempted < attempt_limit && !expired()) {
         struct Page { std::string url; bool cached; std::future<Fetched> future; std::optional<std::string> html; };
@@ -138,25 +159,32 @@ SubdomainJsResult scrape_js_subdomains(const std::vector<SubdomainJsTarget>& tar
             ++p.pages_attempted;
             const bool cached = target.html && target.html->size() <= 1024 * 1024;
             Page page{*url, cached, {}, cached ? target.html : std::nullopt};
-            if (!cached) page.future = pool.submit([url = *url, domain, redirect_limit, deadline] { return fetch(url, domain, redirect_limit, deadline); });
+            if (!cached) page.future = pool.submit([url = *url, domain, redirect_limit, deadline, &fetch_override] {
+                return fetch(url, domain, redirect_limit, deadline, fetch_override);
+            });
             batch.push_back(std::move(page));
         }
         for (auto& page : batch) {
             Fetched got;
-            if (!page.cached) got = page.future.get();
-            if (got.rejected_redirect) ++rejected_redirects;
+            bool downloaded = false;
+            if (!page.cached) {
+                got = page.future.get();
+                downloaded = record_download(got, p.page_downloads_ok, p.page_downloads_failed);
+            }
             if (expired()) continue;
-            if (!page.cached && !is_html_response(got.response)) continue;
+            if (!page.cached && (!downloaded || !is_html_response(got.response))) continue;
             ++p.pages_processed;
             if (page.cached) ++p.cached_pages;
             const auto& base = page.cached ? page.url : got.url;
             const auto& html = page.cached ? *page.html : got.response.body;
-            for (const auto& raw : extract_script_urls(html, base, domain, 50)) {
+            bool omitted = false;
+            for (const auto& raw : extract_script_urls(html, base, domain, 50, script_limited ? nullptr : &omitted)) {
                 const auto url = safe_url(raw, base, domain);
                 if (!url || script_seen.count(*url)) continue;
                 if (scripts.size() >= script_limit) { script_limited = true; continue; }
                 script_seen.insert(*url); scripts.push_back(*url);
             }
+            if (omitted) script_limited = true;
         }
         p.scripts_total = scripts.size(); notify();
     }
@@ -165,12 +193,14 @@ SubdomainJsResult scrape_js_subdomains(const std::vector<SubdomainJsTarget>& tar
         std::vector<std::future<Fetched>> batch;
         while (script_index < scripts.size() && batch.size() < workers && !expired()) {
             const auto url = scripts[script_index++];
-            batch.push_back(pool.submit([url, domain, redirect_limit, deadline] { return fetch(url, domain, redirect_limit, deadline); }));
+            batch.push_back(pool.submit([url, domain, redirect_limit, deadline, &fetch_override] {
+                return fetch(url, domain, redirect_limit, deadline, fetch_override);
+            }));
         }
         for (auto& future : batch) {
             auto got = future.get(); ++p.scripts_completed;
-            if (got.rejected_redirect) ++rejected_redirects;
-            if (expired() || !got.response.success || !got.response.body_complete || got.response.http_code < 200 || got.response.http_code >= 300) continue;
+            const bool downloaded = record_download(got, p.script_downloads_ok, p.script_downloads_failed);
+            if (expired() || !downloaded) continue;
             std::set<std::string> extracted;
             extract_subs(got.response.body, domain, extracted);
             for (const auto& name : extracted) {
@@ -189,6 +219,9 @@ SubdomainJsResult scrape_js_subdomains(const std::vector<SubdomainJsTarget>& tar
     if (p.budget_exhausted) subdomain_warning("JS discovery time budget exhausted; remaining work skipped");
     if (rejected_redirects) subdomain_warning("JS discovery skipped " + std::to_string(rejected_redirects) +
         " redirects with invalid scope, headers, loops or hop limits");
+    if (p.page_downloads_failed || p.script_downloads_failed)
+        subdomain_warning("JS discovery download failures: pages=" + std::to_string(p.page_downloads_failed) +
+                          ", scripts=" + std::to_string(p.script_downloads_failed));
     notify();
     return result;
 }

@@ -448,6 +448,12 @@ Options parse(const std::vector<std::string>& args) {
         while (names >> name) allowed = allowed || options.module == name;
         if (!allowed) throw Error(item.first + " is only available for " + item.second);
     }
+    if (options.module == "subdomain" && options.deep) {
+        const auto defaults = subdomain_profile::dns_defaults(true);
+        if (!seen.count("dns-concurrency")) options.dns_concurrency = defaults.concurrency;
+        if (!seen.count("dns-retries")) options.dns_retries = defaults.retries;
+        if (!seen.count("dns-timeout")) options.dns_timeout_ms = defaults.timeout_ms;
+    }
     if (options.module == "portscan" && !options.exclude_ports.empty()) {
         const auto& selected = options.top_ports == 0 ? options.ports :
                                options.top_ports == 100 ? port_presets::TOP100 : port_presets::TOP1000;
@@ -543,9 +549,9 @@ std::string help(const std::string& module) {
             << "      --passive-only       Skip wordlist, permutations and JavaScript discovery\n"
             << "      --threads N          Enrichment workers, 1..512 (default: 200)\n"
             << "      --dns-concurrency N  Candidate A/AAAA queries in flight, 16..2000\n"
-            << "                         Defaults: 256 fast, 512 deep; adapts to DNS errors\n"
-            << "      --dns-retries N      Retry temporary DNS failures, 0..2 (default: 1)\n"
-            << "      --dns-timeout MS     Initial DNS query timeout, 100..5000 (default: 500)\n"
+            << "                         Defaults: 256 fast, 64 deep; adapts to DNS errors\n"
+            << "      --dns-retries N      Retry temporary DNS failures; defaults: 1 fast, 2 deep\n"
+            << "      --dns-timeout MS     Initial DNS query timeout; defaults: 500ms fast, 1500ms deep\n"
             << "                         Retries use longer timeouts, capped at 5000 ms\n"
             << "      --permutations / --no-permutations   Bounded name variants\n"
             << "      --deep-passive / --no-deep-passive   Additional passive sources\n"

@@ -1,11 +1,13 @@
 #include "../include/dark_nexus.hpp"
 #include "../include/dns_engine.hpp"
+#include "../include/dns_response.hpp"
 #include "../include/output.hpp"
 #include "subdomain_common.hpp"
 #include "subdomain_dns.hpp"
 #include "atomic_file.hpp"
 #include "dns_query.hpp"
 #include <curl/curl.h>
+#include <array>
 #include <fstream>
 #include <random>
 #include <unordered_map>
@@ -13,9 +15,12 @@
 #include <deque>
 #include <cctype>
 #include <cstdint>
+#include <cstdlib>
+#include <limits>
 #include <optional>
 #include <exception>
 #include <filesystem>
+#include <sys/ioctl.h>
 #include <nlohmann/json.hpp>
 #include "../include/security.hpp"
 #include "../include/user_agents.hpp"
@@ -71,6 +76,18 @@ public:
         }
     }
 
+    bool wait_idle_for(std::chrono::milliseconds timeout) {
+        std::unique_lock<std::mutex> lk(mtx_);
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        while (!q_.empty() || active_ != 0) {
+            if (g_cancel_token.cancelled) { q_.clear(); not_full_.notify_all(); }
+            if (q_.empty() && active_ == 0) return true;
+            if (std::chrono::steady_clock::now() >= deadline) return false;
+            idle_.wait_for(lk, std::chrono::milliseconds(50));
+        }
+        return true;
+    }
+
     void close() {
         { std::lock_guard<std::mutex> lk(mtx_); closed_ = true; }
         not_empty_.notify_all();
@@ -110,12 +127,10 @@ template<class T>
 class PipelineJoinGuard {
     PipelineQueue<T>& queue_;
     std::vector<std::thread>& threads_;
-    int exceptions_ = std::uncaught_exceptions();
 public:
     PipelineJoinGuard(PipelineQueue<T>& queue, std::vector<std::thread>& threads)
         : queue_(queue), threads_(threads) {}
     ~PipelineJoinGuard() {
-        if (std::uncaught_exceptions() > exceptions_) g_cancel_token.cancelled = true;
         queue_.abort();
         for (auto& thread : threads_) if (thread.joinable()) thread.join();
     }
@@ -133,14 +148,18 @@ static void merge_dns_retry(DnsLookupResult& answer, const DnsLookupResult& retr
         answer.ipv4_failed = retry.ipv4_failed;
         answer.ipv4_retryable = retry.ipv4_retryable;
         answer.ipv4_error = retry.ipv4_error;
+        answer.ipv4_attempted = answer.ipv4_attempted || retry.ipv4_attempted;
         answer.ipv4_deadline_exceeded = retry.ipv4_deadline_exceeded;
+        answer.ipv4_failure_kind = retry.ipv4_failure_kind;
     }
     if (answer.ipv6_retryable) {
         answer.ipv6 = retry.ipv6;
         answer.ipv6_failed = retry.ipv6_failed;
         answer.ipv6_retryable = retry.ipv6_retryable;
         answer.ipv6_error = retry.ipv6_error;
+        answer.ipv6_attempted = answer.ipv6_attempted || retry.ipv6_attempted;
         answer.ipv6_deadline_exceeded = retry.ipv6_deadline_exceeded;
+        answer.ipv6_failure_kind = retry.ipv6_failure_kind;
     }
     answer.failed = answer.ipv4_failed || answer.ipv6_failed;
     answer.error.clear();
@@ -148,6 +167,60 @@ static void merge_dns_retry(DnsLookupResult& answer, const DnsLookupResult& retr
     if (answer.ipv6_failed) {
         if (!answer.error.empty()) answer.error += "; ";
         answer.error += "AAAA: " + answer.ipv6_error;
+    }
+}
+
+static void derive_family_outcome(const DnsLookupResult& answer, bool is_v4,
+                                  std::string& status_out, std::string& error_out) {
+    const bool explicit_failed = is_v4 ? answer.ipv4_failed : answer.ipv6_failed;
+    const bool other_failed = is_v4 ? answer.ipv6_failed : answer.ipv4_failed;
+    const bool attempted = is_v4 ? answer.ipv4_attempted : answer.ipv6_attempted;
+    const auto& addrs = is_v4 ? answer.ipv4 : answer.ipv6;
+    const auto& fam_err = is_v4 ? answer.ipv4_error : answer.ipv6_error;
+    const bool failed = explicit_failed || (answer.failed && !other_failed && addrs.empty());
+    if (!addrs.empty()) {
+        status_out = "resolved";
+        error_out.clear();
+    } else if (!attempted && g_cancel_token.cancelled) {
+        status_out = "not_checked";
+        error_out.clear();
+    } else if (failed) {
+        status_out = "failed";
+        error_out = sanitize_subdomain_text(fam_err.empty() ? answer.error : fam_err, 256);
+    } else if (attempted) {
+        status_out = "no_records";
+        error_out.clear();
+    } else {
+        status_out = "not_checked";
+        error_out.clear();
+    }
+}
+
+static void merge_family_status(const std::vector<std::string>& merged_addrs,
+                                const std::string& incoming_status,
+                                const std::string& incoming_error,
+                                std::string& status,
+                                std::string& error) {
+    if (!merged_addrs.empty()) {
+        status = "resolved";
+        error.clear();
+        return;
+    }
+    if (incoming_status == "no_records") {
+        status = "no_records";
+        error.clear();
+        return;
+    }
+    if (incoming_status == "failed") {
+        if (status != "no_records") {
+            status = "failed";
+            error = incoming_error;
+        }
+        return;
+    }
+    if (incoming_status == "not_checked" && status.empty()) {
+        status = "not_checked";
+        error.clear();
     }
 }
 
@@ -187,79 +260,130 @@ struct SubResult {
     TechInfo tech;
     bool wildcard_match = false;
     std::string dns_status = "resolved";
-    bool takeover_possible = false;
+    std::string ipv4_status, ipv6_status, ipv4_error, ipv6_error;
     std::size_t report_index = 0;
 };
 
-struct TakeoverSig { std::string cname_pattern, service; std::vector<std::string> fingerprints; };
+enum class WebOutcome { Success, Redirect, Error, OtherResponse, NoResponse, NotChecked, Count };
 
-static const std::vector<TakeoverSig>& takeover_db() {
-    static const std::vector<TakeoverSig> db = {
-        {"github.io",         "GitHub Pages",  {"There isn't a GitHub Pages site here"}},
-        {"herokuapp.com",     "Heroku",         {"No such app"}},
-        {"azurewebsites.net", "Azure App Svc",  {"404 Web Site not found"}},
-        {"cloudfront.net",    "CloudFront",     {"ERROR: The request could not be satisfied"}},
-        {"s3.amazonaws.com",  "AWS S3",         {"NoSuchBucket"}},
-        {"s3-website",        "AWS S3 Website", {"NoSuchBucket"}},
-        {"myshopify.com",     "Shopify",        {"Sorry, this shop is currently unavailable"}},
-        {"ghost.io",          "Ghost",          {"The thing you were looking for is no longer here"}},
-        {"wordpress.com",     "WordPress",      {"Do you want to register"}},
-        {"pantheon.io",       "Pantheon",       {"404 error unknown site"}},
-        {"zendesk.com",       "Zendesk",        {"Help Center Closed"}},
-        {"readme.io",         "ReadMe",         {"Project doesnt exist"}},
-        {"readme.com",        "ReadMe",         {"Project doesnt exist"}},
-        {"surge.sh",          "Surge",          {"project not found"}},
-        {"bitbucket.io",      "Bitbucket",      {"Repository not found"}},
-        {"netlify.app",       "Netlify",        {"Not Found - Request ID"}},
-        {"vercel.app",        "Vercel",         {"DEPLOYMENT_NOT_FOUND"}},
-        {"fly.dev",           "Fly.io",         {"404 Not Found"}},
-        {"render.com",        "Render",         {"There's nothing here, yet"}},
-        {"pages.dev",         "CF Pages",       {"There's nothing here, yet"}},
-        {"webflow.io",        "Webflow",        {"The page you are looking for doesn't exist"}},
-        {"hubspot.com",       "HubSpot",        {"does not exist"}},
-        {"uservoice.com",     "UserVoice",      {"This UserVoice subdomain is currently available"}},
-        {"statuspage.io",     "Statuspage",     {"page not found"}},
-        {"freshdesk.com",     "Freshdesk",      {"There is no helpdesk here"}},
-        {"fastly.net",        "Fastly",         {"Fastly error: unknown domain"}},
-        {"squarespace.com",   "Squarespace",    {"You need to assign a Custom Domain"}},
-        {"wixsite.com",       "Wix",            {"doesn't exist"}},
-        {"acquia-sites.com",  "Acquia",         {"Web Site Not Configured"}},
-    };
-    return db;
+static constexpr std::array<const char*, static_cast<std::size_t>(WebOutcome::Count)> web_outcome_labels{
+    "2xx response", "Redirect", "Error response", "Other response", "No response", "Not checked"
+};
+
+static WebOutcome web_outcome(const SubResult& row) {
+    if (row.http_code.empty()) {
+        return row.http_observations.empty() ? WebOutcome::NotChecked : WebOutcome::NoResponse;
+    }
+    const auto& code = row.http_code;
+    if (code == "304") return WebOutcome::OtherResponse;
+    if (code.front() == '2') return WebOutcome::Success;
+    if (code.front() == '3') return WebOutcome::Redirect;
+    if (code.front() == '4' || code.front() == '5') return WebOutcome::Error;
+    return WebOutcome::OtherResponse;
 }
 
-static std::string takeover_validate(const std::string& sub,
-                                     const std::vector<std::string>& fingerprints) {
+// Access only while holding g_print_mtx. Keep ordinary output above the status line.
+class SubdomainProgressLine {
+    std::string text_;
+
+public:
+    ~SubdomainProgressLine() {
+        std::lock_guard<std::mutex> lock(g_print_mtx);
+        hide();
+        if (!text_.empty()) std::cout << std::flush;
+    }
+
+    void hide() const {
+        if (!text_.empty()) std::cout << "\r\033[2K";
+    }
+
+    void show() const {
+        if (!text_.empty()) std::cout << text_ << std::flush;
+    }
+
+    void update(std::string text) {
+        hide();
+        winsize size{};
+        const auto columns = ioctl(STDOUT_FILENO, TIOCGWINSZ, &size) == 0 && size.ws_col > 0
+            ? static_cast<std::size_t>(size.ws_col) : std::size_t{80};
+        if (text.size() >= columns) text.resize(columns - 1);
+        text_ = std::move(text);
+        show();
+    }
+
+    void clear() {
+        hide();
+        if (!text_.empty()) std::cout << std::flush;
+        text_.clear();
+    }
+};
+
+static std::string observe_cname_http(const SubResult& target,
+                                      const std::vector<std::string>& fingerprints) {
+    auto addresses = target.ips;
+    addresses.insert(addresses.end(), target.ipv6.begin(), target.ipv6.end());
+    if (addresses.empty()) return "UNKNOWN";
     auto lower = [](std::string value) {
-        std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) { return std::tolower(c); });
+        std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
         return value;
     };
-    for (const auto& url : {"https://" + sub, "http://" + sub}) {
+    for (const auto& url : {"https://" + target.sub, "http://" + target.sub}) {
         if (g_cancel_token.cancelled) return "CANCELLED";
-        const auto response = libcurl_get(url, sub, random_ua(), 5);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        const auto response = libcurl_get_deadline(url, deadline, addresses);
+        if (g_cancel_token.cancelled) return "CANCELLED";
         if (response.http_code <= 0) continue;
         if (!response.headers_complete || !response.body_complete) return "UNKNOWN";
-        const auto body = lower(response.body), headers = lower(response.headers);
-        for (const auto& fingerprint : fingerprints) {
-            const auto text = lower(fingerprint);
-            if (body.find(text) != std::string::npos || headers.find(text) != std::string::npos)
-                return "FINGERPRINT_MATCH";
+        if (response.http_code >= 400) {
+            const auto body = lower(response.body);
+            for (const auto& fingerprint : fingerprints) {
+                if (body.find(lower(fingerprint)) != std::string::npos)
+                    return "FINGERPRINT_MATCH";
+            }
         }
-        return response.http_code == 404 ? "POSSIBLE" : "LIVE";
+        return response.http_code == 404 ? "HTTP_404" : "LIVE";
     }
     return "UNREACHABLE";
 }
 
-static std::string auto_find_resolvers() {
-    const char* h_env = getenv("HOME");
-    std::string h = h_env ? h_env : "/root";
-    for (auto& p : std::vector<std::string>{
-        "./resolvers.txt","./resolvers_trusted.txt",
-        h+"/resolvers.txt",
-        "/usr/share/wordlists/resolvers.txt",
-        "/opt/resolvers.txt",
-    }) { if (access(p.c_str(), F_OK)==0) return p; }
-    return "";
+static bool read_bounded_line(std::istream& stream, std::string& line,
+                              std::size_t max_bytes, bool& overlong) {
+    line.clear();
+    overlong = false;
+    if (stream.bad() || stream.eof()) return false;
+    char chunk[1024];
+    bool saw_any = false;
+    while (!g_cancel_token.cancelled) {
+        stream.getline(chunk, static_cast<std::streamsize>(sizeof(chunk)));
+        if (stream.bad()) {
+            line.clear();
+            return false;
+        }
+        const std::streamsize count = stream.gcount();
+        const bool chunk_full = stream.fail() && !stream.eof();
+        std::size_t chars = count > 0 ? static_cast<std::size_t>(count) : 0;
+        if (!chunk_full && !stream.eof() && chars > 0) --chars; // Exclude extracted '\n'.
+        if (chars > 0 || !stream.eof()) saw_any = true;
+        if (!overlong) {
+            if (chars > max_bytes || line.size() > max_bytes - chars) {
+                overlong = true;
+                line.clear();
+            } else if (chars > 0) {
+                line.append(chunk, chars);
+            }
+        }
+        if (!chunk_full) {
+            if (!saw_any) {
+                line.clear();
+                return false;
+            }
+            if (stream.eof() && stream.fail()) stream.clear(std::ios::eofbit);
+            return true;
+        }
+        stream.clear();
+    }
+    line.clear();
+    return false;
 }
 
 void subdomain_scan(const std::string& domain,
@@ -278,11 +402,52 @@ void subdomain_scan(const std::string& domain,
                     int js_budget_seconds)
 {
     std::string scan_domain = domain;
+    {
+        std::lock_guard<std::mutex> lock(g_result_mtx);
+        g_result.subdomain_report_lock_failed = true;
+    }
     std::transform(scan_domain.begin(), scan_domain.end(), scan_domain.begin(),
                    [](unsigned char ch){ return static_cast<char>(std::tolower(ch)); });
     if (!scan_domain.empty() && scan_domain.back() == '.') scan_domain.pop_back();
-    if (!dns_query::valid_name(scan_domain)) throw std::runtime_error("invalid scan domain");
-    if (g_cancel_token.cancelled) return;
+    if (scan_domain.empty() || scan_domain.back() == '.' || !dns_query::valid_name(scan_domain) ||
+        InputGuard::is_valid_ipv4(scan_domain) || InputGuard::is_valid_ipv6(scan_domain))
+        throw std::runtime_error("invalid scan domain");
+    if (g_cancel_token.cancelled) {
+        std::lock_guard<std::mutex> lock(g_result_mtx);
+        if (g_result.subdomain_report_lock && g_result.subdomain_report_lock->matches(scan_domain))
+            g_result.subdomain_report_lock_failed = false;
+        return;
+    }
+    const auto module_start = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point scan_start = module_start;
+    bool owns_monotonic_start = false;
+    {
+        std::lock_guard<std::mutex> lock(g_result_mtx);
+        if (g_result.monotonic_start.has_value()) {
+            scan_start = *g_result.monotonic_start;
+        } else {
+            g_result.monotonic_start = module_start;
+            g_result.duration_ms = 0;
+            owns_monotonic_start = true;
+        }
+    }
+    auto compute_elapsed_ms = [&](std::chrono::steady_clock::time_point now_tp) -> int {
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now_tp - scan_start).count();
+        return static_cast<int>(std::min<long long>(std::max<long long>(0, elapsed), std::numeric_limits<int>::max()));
+    };
+    struct ModuleDurationFinalizer {
+        std::chrono::steady_clock::time_point start_tp;
+        bool reset_monotonic = false;
+        ~ModuleDurationFinalizer() {
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - start_tp).count();
+            const int final_ms = static_cast<int>(
+                std::min<long long>(std::max<long long>(0, elapsed), std::numeric_limits<int>::max()));
+            std::lock_guard<std::mutex> lock(g_result_mtx);
+            g_result.duration_ms = std::max(g_result.duration_ms, final_ms);
+            if (reset_monotonic) g_result.monotonic_start.reset();
+        }
+    } duration_finalizer{scan_start, owns_monotonic_start};
     auto features = requested_features.value_or(SubdomainFeatures{
         do_enrich, do_enrich && deep_passive, do_enrich && deep_passive,
         do_enrich && deep_passive, do_enrich && deep_passive});
@@ -306,38 +471,245 @@ void subdomain_scan(const std::string& domain,
     };
     CurlGlobalGuard curl_guard;
 
-    auto& dns = DnsEngine::get();
-    dns.clear_cache();
-
-    print_section("RESOLVER SETUP");
-    std::string resolver_path = auto_find_resolvers();
-    if (!resolver_path.empty()) {
-        dns.load_resolvers(resolver_path);
-    } else {
-        std::cout << "  using built-in DNS resolvers; optional resolvers.txt is read from the working directory\n";
-    }
-
+    const auto report_paths = OutputWriter::subdomain_report_paths(scan_domain);
     const int HTTP_WORKERS = enrich_active ? std::clamp(max_threads, 1, 512) : 1;
     const int HTTP_TIMEOUT = deep_passive ? 5 : 3;
     const int DNS_BATCH_SIZE = 10000;
+    const auto profile_dns = subdomain_profile::dns_defaults(deep_passive);
     const int DNS_CONCURRENCY_MAX = dns_concurrency > 0 ?
-        std::clamp(dns_concurrency, 16, 2000) : deep_passive ? 512 : 256;
-    const int DNS_RETRIES = std::clamp(dns_retries, 0, 2);
-    const int DNS_TIMEOUT_MS = std::clamp(dns_timeout_ms, 100, 5000);
+        std::clamp(dns_concurrency, 16, 2000) : profile_dns.concurrency;
+    const int DNS_RETRIES = dns_retries >= 0 ?
+        std::clamp(dns_retries, 0, 2) : profile_dns.retries;
+    const int DNS_TIMEOUT_MS = dns_timeout_ms > 0 ?
+        std::clamp(dns_timeout_ms, 100, 5000) : profile_dns.timeout_ms;
     SubdomainJsOptions js_options;
     js_options.workers = std::clamp(js_workers, 1, 8);
     js_options.budget_ms = std::clamp(js_budget_seconds, 1, 300) * 1000;
     int dns_concurrency_current = DNS_CONCURRENCY_MAX;
     SubdomainDnsStats dns_stats;
+    SubdomainProgressLine progress_line;
+    const bool interactive_progress = terminal::interactive() && std::cout.rdbuf() != std::cerr.rdbuf();
     dns_stats.concurrency_initial = dns_stats.concurrency_min =
         dns_stats.concurrency_final = DNS_CONCURRENCY_MAX;
     bool dns_stopped = false;
     unsigned int unavailable_batches = 0;
+    unsigned int clean_slices = 0;
+    unsigned int clean_slices_required = 2;
+    bool probed_up = false;
+    std::atomic<uint64_t> report_revision{0};
     auto publish_dns_stats = [&] {
         std::lock_guard<std::mutex> lock(g_result_mtx);
         g_result.subdomain_dns = dns_stats;
+        report_revision.fetch_add(1, std::memory_order_relaxed);
     };
+    const std::string lock_path = OutputWriter::subdomain_lock_path(scan_domain);
+    const std::string resolver_path = auto_find_resolvers();
+    {
+        std::lock_guard<std::mutex> lock(g_result_mtx);
+        if (!passive_only && !wordlist_path.empty())
+            OutputWriter::register_protected_input(g_result, wordlist_path, "input wordlist");
+        if (!resolver_path.empty())
+            OutputWriter::register_protected_input(g_result, resolver_path, "input DNS resolver file");
+    }
+    print_section("WORDLIST");
+    std::ifstream wordlist_stream;
+    dns_stats.wordlist.source = passive_only ? "disabled" : "builtin";
+    if (!passive_only && !wordlist_path.empty()) {
+        std::error_code error;
+        if (!std::filesystem::is_regular_file(wordlist_path, error))
+            throw std::runtime_error("wordlist must be a readable regular file: " + wordlist_path);
+        for (const auto* destination : {&report_paths.json_path, &report_paths.csv_path, &report_paths.checkpoint_path, &lock_path})
+            OutputWriter::validate_wordlist_destination(wordlist_path, *destination);
+        wordlist_stream.open(wordlist_path);
+        if (!wordlist_stream)
+            throw std::runtime_error("cannot read wordlist: " + wordlist_path);
+        dns_stats.wordlist.source = "file";
+        dns_stats.wordlist.path = wordlist_path;
+        const auto file_size = std::filesystem::file_size(wordlist_path, error);
+        if (!error) dns_stats.wordlist.size_bytes = file_size;
+        std::cout << BLOOD_RED << "  [*] streaming: " << WHITE << sanitize_subdomain_text(wordlist_path, 4096);
+        if (dns_stats.wordlist.size_bytes) std::cout << " (" << *dns_stats.wordlist.size_bytes << " bytes)";
+        std::cout << "\n" << RESET;
+    }
+    if (!resolver_path.empty()) {
+        for (const auto* destination : {&report_paths.json_path, &report_paths.csv_path, &report_paths.checkpoint_path, &lock_path})
+            OutputWriter::validate_resolver_destination(resolver_path, *destination);
+    }
+    const bool stream_file_wordlist = wordlist_stream.is_open();
+    if (passive_only) {
+        std::cout << "  disabled by --passive-only\n";
+    } else if (!stream_file_wordlist) {
+        std::cout << BLOOD_RED << "  [*] builtin (" << WHITE << builtin_wordlist().size()
+                  << " words)\n" << RESET;
+    }
     publish_dns_stats();
+
+    struct CheckpointVersion {
+        uint64_t revision = 0;
+        std::size_t subdomains = 0, candidates = 0, errors = 0, warnings = 0;
+        uint64_t checks = 0;
+        bool operator==(const CheckpointVersion& other) const {
+            return revision == other.revision && subdomains == other.subdomains &&
+                   candidates == other.candidates && errors == other.errors &&
+                   warnings == other.warnings && checks == other.checks;
+        }
+    };
+    std::mutex checkpoint_mtx;
+    const auto checkpoint_interval = std::chrono::seconds(60);
+    std::chrono::steady_clock::time_point last_checkpoint_attempt;
+    bool has_written_checkpoint = false;
+    int last_checkpoint_duration_ms = 0;
+    CheckpointVersion last_checkpoint_version;
+    const auto& checkpoint_file = report_paths.checkpoint_path;
+    auto maybe_write_checkpoint = [&](bool force, const std::string& reason, bool throttle_next = true) {
+        if (g_cancel_token.cancelled) return;
+        ScanResult snapshot;
+        bool checkpoint_ok = false;
+        bool should_log = false;
+        std::string checkpoint_error;
+        size_t snapshot_count = 0;
+
+        {
+            std::lock_guard<std::mutex> ck(checkpoint_mtx);
+            if (g_cancel_token.cancelled) return;
+            auto now = std::chrono::steady_clock::now();
+            if (!force && last_checkpoint_attempt.time_since_epoch().count() != 0 &&
+                now - last_checkpoint_attempt < checkpoint_interval) {
+                return;
+            }
+
+            CheckpointVersion current;
+            {
+                std::lock_guard<std::mutex> lk(g_result_mtx);
+                snapshot_count = g_result.subdomains.size() + g_result.subdomain_candidates.size();
+                current = {report_revision.load(std::memory_order_relaxed),
+                           g_result.subdomains.size(), g_result.subdomain_candidates.size(),
+                           g_result.errors.size(), g_result.warnings.size(),
+                           g_result.subdomain_dns.candidate_checks};
+                if (!force && has_written_checkpoint && current == last_checkpoint_version) return;
+                const int elapsed_ms = compute_elapsed_ms(std::chrono::steady_clock::now());
+                const int checkpoint_duration_ms = std::max(
+                    {g_result.duration_ms, last_checkpoint_duration_ms, elapsed_ms});
+                g_result.duration_ms = checkpoint_duration_ms;
+                last_checkpoint_duration_ms = checkpoint_duration_ms;
+                snapshot = g_result;
+            }
+            snapshot.monotonic_start.reset();
+            if (g_cancel_token.cancelled) return;
+            snapshot.target = scan_domain;
+            const auto by_name = [](const SubEntry& a, const SubEntry& b) { return a.sub < b.sub; };
+            std::sort(snapshot.subdomains.begin(), snapshot.subdomains.end(), by_name);
+            std::sort(snapshot.subdomain_candidates.begin(), snapshot.subdomain_candidates.end(), by_name);
+            if (throttle_next) last_checkpoint_attempt = now;
+
+            try {
+                for (const auto& item : snapshot.protected_inputs) {
+                    if (OutputWriter::paths_conflict(item.path, checkpoint_file)) {
+                        checkpoint_error = "report path conflicts with " + item.description + ": " + checkpoint_file;
+                        break;
+                    }
+                }
+                if (checkpoint_error.empty()) {
+                    const auto content = OutputWriter::subdomain_checkpoint(snapshot, false).dump(
+                        2, ' ', false, nlohmann::json::error_handler_t::replace) + '\n';
+                    if (g_cancel_token.cancelled) return;
+                    checkpoint_ok = write_atomic_file(checkpoint_file, content, checkpoint_error, true,
+                                                      &g_cancel_token.cancelled);
+                }
+            } catch (const std::exception& error) { checkpoint_error = error.what(); }
+            if (checkpoint_ok) {
+                has_written_checkpoint = true;
+                last_checkpoint_version = current;
+            }
+            should_log = true;
+        }
+
+        if (!should_log || g_cancel_token.cancelled) return;
+        std::lock_guard<std::mutex> lk(g_print_mtx);
+        progress_line.hide();
+        if (checkpoint_ok) {
+            std::cout << BLOOD_RED << "  [checkpoint] saved " << WHITE << snapshot_count
+                      << BLOOD_RED << " results -> " << WHITE << checkpoint_file
+                      << BLOOD_RED << " (" << WHITE << reason << BLOOD_RED << ")\n" << RESET;
+        } else {
+            subdomain_warning("checkpoint failed: " + checkpoint_error);
+            std::cout << BLOOD_RED << "  [!] checkpoint failed: " << WHITE
+                      << checkpoint_error << BLOOD_RED << " (" << WHITE
+                      << reason << BLOOD_RED << ")\n" << RESET;
+        }
+        progress_line.show();
+    };
+    // Validate input and acquire inter-process report lock before publishing a checkpoint.
+    {
+        std::lock_guard<std::mutex> lock(g_result_mtx);
+        OutputWriter::hold_subdomain_report_lock(g_result, scan_domain);
+    }
+    maybe_write_checkpoint(true, "scan-start", false);
+    if (g_cancel_token.cancelled) return;
+
+    DnsEngine dns;
+
+    print_section("RESOLVER SETUP");
+    std::vector<std::string> active_resolvers;
+    bool no_healthy_resolvers = false;
+    std::string resolver_stop_detail;
+    try {
+        if (!resolver_path.empty()) {
+            dns.load_resolvers(resolver_path);
+        } else {
+            std::cout << "  using built-in DNS resolvers; optional resolvers.txt is read from the working directory\n";
+        }
+        active_resolvers = dns.active_resolvers();
+        if (active_resolvers.empty()) {
+            no_healthy_resolvers = true;
+            resolver_stop_detail = resolver_path.empty()
+                ? "No healthy DNS resolvers available (0 built-in public resolvers and 0 system resolvers from /etc/resolv.conf passed health checks). Check DNS connectivity or provide a working resolvers.txt."
+                : "No healthy DNS resolvers available. Check resolver connectivity or the configured resolvers.txt.";
+        } else if (resolver_path.empty() && dns.using_system_resolvers()) {
+            subdomain_warning("Built-in DNS resolvers failed health checks; using system DNS from /etc/resolv.conf");
+        }
+    } catch (const NoHealthyResolversError&) {
+        if (g_cancel_token.cancelled) return;
+        no_healthy_resolvers = true;
+        resolver_stop_detail = "No healthy DNS resolvers available: no custom DNS resolver in " +
+            sanitize_subdomain_text(resolver_path, 256) + " passed positive and negative health checks.";
+    } catch (const std::exception&) {
+        if (g_cancel_token.cancelled) return;
+        throw;
+    }
+    if (g_cancel_token.cancelled) return;
+    if (no_healthy_resolvers) {
+        dns_stats.stopped_early = true;
+        dns_stats.stop_reason = resolver_stop_detail;
+        publish_dns_stats();
+        std::cout << "  [!] scan stopped before candidate checks: " << resolver_stop_detail << "\n";
+        subdomain_error(dns_stats.stop_reason);
+        return;
+    }
+
+    std::cout << BLOOD_RED << "  [*] mode: " << WHITE << (deep_passive ? "DEEP" : "FAST")
+              << BLOOD_RED << " | enrichment workers: " << WHITE << HTTP_WORKERS
+              << BLOOD_RED << " | DNS input buffer: " << WHITE << DNS_BATCH_SIZE
+              << BLOOD_RED << " | DNS concurrency: " << WHITE << DNS_CONCURRENCY_MAX
+              << BLOOD_RED << " | DNS retries: " << WHITE << DNS_RETRIES
+              << BLOOD_RED << " | DNS timeout: " << WHITE << DNS_TIMEOUT_MS << "ms"
+              << BLOOD_RED << " | DNS channels: " << WHITE << dns.channel_count()
+              << BLOOD_RED << " | resolver pool: " << WHITE << active_resolvers.size() << "\n" << RESET;
+
+    auto classify_transient_query = [](DnsFailureKind kind, bool deadline, const std::string& err) -> DnsFailureKind {
+        if (deadline || kind == DnsFailureKind::Deadline) return DnsFailureKind::Deadline;
+        if (kind != DnsFailureKind::None) return kind;
+        std::string lower = err;
+        std::transform(lower.begin(), lower.end(), lower.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (lower.find("timeout") != std::string::npos || lower.find("timed out") != std::string::npos)
+            return DnsFailureKind::Timeout;
+        if (lower.find("servfail") != std::string::npos) return DnsFailureKind::Servfail;
+        if (lower.find("refused") != std::string::npos) return DnsFailureKind::ConnRefused;
+        return DnsFailureKind::Other;
+    };
+
+    auto next_dns_progress = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     auto checked_chunks = [&](const std::vector<std::string>& hosts, int slots, int timeout,
                               const std::unordered_map<std::string, DnsLookupResult>* previous,
                               bool candidate_checks) {
@@ -358,15 +730,54 @@ void subdomain_scan(const std::string& domain,
                     const auto old = previous ? previous->find(host) : part.end();
                     const bool selected4 = !previous || (old != previous->end() && old->second.ipv4_retryable);
                     const bool selected6 = !previous || (old != previous->end() && old->second.ipv6_retryable);
-                    auto count = [&](bool selected, bool attempted, bool deadline, bool retryable) {
+                    auto count = [&](bool selected, bool attempted, bool deadline, bool retryable,
+                                     DnsFailureKind kind, const std::string& err) {
                         if (!selected) return;
                         dns_stats.submitted_queries += attempted ? 1 : 0;
                         dns_stats.deadline_queries += deadline ? 1 : 0;
                         dns_stats.unattempted_queries += !attempted && deadline ? 1 : 0;
-                        dns_stats.temporary_failures += attempted && retryable && !deadline ? 1 : 0;
+                        if (deadline) {
+                            ++dns_stats.transient_failures.deadline_queries;
+                        } else if (attempted && retryable) {
+                            ++dns_stats.temporary_failures;
+                            switch (classify_transient_query(kind, deadline, err)) {
+                                case DnsFailureKind::Timeout: ++dns_stats.transient_failures.timeout_queries; break;
+                                case DnsFailureKind::Servfail: ++dns_stats.transient_failures.servfail_queries; break;
+                                case DnsFailureKind::ConnRefused: ++dns_stats.transient_failures.refused_queries; break;
+                                case DnsFailureKind::Deadline: ++dns_stats.transient_failures.deadline_queries; break;
+                                case DnsFailureKind::None:
+                                case DnsFailureKind::Other: ++dns_stats.transient_failures.other_queries; break;
+                            }
+                        }
                     };
-                    count(selected4, answer.ipv4_attempted, answer.ipv4_deadline_exceeded, answer.ipv4_retryable);
-                    count(selected6, answer.ipv6_attempted, answer.ipv6_deadline_exceeded, answer.ipv6_retryable);
+                    count(selected4, answer.ipv4_attempted, answer.ipv4_deadline_exceeded, answer.ipv4_retryable,
+                          answer.ipv4_failure_kind, answer.ipv4_error);
+                    count(selected6, answer.ipv6_attempted, answer.ipv6_deadline_exceeded, answer.ipv6_retryable,
+                          answer.ipv6_failure_kind, answer.ipv6_error);
+                }
+                publish_dns_stats();
+            } else {
+                for (const auto& [host, answer] : part) {
+                    const auto old = previous ? previous->find(host) : part.end();
+                    const bool selected4 = !previous || (old != previous->end() && old->second.ipv4_retryable);
+                    const bool selected6 = !previous || (old != previous->end() && old->second.ipv6_retryable);
+                    auto count_wc = [&](bool selected, bool attempted, bool deadline, bool retryable,
+                                        DnsFailureKind kind, const std::string& err) {
+                        if (!selected) return;
+                        if (deadline) {
+                            ++dns_stats.wildcard_retries.deadline_queries;
+                            return;
+                        }
+                        if (!attempted || !retryable) return;
+                        if (classify_transient_query(kind, deadline, err) == DnsFailureKind::Timeout)
+                            ++dns_stats.wildcard_retries.timeout_queries;
+                        else
+                            ++dns_stats.wildcard_retries.resolver_error_queries;
+                    };
+                    count_wc(selected4, answer.ipv4_attempted, answer.ipv4_deadline_exceeded, answer.ipv4_retryable,
+                             answer.ipv4_failure_kind, answer.ipv4_error);
+                    count_wc(selected6, answer.ipv6_attempted, answer.ipv6_deadline_exceeded, answer.ipv6_retryable,
+                             answer.ipv6_failure_kind, answer.ipv6_error);
                 }
                 publish_dns_stats();
             }
@@ -374,38 +785,6 @@ void subdomain_scan(const std::string& domain,
         }
         return answers;
     };
-
-    std::cout << BLOOD_RED << "  [*] mode: " << WHITE << (deep_passive ? "DEEP" : "FAST")
-              << BLOOD_RED << " | enrichment workers: " << WHITE << HTTP_WORKERS
-              << BLOOD_RED << " | DNS input buffer: " << WHITE << DNS_BATCH_SIZE
-              << BLOOD_RED << " | DNS concurrency: " << WHITE << DNS_CONCURRENCY_MAX
-              << BLOOD_RED << " | DNS retries: " << WHITE << DNS_RETRIES
-              << BLOOD_RED << " | DNS timeout: " << WHITE << DNS_TIMEOUT_MS << "ms"
-              << BLOOD_RED << " | DNS channels: " << WHITE << dns.channel_count()
-              << BLOOD_RED << " | resolver pool: " << WHITE << dns.resolver_count() << "\n" << RESET;
-
-    print_section("WORDLIST");
-    std::ifstream wordlist_stream;
-    bool stream_file_wordlist = false;
-    if (!passive_only && !wordlist_path.empty()) {
-            std::error_code error;
-            if (!std::filesystem::is_regular_file(wordlist_path, error))
-                throw std::runtime_error("wordlist must be a readable regular file: " + wordlist_path);
-            wordlist_stream.open(wordlist_path);
-            if (wordlist_stream.is_open()) {
-                stream_file_wordlist = true;
-                std::cout << BLOOD_RED << "  [*] streaming: " << WHITE
-                          << wordlist_path << "\n" << RESET;
-            } else {
-                throw std::runtime_error("cannot read wordlist: " + wordlist_path);
-            }
-    }
-    if (passive_only) {
-        std::cout << "  disabled by --passive-only\n";
-    } else if (!stream_file_wordlist) {
-        std::cout << BLOOD_RED << "  [*] builtin (" << WHITE << builtin_wordlist().size()
-                  << BLOOD_RED << " words)\n" << RESET;
-    }
 
     print_section("WILDCARD CHECK");
     struct NormalizedIpSet {
@@ -427,7 +806,9 @@ void subdomain_scan(const std::string& domain,
     };
 
     enum class WildcardState { Clear, Wildcard, Unknown };
+    enum class UnknownReason { Cancelled, ProbeFailure, Inconclusive, Unprobeable };
     std::unordered_map<std::string, WildcardState> wildcard_scopes;
+    std::unordered_map<std::string, UnknownReason> unknown_reasons;
     constexpr std::size_t max_wildcard_scopes = 64;
     auto scope_for = [](const std::string& host) { return host.substr(host.find('.') + 1); };
     bool scope_limit_warned = false;
@@ -445,6 +826,7 @@ void subdomain_scan(const std::string& domain,
                 continue;
             }
             wildcard_scopes.emplace(parent, WildcardState::Unknown);
+            unknown_reasons[parent] = UnknownReason::Cancelled; // replaced when probes are evaluated
             std::vector<std::string> names;
             const int count = parent == scan_domain ? 6 : 3;
             for (int i = 0; i < count; ++i) {
@@ -453,6 +835,7 @@ void subdomain_scan(const std::string& domain,
                 names.push_back(std::move(name));
             }
             if (names.size() != static_cast<std::size_t>(count)) {
+                unknown_reasons[parent] = UnknownReason::Unprobeable;
                 subdomain_warning("Wildcard scope cannot be probed within the DNS name length limit; branch remains uncertain");
                 continue;
             }
@@ -483,17 +866,18 @@ void subdomain_scan(const std::string& domain,
             if (g_cancel_token.cancelled) break;
             const int retry_concurrency = std::max(16, concurrency / 2);
             const int retry_timeout = std::min(5000, DNS_TIMEOUT_MS * (attempt + 2));
-            {
-                std::lock_guard<std::mutex> lock(g_print_mtx);
-                std::cout << "  [wildcard retry " << attempt + 1 << '/' << DNS_RETRIES << "] "
-                          << retry_names.size() << " probes; concurrency=" << retry_concurrency
-                          << " timeout=" << retry_timeout << "ms\n";
-            }
+            ++dns_stats.wildcard_retries.retry_batches;
+            dns_stats.wildcard_retries.retry_probes += retry_names.size();
             const auto retried = checked_chunks(retry_names, retry_concurrency, retry_timeout, &answers, false);
             for (const auto& name : retry_names) {
                 const auto found = retried.find(name);
-                if (found != retried.end()) merge_dns_retry(answers.at(name), found->second);
+                if (found == retried.end()) continue;
+                auto& entry = answers.at(name);
+                const bool was_failed = entry.failed;
+                merge_dns_retry(entry, found->second);
+                if (was_failed && !entry.failed) ++dns_stats.wildcard_retries.recovered_probes;
             }
+            publish_dns_stats();
         }
         for (const auto& [parent, names] : pending) {
             std::size_t positive = 0;
@@ -507,76 +891,155 @@ void subdomain_scan(const std::string& domain,
             const auto state = positive >= 2 ? WildcardState::Wildcard :
                 positive == 0 && !incomplete ? WildcardState::Clear : WildcardState::Unknown;
             wildcard_scopes.at(parent) = state;
-            if (state == WildcardState::Wildcard) {
-                subdomain_warning("Wildcard DNS detected under " + parent +
-                    "; generated names are skipped regardless of address rotation, independent names remain uncertain");
-            } else if (state == WildcardState::Unknown) {
-                subdomain_warning("Wildcard DNS check incomplete or inconsistent under " + parent +
-                    "; generated names are skipped and independent names remain uncertain");
+            if (state == WildcardState::Unknown) {
+                const auto reason = g_cancel_token.cancelled ? UnknownReason::Cancelled :
+                    incomplete ? UnknownReason::ProbeFailure : UnknownReason::Inconclusive;
+                unknown_reasons[parent] = reason;
+                if (reason == UnknownReason::ProbeFailure) {
+                    subdomain_warning("Wildcard DNS check failed under " + parent +
+                        ": probes failed or returned no result after retries; generated names are skipped and independent names remain uncertain");
+                } else if (reason == UnknownReason::Inconclusive) {
+                    subdomain_warning("Wildcard DNS check inconsistent under " + parent +
+                        ": completed probes disagreed; generated names are skipped and independent names remain uncertain");
+                }
+            } else {
+                unknown_reasons.erase(parent);
+                if (state == WildcardState::Wildcard) {
+                    subdomain_warning("Wildcard DNS detected under " + parent +
+                        "; generated names are skipped regardless of address rotation, independent names remain uncertain");
+                }
             }
         }
     };
+    auto refresh_scope_stats = [&] {
+        SubdomainWildcardScopeStats stats;
+        stats.total = static_cast<uint64_t>(wildcard_scopes.size());
+        stats.limit = static_cast<uint64_t>(max_wildcard_scopes);
+        stats.limit_reached = scope_limit_warned;
+        for (const auto& [parent, state] : wildcard_scopes) {
+            if (state == WildcardState::Clear) {
+                ++stats.clear;
+            } else if (state == WildcardState::Wildcard) {
+                ++stats.wildcard;
+            } else {
+                const auto reason = unknown_reasons.find(parent);
+                switch (reason == unknown_reasons.end() ? UnknownReason::Cancelled : reason->second) {
+                    case UnknownReason::ProbeFailure: ++stats.probe_failure; break;
+                    case UnknownReason::Inconclusive: ++stats.inconclusive; break;
+                    case UnknownReason::Unprobeable: ++stats.unprobeable; break;
+                    case UnknownReason::Cancelled: ++stats.cancelled; break;
+                }
+            }
+        }
+        dns_stats.wildcard_scopes = stats;
+        publish_dns_stats();
+    };
     prepare_scopes({scan_domain});
+    refresh_scope_stats();
     const auto root_wildcard = wildcard_scopes.count(scan_domain) ?
         wildcard_scopes.at(scan_domain) : WildcardState::Unknown;
+    const auto root_unknown_reason = unknown_reasons.count(scan_domain) ?
+        unknown_reasons.at(scan_domain) : UnknownReason::Cancelled;
     std::cout << "  " << (root_wildcard == WildcardState::Wildcard ? "wildcard DNS detected; generated names in this branch will be skipped" :
-        root_wildcard == WildcardState::Unknown ? "wildcard check inconclusive; generated names in this branch will be skipped" :
+        root_wildcard == WildcardState::Unknown ?
+            (root_unknown_reason == UnknownReason::ProbeFailure ?
+                "wildcard check failed (probe errors after retries); generated names in this branch will be skipped" :
+             root_unknown_reason == UnknownReason::Unprobeable ?
+                "wildcard check skipped (domain exceeds DNS probe name length limit); generated names in this branch will be skipped" :
+                "wildcard check inconclusive; generated names in this branch will be skipped") :
         "no wildcard observed in completed root probes") << '\n';
 
     print_section("PASSIVE ENUM");
     if (g_cancel_token.cancelled) return;
     std::set<std::string> passive_subs;
 
-    std::cout << BLOOD_RED << "  [*] " << WHITE << "crt.sh" << BLOOD_RED << "...\n" << RESET;
-    passive_crtsh(scan_domain, passive_subs);
-    std::cout << BLOOD_RED << "  [+] crt.sh +" << WHITE << passive_subs.size() << "\n" << RESET;
-
-    if (use_deep_passive_sources) {
-
-        struct PassiveTask { std::string name; std::function<void(std::set<std::string>&)> fn; };
-        std::vector<PassiveTask> tasks = {
-            {"HackerTarget",   [&](std::set<std::string>& o){ passive_hackertarget(scan_domain,o); }},
-            {"AlienVault OTX", [&](std::set<std::string>& o){ passive_alienvault(scan_domain,o); }},
-            {"urlscan.io",     [&](std::set<std::string>& o){ passive_urlscan(scan_domain,o); }},
-            {"RapidDNS",       [&](std::set<std::string>& o){ passive_rapiddns(scan_domain,o); }},
-            {"ThreatCrowd",    [&](std::set<std::string>& o){ passive_threatcrowd(scan_domain,o); }},
-            {"DNSDumpster",    [&](std::set<std::string>& o){ passive_dnsdumpster(scan_domain,o); }},
-            {"MX/TXT/NS/SRV", [&](std::set<std::string>& o){ dns_extra_records(scan_domain,o); }},
-        };
-        if (getenv("VT_API_KEY"))     tasks.push_back({"VirusTotal",     [&](std::set<std::string>& o){ passive_virustotal(scan_domain,o); }});
-        if (getenv("ST_API_KEY"))     tasks.push_back({"SecurityTrails", [&](std::set<std::string>& o){ passive_securitytrails(scan_domain,o); }});
-        if (getenv("SHODAN_API_KEY")) tasks.push_back({"Shodan",         [&](std::set<std::string>& o){ passive_shodan(scan_domain,o); }});
-        if (getenv("CENSYS_API_ID"))  tasks.push_back({"Censys",         [&](std::set<std::string>& o){ passive_censys(scan_domain,o); }});
-
-        std::vector<std::pair<std::string, std::set<std::string>>> results_per_source(tasks.size());
-        ThreadPool passive_pool(std::min<std::size_t>(tasks.size(), 12));
-        std::vector<std::future<void>> passive_futures;
-        for (size_t i=0; i<tasks.size(); i++) {
-            passive_futures.push_back(passive_pool.submit([&,i](){
-                if (g_cancel_token.cancelled) return;
-                try { tasks[i].fn(results_per_source[i].second); }
-                catch (const std::exception& error) {
-                    subdomain_warning(tasks[i].name + ": " + error.what());
-                }
-                results_per_source[i].first = tasks[i].name;
-                std::lock_guard<std::mutex> lk(g_print_mtx);
-                std::cout << BLOOD_RED << "  [+] " << WHITE << std::left << std::setw(18)
-                          << tasks[i].name << BLOOD_RED << "+" << WHITE
-                          << results_per_source[i].second.size() << "\n" << RESET;
-            }));
+    using PassiveSource = std::function<bool(const std::string&, std::set<std::string>&)>;
+    auto run_passive_source = [&](const char* name, const PassiveSource& source, std::set<std::string>& names) {
+        if (g_cancel_token.cancelled) return false;
+        bool succeeded = false;
+        try {
+            succeeded = source(scan_domain, names);
+        } catch (const std::exception& error) {
+            subdomain_warning(std::string(name) + ": " + error.what());
         }
-        for (auto& future : passive_futures) future.get();
+        if (g_cancel_token.cancelled) return false;
+        std::lock_guard<std::mutex> lock(g_print_mtx);
+        std::cout << BLOOD_RED << (succeeded ? "  [+] " : "  [!] ") << WHITE << name;
+        if (succeeded) {
+            std::cout << BLOOD_RED << " +" << WHITE << names.size();
+        } else {
+            std::cout << YELLOW << " failed";
+        }
+        std::cout << "\n" << RESET;
+        return succeeded;
+    };
+    std::cout << BLOOD_RED << "  [*] " << WHITE << "crt.sh" << BLOOD_RED << "...\n" << RESET;
+    bool passive_succeeded = run_passive_source("crt.sh", passive_crtsh, passive_subs);
 
-        for (auto& [name, subs] : results_per_source)
-            for (auto& s : subs) passive_subs.insert(s);
-    }
+    constexpr std::size_t max_passive_candidates = 50000;
+    bool passive_limit_hit = false;
     {
         std::set<std::string> normalized;
-        for (const auto& candidate : passive_subs)
-            if (auto name = normalize_subdomain_name(candidate, scan_domain)) normalized.insert(*name);
+        auto merge_passive_set = [&](std::set<std::string>& source) {
+            for (const auto& candidate : source) {
+                const auto name = normalize_subdomain_name(candidate, scan_domain);
+                if (!name || normalized.count(*name)) continue;
+                if (normalized.size() >= max_passive_candidates) {
+                    passive_limit_hit = true;
+                    break;
+                }
+                normalized.insert(*name);
+            }
+            source.clear();
+        };
+        merge_passive_set(passive_subs);
+        if (use_deep_passive_sources && !g_cancel_token.cancelled) {
+            struct PassiveTask { const char* name; PassiveSource source; };
+            std::vector<PassiveTask> tasks = {
+                {"HackerTarget",   passive_hackertarget},
+                {"AlienVault OTX", passive_alienvault},
+                {"urlscan.io",     passive_urlscan},
+                {"RapidDNS",       passive_rapiddns},
+                {"ThreatCrowd",    passive_threatcrowd},
+                {"DNSDumpster",    passive_dnsdumpster},
+                {"MX/TXT/NS/SRV",  [&](const std::string& domain, std::set<std::string>& names) {
+                    return dns_extra_records(domain, active_resolvers.front(), names);
+                }},
+            };
+            auto has_credential = [](const char* name) {
+                const auto* value = std::getenv(name);
+                return value && *value;
+            };
+            if (has_credential("VT_API_KEY")) tasks.push_back({"VirusTotal", passive_virustotal});
+            if (has_credential("ST_API_KEY")) tasks.push_back({"SecurityTrails", passive_securitytrails});
+            if (has_credential("SHODAN_API_KEY")) tasks.push_back({"Shodan", passive_shodan});
+            if (has_credential("CENSYS_API_ID") && has_credential("CENSYS_API_SECRET"))
+                tasks.push_back({"Censys", passive_censys});
+
+            std::vector<std::set<std::string>> results_per_source(tasks.size());
+            ThreadPool passive_pool(std::min<std::size_t>(tasks.size(), 12));
+            std::vector<std::future<bool>> passive_futures;
+            passive_futures.reserve(tasks.size());
+            for (std::size_t i = 0; i < tasks.size(); ++i) {
+                passive_futures.push_back(passive_pool.submit([&, i]() {
+                    return run_passive_source(tasks[i].name, tasks[i].source, results_per_source[i]);
+                }));
+            }
+            for (auto& future : passive_futures) {
+                if (future.get()) passive_succeeded = true;
+            }
+            for (auto& names : results_per_source) merge_passive_set(names);
+        }
         passive_subs = std::move(normalized);
     }
+    if (passive_limit_hit)
+        subdomain_warning("Passive candidate limit of 50000 reached; additional names were skipped");
     std::cout << BLOOD_RED << "  [=] total passive: " << WHITE << passive_subs.size() << "\n" << RESET;
+    if (g_cancel_token.cancelled) return;
+    if (passive_only && !passive_succeeded) {
+        subdomain_error("All enabled passive sources failed");
+        if (passive_subs.empty()) return;
+    }
 
     std::mutex state_mtx;
     std::size_t js_cache_bytes = 0, js_cache_entries = 0;
@@ -598,78 +1061,37 @@ void subdomain_scan(const std::string& domain,
         ss << std::fixed << std::setprecision(1) << rate;
         return ss.str();
     };
-    std::mutex checkpoint_mtx;
-    const auto checkpoint_interval = std::chrono::seconds(60);
-    std::chrono::steady_clock::time_point last_checkpoint_attempt;
-    size_t last_checkpoint_count = 0;
-    uint64_t last_checkpoint_checks = 0;
-    const std::string checkpoint_file = scan_domain + "_subdomains_checkpoint.json";
-    auto maybe_write_checkpoint = [&](bool force, const std::string& reason) {
-        ScanResult snapshot;
-        bool checkpoint_ok = false;
-        bool should_log = false;
-        std::string checkpoint_error;
-        size_t snapshot_count = 0;
-
-        {
-            std::lock_guard<std::mutex> ck(checkpoint_mtx);
-            auto now = std::chrono::steady_clock::now();
-            if (!force && last_checkpoint_attempt.time_since_epoch().count() != 0 &&
-                now - last_checkpoint_attempt < checkpoint_interval) {
-                return;
-            }
-            last_checkpoint_attempt = now;
-
-            {
-                std::lock_guard<std::mutex> lk(g_result_mtx);
-                snapshot_count = g_result.subdomains.size() + g_result.subdomain_candidates.size();
-                if (!force && snapshot_count == last_checkpoint_count &&
-                    g_result.subdomain_dns.candidate_checks == last_checkpoint_checks) return;
-                snapshot = g_result;
-            }
-
-            try {
-                checkpoint_ok = write_atomic_file(checkpoint_file,
-                    OutputWriter::subdomain_checkpoint(snapshot, false).dump(2, ' ', false,
-                        nlohmann::json::error_handler_t::replace) + '\n', checkpoint_error);
-            } catch (const std::exception& error) { checkpoint_error = error.what(); }
-            if (checkpoint_ok) {
-                last_checkpoint_count = snapshot_count;
-                last_checkpoint_checks = snapshot.subdomain_dns.candidate_checks;
-            }
-            should_log = true;
-        }
-
-        if (!should_log) return;
-        std::lock_guard<std::mutex> lk(g_print_mtx);
-        if (checkpoint_ok) {
-            std::cout << BLOOD_RED << "  [checkpoint] saved " << WHITE << snapshot_count
-                      << BLOOD_RED << " results -> " << WHITE << checkpoint_file
-                      << BLOOD_RED << " (" << WHITE << reason << BLOOD_RED << ")\n" << RESET;
-        } else {
-            subdomain_warning("checkpoint failed: " + checkpoint_error);
-            std::cout << BLOOD_RED << "  [!] checkpoint failed: " << WHITE
-                      << checkpoint_error << BLOOD_RED << " (" << WHITE
-                      << reason << BLOOD_RED << ")\n" << RESET;
-        }
-    };
-
     auto entry_from_result = [](const SubResult& result) {
         SubEntry entry;
         entry.sub = result.sub; entry.ips = result.ips; entry.ipv6 = result.ipv6;
         entry.cname = result.cname; entry.http_code = result.http_code;
         entry.server = result.server; entry.title = result.title; entry.source = result.source;
         entry.waf = result.waf.name; entry.language = result.tech.language; entry.cms = result.tech.cms;
-        entry.wildcard_match = result.wildcard_match; entry.takeover_possible = result.takeover_possible;
+        entry.waf_confidence = result.waf.confidence;
+        entry.wildcard_match = result.wildcard_match;
         entry.dns_status = result.dns_status;
+        entry.ipv4_status = result.ipv4_status; entry.ipv6_status = result.ipv6_status;
+        entry.ipv4_error = result.ipv4_error; entry.ipv6_error = result.ipv6_error;
         entry.http_observations = result.http_observations;
         entry.stack = result.tech.stack; entry.doh_fallback = result.doh_fallback;
         entry.discovery_sources = result.discovery_sources;
         return entry;
     };
-    std::atomic<std::size_t> wildcard_filtered{0};
     std::atomic<bool> doh_scope_warned{false};
-    std::size_t unchecked_filtered = 0;
+    constexpr std::size_t max_retained_observations = 100000;
+    constexpr std::size_t max_addresses_per_family = 16;
+    auto bound_addresses = [&](std::vector<std::string> addresses) {
+        auto normalized = normalize_ip_set(std::move(addresses)).ips;
+        if (normalized.size() > max_addresses_per_family) {
+            if (dns_stats.dropped_addresses == 0)
+                subdomain_error("Subdomain report truncated address lists exceeding 16 addresses per family");
+            dns_stats.dropped_addresses += normalized.size() - max_addresses_per_family;
+            normalized.resize(max_addresses_per_family);
+        }
+        if (normalized.capacity() <= max_addresses_per_family) return normalized;
+        // Deduplication and resizing keep the original capacity.
+        return std::vector<std::string>(normalized.begin(), normalized.end());
+    };
     auto report_rows = [&](const SubResult& result) -> std::vector<SubEntry>& {
         return result.dns_status == "resolved" ? g_result.subdomains : g_result.subdomain_candidates;
     };
@@ -690,6 +1112,9 @@ void subdomain_scan(const std::string& domain,
         // Native wildcard probes cannot establish the view of a different DoH provider.
         const auto classification = !provider.empty() || scope == wildcard_scopes.end() ?
             WildcardState::Unknown : scope->second;
+        std::string v4_status, v4_error, v6_status, v6_error;
+        derive_family_outcome(answer, true, v4_status, v4_error);
+        derive_family_outcome(answer, false, v6_status, v6_error);
         const auto previous = result_indices.find(host);
         if (previous != result_indices.end()) {
             auto& result = results.at(previous->second);
@@ -705,8 +1130,15 @@ void subdomain_scan(const std::string& domain,
                 result.ips.insert(result.ips.end(), answer.ipv4.begin(), answer.ipv4.end());
                 result.ipv6.insert(result.ipv6.end(), answer.ipv6.begin(), answer.ipv6.end());
             }
-            result.ips = normalize_ip_set(std::move(result.ips)).ips;
-            result.ipv6 = normalize_ip_set(std::move(result.ipv6)).ips;
+            result.ips = bound_addresses(std::move(result.ips));
+            result.ipv6 = bound_addresses(std::move(result.ipv6));
+            if (native_recovery) {
+                result.ipv4_status = v4_status; result.ipv4_error = v4_error;
+                result.ipv6_status = v6_status; result.ipv6_error = v6_error;
+            } else {
+                merge_family_status(result.ips, v4_status, v4_error, result.ipv4_status, result.ipv4_error);
+                merge_family_status(result.ipv6, v6_status, v6_error, result.ipv6_status, result.ipv6_error);
+            }
             add_source(result, source_hint);
             if (!provider.empty()) result.doh_fallback = provider;
             std::lock_guard<std::mutex> report_lock(g_result_mtx);
@@ -721,21 +1153,30 @@ void subdomain_scan(const std::string& domain,
                 candidates.pop_back();
                 result.report_index = g_result.subdomains.size();
                 g_result.subdomains.push_back(entry_from_result(result));
+                report_revision.fetch_add(1, std::memory_order_relaxed);
                 ++found_count;
                 return previous->second;
             }
             report_rows(result).at(result.report_index) = entry_from_result(result);
+            report_revision.fetch_add(1, std::memory_order_relaxed);
+            return std::nullopt;
+        }
+        if (results.size() >= max_retained_observations) {
+            if (dns_stats.dropped_observations++ == 0)
+                subdomain_error("Subdomain observation limit of 100000 reached; additional observations were not retained");
             return std::nullopt;
         }
         SubResult result;
         result.sub = host; result.ips = answer.ipv4; result.ipv6 = answer.ipv6;
-        result.ips = normalize_ip_set(std::move(result.ips)).ips;
-        result.ipv6 = normalize_ip_set(std::move(result.ipv6)).ips;
+        result.ips = bound_addresses(std::move(result.ips));
+        result.ipv6 = bound_addresses(std::move(result.ipv6));
         if (!provider.empty() && !doh_scope_warned.exchange(true))
             subdomain_warning("DoH observations remain uncertain: wildcard checks were performed through the configured DNS resolvers, not the DoH providers");
         result.wildcard_match = classification == WildcardState::Wildcard;
         result.dns_status = result.wildcard_match ? "wildcard" :
             classification == WildcardState::Clear ? "resolved" : "uncertain";
+        result.ipv4_status = v4_status; result.ipv4_error = v4_error;
+        result.ipv6_status = v6_status; result.ipv6_error = v6_error;
         add_source(result, source_hint);
         result.doh_fallback = provider;
         {
@@ -743,6 +1184,7 @@ void subdomain_scan(const std::string& domain,
             auto& rows = report_rows(result);
             result.report_index = rows.size();
             rows.push_back(entry_from_result(result));
+            report_revision.fetch_add(1, std::memory_order_relaxed);
         }
         const bool resolved = result.dns_status == "resolved";
         const auto index = results.size();
@@ -768,7 +1210,7 @@ void subdomain_scan(const std::string& domain,
                 addresses.insert(addresses.end(), result.ipv6.begin(), result.ipv6.end());
                 auto response = fast_probe(sub, HTTP_TIMEOUT, head_only, addresses);
                 result.http_observations = std::move(response.attempts);
-                if (features.js && !head_only && is_html_response(response)) {
+                if (!g_cancel_token.cancelled && features.js && !head_only && is_html_response(response)) {
                     std::lock_guard<std::mutex> lock(state_mtx);
                     constexpr std::size_t cache_limit = 2 * 1024 * 1024;
                     if (js_cache_entries < 64 && response.body.size() <= cache_limit - js_cache_bytes) {
@@ -781,7 +1223,7 @@ void subdomain_scan(const std::string& domain,
                     result.http_code = std::to_string(response.http_code);
                     if (response.headers_complete) result.server = server_from_headers(response.headers);
                     if (!head_only && response.body_complete) result.title = parse_title(response.body);
-                    if (features.tech && response.headers_complete) {
+                    if (!g_cancel_token.cancelled && features.tech && response.headers_complete) {
                         const auto body = response.body_complete ? response.body : std::string{};
                         result.waf = detect_waf(response.headers, body, response.headers);
                         result.tech = detect_tech(response.headers, body, response.headers);
@@ -797,23 +1239,46 @@ void subdomain_scan(const std::string& domain,
             result.ips = current.ips; result.ipv6 = current.ipv6;
             result.wildcard_match = current.wildcard_match;
             result.dns_status = current.dns_status;
+            result.ipv4_status = current.ipv4_status; result.ipv6_status = current.ipv6_status;
+            result.ipv4_error = current.ipv4_error; result.ipv6_error = current.ipv6_error;
             result.source = current.source; result.doh_fallback = current.doh_fallback;
             result.discovery_sources = current.discovery_sources;
             results.at(index) = result;
             std::lock_guard<std::mutex> report_lock(g_result_mtx);
             g_result.subdomains.at(result.report_index) = entry_from_result(result);
+            report_revision.fetch_add(1, std::memory_order_relaxed);
         }
+        if (g_cancel_token.cancelled) return;
         std::lock_guard<std::mutex> print_lock(g_print_mtx);
-        std::cout << "  " << BOLD << sub << RESET;
-        if (!result.http_code.empty())
-            std::cout << "  HTTP:" << value_color << result.http_code << RESET;
-        if (!result.http_observations.empty() && !result.http_observations.back().body_complete)
-            std::cout << YELLOW << " [HTTP transfer incomplete]" << RESET;
+        progress_line.hide();
+        const auto http_summary = OutputWriter::summarize_subdomain_http(result.http_observations, result.http_code);
+        std::cout << "  " << BOLD << sub << RESET << "  [DNS resolved]";
+        if (http_summary.has_status)
+            std::cout << "  " << value_color << http_summary.status_token << RESET;
+        const auto outcome = static_cast<std::size_t>(web_outcome(result));
+        std::cout << "  [Web: " << web_outcome_labels[outcome] << ']';
+        if (!http_summary.note.empty())
+            std::cout << " " << YELLOW << http_summary.note << RESET;
+        if (!result.waf.name.empty()) {
+            std::cout << "  [WAF: " << value_color << result.waf.name << RESET;
+            if (!result.waf.confidence.empty())
+                std::cout << " (" << result.waf.confidence << ')';
+            std::cout << ']';
+        }
         std::cout << DIM << " (" << result.source << ")" << RESET << '\n';
         print_addresses("IPv4", result.ips);
+        if (result.ipv4_status == "failed")
+            std::cout << "    " << YELLOW << "IPv4:  lookup failed"
+                      << (result.ipv4_error.empty() ? "" : " (" + sanitize_subdomain_text(result.ipv4_error, 120) + ")")
+                      << RESET << '\n';
         print_addresses("IPv6", result.ipv6);
+        if (result.ipv6_status == "failed")
+            std::cout << "    " << YELLOW << "IPv6:  lookup failed"
+                      << (result.ipv6_error.empty() ? "" : " (" + sanitize_subdomain_text(result.ipv6_error, 120) + ")")
+                      << RESET << '\n';
         if (!result.cname.empty())
             std::cout << "    " << value_color << "CNAME: " << result.cname << RESET << '\n';
+        progress_line.show();
     };
 
     print_section("ASYNC DNS + DoH → PIPELINE HTTP");
@@ -848,10 +1313,16 @@ void subdomain_scan(const std::string& domain,
             }
         });
     }
+    auto wait_enrichment_idle = [&](bool close_first) {
+        if (close_first) http_pipe.close();
+        while (!http_pipe.wait_idle_for(std::chrono::milliseconds(200))) {
+            if (!g_cancel_token.cancelled) maybe_write_checkpoint(false, "enrichment");
+        }
+    };
 
     std::size_t doh_attempts = 0;
     std::size_t dns_retry_checks = 0, dns_recovered = 0;
-    std::size_t dns_incomplete = 0, dns_partial = 0;
+    std::size_t dns_incomplete = 0, dns_partial = 0, dns_ipv4_failed = 0, dns_ipv6_failed = 0;
     std::string dns_failure_example;
     auto resolve_and_queue_slice = [&](const std::vector<std::string>& input,
                                        const std::string& source_hint,
@@ -862,8 +1333,10 @@ void subdomain_scan(const std::string& domain,
         parents.reserve(input.size());
         for (const auto& host : input) parents.push_back(scope_for(host));
         prepare_scopes(parents);
+        refresh_scope_stats();
         std::vector<std::string> batch;
         batch.reserve(input.size());
+        auto& skipped = dns_stats.skipped_candidates;
         for (const auto& host : input) {
             if (g_cancel_token.cancelled) break;
             const auto cached = wildcard_scopes.find(scope_for(host));
@@ -871,22 +1344,53 @@ void subdomain_scan(const std::string& domain,
             const bool generated = source_hint == "brute" || source_hint == "permutation";
             const bool independent = !generated || passive_set_uset.count(host);
             if (!independent && scope != WildcardState::Clear) {
-                if (scope == WildcardState::Wildcard) ++wildcard_filtered;
-                else ++unchecked_filtered;
+                if (cached == wildcard_scopes.end()) {
+                    if (scope_limit_warned) ++skipped.scope_limit;
+                } else if (scope == WildcardState::Wildcard) {
+                    ++skipped.wildcard;
+                } else {
+                    const auto reason = unknown_reasons.find(cached->first);
+                    switch (reason == unknown_reasons.end() ? UnknownReason::Cancelled : reason->second) {
+                        case UnknownReason::ProbeFailure: ++skipped.probe_failure; break;
+                        case UnknownReason::Inconclusive: ++skipped.inconclusive; break;
+                        case UnknownReason::Unprobeable: ++skipped.unprobeable; break;
+                        case UnknownReason::Cancelled: break; // only after cancellation; run is reported as cancelled
+                    }
+                }
                 continue;
             }
             batch.push_back(host);
         }
+        publish_dns_stats();
         if (batch.empty() || g_cancel_token.cancelled) return;
         auto answers = checked_chunks(batch, dns_concurrency_current, DNS_TIMEOUT_MS, nullptr, true);
         const auto temporary_failures = std::count_if(answers.begin(), answers.end(), [](const auto& entry) {
             return (entry.second.ipv4_attempted && entry.second.ipv4_retryable && !entry.second.ipv4_deadline_exceeded) ||
                    (entry.second.ipv6_attempted && entry.second.ipv6_retryable && !entry.second.ipv6_deadline_exceeded);
         });
-        if (temporary_failures > 0 && static_cast<std::size_t>(temporary_failures) * 20 >= batch.size())
+        const bool any_failed = std::any_of(answers.begin(), answers.end(),
+            [](const auto& entry) { return entry.second.failed; });
+        if (temporary_failures > 0 && static_cast<std::size_t>(temporary_failures) * 20 >= batch.size()) {
             dns_concurrency_current = std::max(16, dns_concurrency_current / 2);
-        else if (temporary_failures == 0 && std::none_of(answers.begin(), answers.end(), [](const auto& entry) { return entry.second.failed; }))
-            dns_concurrency_current = std::min(DNS_CONCURRENCY_MAX, dns_concurrency_current + 64);
+            if (probed_up) clean_slices_required = std::min<unsigned int>(8u, clean_slices_required * 2u);
+            clean_slices = 0;
+            probed_up = false;
+        } else if (temporary_failures > 0 || any_failed) {
+            clean_slices = 0;
+            probed_up = false;
+        } else {
+            if (probed_up) {
+                probed_up = false;
+                clean_slices_required = 2;
+            }
+            ++clean_slices;
+            if (dns_concurrency_current < DNS_CONCURRENCY_MAX && clean_slices >= clean_slices_required) {
+                const int step = std::clamp(dns_concurrency_current / 4, 8, 32);
+                dns_concurrency_current = std::min(DNS_CONCURRENCY_MAX, dns_concurrency_current + step);
+                clean_slices = 0;
+                probed_up = true;
+            }
+        }
 
         dns_stats.concurrency_min = std::min(dns_stats.concurrency_min, dns_concurrency_current);
         dns_stats.concurrency_final = dns_concurrency_current;
@@ -904,12 +1408,6 @@ void subdomain_scan(const std::string& domain,
             if (g_cancel_token.cancelled) break;
             const int retry_concurrency = std::min(256, dns_concurrency_current);
             const int retry_timeout = std::min(5000, DNS_TIMEOUT_MS * (attempt + 2));
-            {
-                std::lock_guard<std::mutex> lock(g_print_mtx);
-                std::cout << "  [dns retry " << attempt + 1 << '/' << DNS_RETRIES << "] "
-                          << retry_hosts.size() << " candidates; concurrency=" << retry_concurrency
-                          << " timeout=" << retry_timeout << "ms\n";
-            }
             dns_retry_checks += retry_hosts.size();
             const auto retried = checked_chunks(retry_hosts, retry_concurrency, retry_timeout, &answers, true);
             for (const auto& host : retry_hosts) {
@@ -939,15 +1437,24 @@ void subdomain_scan(const std::string& domain,
             if (it == answers.end()) {
                 if (!g_cancel_token.cancelled) {
                     ++dns_incomplete;
+                    ++dns_ipv4_failed;
+                    ++dns_ipv6_failed;
                     if (dns_failure_example.empty()) dns_failure_example = "missing DNS result for " + host;
                 }
                 continue;
             }
             auto& answer = it->second;
-            ++dns_checked;
+            const bool unattempted_cancelled = g_cancel_token.cancelled && answer.failed &&
+                !answer.ipv4_attempted && !answer.ipv6_attempted &&
+                answer.ipv4.empty() && answer.ipv6.empty();
+            if (!unattempted_cancelled) ++dns_checked;
             if (answer.failed && !g_cancel_token.cancelled) {
                 ++dns_incomplete;
                 if (!answer.ipv4.empty() || !answer.ipv6.empty()) ++dns_partial;
+                const bool v4_fail = answer.ipv4_failed || (!answer.ipv6_failed && answer.ipv4.empty());
+                const bool v6_fail = answer.ipv6_failed || (!answer.ipv4_failed && answer.ipv6.empty());
+                if (v4_fail) ++dns_ipv4_failed;
+                if (v6_fail) ++dns_ipv6_failed;
                 if (dns_failure_example.empty()) dns_failure_example = host + ": " + answer.error;
             }
             if (const auto index = retain_dns(host, answer, resolved_doh_provider, source_hint))
@@ -956,6 +1463,8 @@ void subdomain_scan(const std::string& domain,
         dns_stats.candidate_checks = static_cast<uint64_t>(dns_checked.load());
         dns_stats.incomplete_checks = dns_incomplete;
         dns_stats.partial_checks = dns_partial;
+        dns_stats.ipv4_failed_checks = dns_ipv4_failed;
+        dns_stats.ipv6_failed_checks = dns_ipv6_failed;
         dns_stats.retry_checks = dns_retry_checks;
         dns_stats.recovered_checks = dns_recovered;
         publish_dns_stats();
@@ -981,10 +1490,19 @@ void subdomain_scan(const std::string& domain,
         std::vector<std::future<void>> futures;
         for (const auto& host : fallback) futures.push_back(pool.submit([&, host] {
             if (g_cancel_token.cancelled) return;
-            std::string provider_a, provider_aaaa;
+            std::string provider_a, provider_aaaa, err_a, err_aaaa;
             DnsLookupResult answer;
-            answer.ipv4 = doh_query(host, "A", &provider_a);
-            if (!g_cancel_token.cancelled) answer.ipv6 = doh_query(host, "AAAA", &provider_aaaa);
+            answer.ipv4_attempted = true;
+            answer.ipv4 = doh_query(host, "A", &provider_a, &err_a);
+            answer.ipv4_failed = provider_a.empty();
+            if (answer.ipv4_failed) answer.ipv4_error = err_a.empty() ? "DoH A lookup failed" : err_a;
+            if (!g_cancel_token.cancelled) {
+                answer.ipv6_attempted = true;
+                answer.ipv6 = doh_query(host, "AAAA", &provider_aaaa, &err_aaaa);
+                answer.ipv6_failed = provider_aaaa.empty();
+                if (answer.ipv6_failed) answer.ipv6_error = err_aaaa.empty() ? "DoH AAAA lookup failed" : err_aaaa;
+            }
+            answer.failed = answer.ipv4_failed || answer.ipv6_failed;
             std::string provider = answer.ipv4.empty() ? "" : provider_a;
             if (!answer.ipv6.empty() && !provider_aaaa.empty() && provider_aaaa != provider) {
                 if (!provider.empty()) provider += ',';
@@ -997,25 +1515,64 @@ void subdomain_scan(const std::string& domain,
                 http_pipe.push({*index});
         }));
         for (auto& future : futures) future.get();
+        publish_dns_stats();
     };
 
     auto resolve_and_queue_batch = [&](const std::vector<std::string>& input,
                                        const std::string& source, bool allow_doh,
                                        const std::string& provider) {
+        const bool wordlist_stage = source == "brute";
+        const auto stage = wordlist_stage ? "wordlist" : source.c_str();
+        auto update_progress = [&] {
+            std::ostringstream line;
+            line << '[' << stage << ']';
+            if (wordlist_stage) line << " lines read " << dns_stats.wordlist.lines_read;
+            line << " | DNS " << dns_stats.candidate_checks
+                 << " | resolved " << found_count.load()
+                 << " | timeouts " << dns_stats.transient_failures.timeout_queries;
+            progress_line.update(line.str());
+        };
+        if (interactive_progress) {
+            std::lock_guard<std::mutex> lock(g_print_mtx);
+            update_progress();
+        }
         for (std::size_t start = 0; start < input.size() && !dns_stopped && !g_cancel_token.cancelled;) {
             const auto end = std::min(input.size(), start + subdomain_dns_batch_limit(dns_concurrency_current, DNS_TIMEOUT_MS));
             const std::vector<std::string> slice(input.begin() + static_cast<std::ptrdiff_t>(start),
                                                   input.begin() + static_cast<std::ptrdiff_t>(end));
             resolve_and_queue_slice(slice, source, allow_doh, provider);
             start = end;
-            if (input.size() > slice.size()) {
+            const auto now = std::chrono::steady_clock::now();
+            if (interactive_progress && !dns_stopped) {
                 std::lock_guard<std::mutex> lock(g_print_mtx);
-                std::cout << "  [dns progress] checked=" << dns_stats.candidate_checks
-                          << " incomplete=" << dns_stats.incomplete_checks
-                          << " concurrency=" << dns_concurrency_current
+                update_progress();
+            }
+            if (dns_stopped || (!interactive_progress && input.size() > slice.size() && now >= next_dns_progress)) {
+                next_dns_progress = now + std::chrono::seconds(5);
+                const auto& skip_now = dns_stats.skipped_candidates;
+                const uint64_t unchecked_now = skip_now.probe_failure + skip_now.inconclusive +
+                                               skip_now.unprobeable + skip_now.scope_limit;
+                std::lock_guard<std::mutex> lock(g_print_mtx);
+                progress_line.clear();
+                std::cout << "  [dns progress] stage=" << stage;
+                if (wordlist_stage) std::cout << " wordlist_lines_read=" << dns_stats.wordlist.lines_read;
+                std::cout << " checked_names=" << dns_stats.candidate_checks
+                          << " dns_resolved=" << found_count.load()
+                          << " timeout_queries=" << dns_stats.transient_failures.timeout_queries
+                          << " incomplete_names=" << dns_stats.incomplete_checks
+                          << " unchecked_skipped=" << unchecked_now
+                          << " wildcard_filtered=" << skip_now.wildcard
+                          << " retry_names_scheduled=" << dns_stats.retry_checks
+                          << " recovered_names=" << dns_stats.recovered_checks
+                          << " query_ops=" << dns_stats.submitted_queries
+                          << " concurrency_limit=" << dns_concurrency_current
                           << (dns_stopped ? " stopped: resolver failures" : "") << '\n' << std::flush;
             }
             maybe_write_checkpoint(false, "dns-slice");
+        }
+        if (interactive_progress) {
+            std::lock_guard<std::mutex> lock(g_print_mtx);
+            progress_line.clear();
         }
     };
 
@@ -1033,6 +1590,7 @@ void subdomain_scan(const std::string& domain,
         }
         if (!dns_stopped && !g_cancel_token.cancelled)
             resolve_and_queue_batch(passive_batch, "passive", true, "");
+        passive_subs.clear();
     }
 
     std::vector<std::string> wordlist_batch;
@@ -1046,25 +1604,30 @@ void subdomain_scan(const std::string& domain,
 
     auto flush_wordlist_batch = [&]() {
         if (wordlist_batch.empty()) return;
+        dns_stats.wordlist.lines_read = candidates_seen;
         const size_t batch_size = wordlist_batch.size();
+        const auto submitted_before = dns_stats.submitted_queries;
         auto batch_start = std::chrono::steady_clock::now();
         resolve_and_queue_batch(wordlist_batch, "brute", false, "");
         auto elapsed = std::chrono::steady_clock::now() - batch_start;
-        double elapsed_seconds = std::chrono::duration<double>(elapsed).count();
-        double rate = elapsed_seconds > 0.0 ? (double)batch_size / elapsed_seconds : 0.0;
+        const double elapsed_seconds = std::chrono::duration<double>(elapsed).count();
+        const auto submitted = dns_stats.submitted_queries - submitted_before;
+        const double query_rate = elapsed_seconds > 0.0 ? static_cast<double>(submitted) / elapsed_seconds : 0.0;
         wordlist_batches++;
         wordlist_batch.clear();
         wordlist_batch_dedup.clear();
-        {
+        if (!interactive_progress) {
             std::lock_guard<std::mutex> lk(g_print_mtx);
             std::cout << BLOOD_RED << "  [dns] wordlist batch " << WHITE << wordlist_batches
                       << BLOOD_RED << " size=" << WHITE << batch_size
-                      << BLOOD_RED << " elapsed=" << WHITE << format_elapsed_seconds(elapsed) << BLOOD_RED << "s rate=" << WHITE << format_rate(rate) << BLOOD_RED << "/s"
+                      << BLOOD_RED << " elapsed=" << WHITE << format_elapsed_seconds(elapsed) << "s"
+                      << BLOOD_RED << " submitted_queries=" << WHITE << submitted
+                      << BLOOD_RED << " submitted_queries/s=" << WHITE << format_rate(query_rate)
                       << BLOOD_RED << " processed=" << WHITE << candidates_seen
                       << BLOOD_RED << " queued=" << WHITE << candidates_queued
                       << BLOOD_RED << " skipped=" << WHITE << candidates_skipped
                       << BLOOD_RED << " pipe=" << WHITE << http_pipe.size()
-                      << BLOOD_RED << " found=" << WHITE << found_count.load()
+                      << BLOOD_RED << " dns_resolved=" << WHITE << found_count.load()
                       << RESET << '\n' << std::flush;
         }
         maybe_write_checkpoint(false, "wordlist-batch");
@@ -1087,7 +1650,18 @@ void subdomain_scan(const std::string& domain,
         std::cout << "  generated discovery disabled by --passive-only\n";
     } else if (stream_file_wordlist) {
         std::string line;
-        while (!dns_stopped && !g_cancel_token.cancelled && std::getline(wordlist_stream, line)) {
+        bool overlong = false;
+        bool overlong_warned = false;
+        while (!dns_stopped && !g_cancel_token.cancelled && read_bounded_line(wordlist_stream, line, 4096, overlong)) {
+            if (overlong) {
+                ++candidates_seen;
+                ++candidates_skipped;
+                if (!overlong_warned) {
+                    overlong_warned = true;
+                    subdomain_warning("Skipped one or more wordlist lines exceeding 4096 bytes");
+                }
+                continue;
+            }
             queue_wordlist_candidate(line);
         }
         if (wordlist_stream.bad()) {
@@ -1110,6 +1684,8 @@ void subdomain_scan(const std::string& domain,
                   << BLOOD_RED << " skipped=" << WHITE << candidates_skipped
                   << BLOOD_RED << " batches=" << WHITE << wordlist_batches << "\n" << RESET;
     }
+    dns_stats.wordlist.lines_read = candidates_seen;
+    publish_dns_stats();
 
     std::set<std::string> found_snapshot;
     if (run_permutations && !passive_only && !dns_stopped && !g_cancel_token.cancelled) {
@@ -1117,15 +1693,17 @@ void subdomain_scan(const std::string& domain,
             std::lock_guard<std::mutex> print_lock(g_print_mtx);
             std::cout << BLOOD_RED << "  [*] waiting for base enrichment pipeline...\n" << RESET;
         }
-        http_pipe.wait_idle();
-        maybe_write_checkpoint(true, "base-idle");
-        std::lock_guard<std::mutex> lk(state_mtx);
-        for (const auto& result : results)
-            if (result.dns_status == "resolved") found_snapshot.insert(result.sub);
-        constexpr std::size_t max_seeds = 64;
-        if (found_snapshot.size() > max_seeds) {
-            found_snapshot.erase(std::next(found_snapshot.begin(), max_seeds), found_snapshot.end());
-            subdomain_warning("Permutation seed limit of 64 reached; remaining resolved names are not expanded");
+        wait_enrichment_idle(false);
+        if (!g_cancel_token.cancelled) {
+            maybe_write_checkpoint(true, "base-idle");
+            std::lock_guard<std::mutex> lk(state_mtx);
+            for (const auto& result : results)
+                if (result.dns_status == "resolved") found_snapshot.insert(result.sub);
+            constexpr std::size_t max_seeds = 64;
+            if (found_snapshot.size() > max_seeds) {
+                found_snapshot.erase(std::next(found_snapshot.begin(), max_seeds), found_snapshot.end());
+                subdomain_warning("Permutation seed limit of 64 reached; remaining resolved names are not expanded");
+            }
         }
     }
     if (run_permutations && !found_snapshot.empty() && !dns_stopped && !g_cancel_token.cancelled) {
@@ -1187,6 +1765,8 @@ void subdomain_scan(const std::string& domain,
                       << BLOOD_RED << " batches=" << WHITE << perm_batches << "\n" << RESET;
         }
     }
+    derived_dedup.clear();
+    derived_dedup.rehash(0);
 
     std::vector<SubdomainJsTarget> js_targets;
     if (features.js && !dns_stopped && !g_cancel_token.cancelled) {
@@ -1198,39 +1778,41 @@ void subdomain_scan(const std::string& domain,
                       << BLOOD_RED << " pipe=" << WHITE << pipe_size
                       << BLOOD_RED << " found=" << WHITE << found_size << "\n" << RESET;
         }
-        http_pipe.wait_idle();
-        maybe_write_checkpoint(true, "permutation-idle");
-        {
-            std::lock_guard<std::mutex> lk(state_mtx);
-            std::vector<std::size_t> eligible;
-            auto rank = [](const SubResult& row) {
-                if (row.js_html) return 0;
-                const auto code = row.http_observations.back().http_code;
-                return code >= 200 && code < 300 ? 1 : 2;
-            };
-            for (std::size_t i = 0; i < results.size(); ++i) {
-                const auto& r = results[i];
-                if (r.dns_status != "resolved" || r.http_observations.empty()) continue;
-                const auto code = r.http_observations.back().http_code;
-                if ((code >= 200 && code < 300) || code == 301 || code == 302 || code == 303 || code == 307 || code == 308)
-                    eligible.push_back(i);
+        wait_enrichment_idle(false);
+        if (!g_cancel_token.cancelled) {
+            maybe_write_checkpoint(true, "permutation-idle");
+            {
+                std::lock_guard<std::mutex> lk(state_mtx);
+                std::vector<std::size_t> eligible;
+                auto rank = [](const SubResult& row) {
+                    if (row.js_html) return 0;
+                    const auto code = row.http_observations.back().http_code;
+                    return code >= 200 && code < 300 ? 1 : 2;
+                };
+                for (std::size_t i = 0; i < results.size(); ++i) {
+                    const auto& r = results[i];
+                    if (r.dns_status != "resolved" || r.http_observations.empty()) continue;
+                    const auto code = r.http_observations.back().http_code;
+                    if ((code >= 200 && code < 300) || code == 301 || code == 302 || code == 303 || code == 307 || code == 308)
+                        eligible.push_back(i);
+                }
+                std::sort(eligible.begin(), eligible.end(), [&](std::size_t a, std::size_t b) {
+                    const int a_rank = rank(results[a]), b_rank = rank(results[b]);
+                    return a_rank == b_rank ? results[a].sub < results[b].sub : a_rank < b_rank;
+                });
+                if (eligible.size() > js_options.page_attempt_limit) {
+                    subdomain_warning("JS discovery target limit of 64 reached; remaining targets skipped");
+                    eligible.resize(js_options.page_attempt_limit);
+                }
+                for (const auto index : eligible) {
+                    auto& r = results[index];
+                    const auto& observation = r.http_observations.back();
+                    const auto url = observation.effective_url.empty() ? observation.requested_url : observation.effective_url;
+                    if (!url.empty()) js_targets.push_back({url, std::move(r.js_html)});
+                }
             }
-            std::sort(eligible.begin(), eligible.end(), [&](std::size_t a, std::size_t b) {
-                const int a_rank = rank(results[a]), b_rank = rank(results[b]);
-                return a_rank == b_rank ? results[a].sub < results[b].sub : a_rank < b_rank;
-            });
-            if (eligible.size() > js_options.page_attempt_limit) {
-                subdomain_warning("JS discovery target limit of 64 reached; remaining targets skipped");
-                eligible.resize(js_options.page_attempt_limit);
-            }
-            for (const auto index : eligible) {
-                auto& r = results[index];
-                const auto& observation = r.http_observations.back();
-                const auto url = observation.effective_url.empty() ? observation.requested_url : observation.effective_url;
-                if (!url.empty()) js_targets.push_back({url, std::move(r.js_html)});
-            }
+            std::cout << BLOOD_RED << "  [*] JS targets: " << WHITE << js_targets.size() << "\n" << RESET;
         }
-        std::cout << BLOOD_RED << "  [*] JS targets: " << WHITE << js_targets.size() << "\n" << RESET;
     }
     if (features.js && !js_targets.empty() && !dns_stopped && !g_cancel_token.cancelled) {
         print_section("JS SCRAPING");
@@ -1241,6 +1823,10 @@ void subdomain_scan(const std::string& domain,
                           << " attempts=" << progress.pages_attempted << '/' << js_options.page_attempt_limit
                           << " cached=" << progress.cached_pages << " scripts=" << progress.scripts_completed
                           << '/' << progress.scripts_total << " candidates=" << progress.candidates
+                          << " page_downloads_ok=" << progress.page_downloads_ok
+                          << " page_downloads_failed=" << progress.page_downloads_failed
+                          << " script_downloads_ok=" << progress.script_downloads_ok
+                          << " script_downloads_failed=" << progress.script_downloads_failed
                           << (progress.budget_exhausted ? " budget exhausted" : "") << '\n' << std::flush;
             });
         std::vector<std::string> new_js;
@@ -1253,6 +1839,7 @@ void subdomain_scan(const std::string& domain,
                 add_source(result, "js");
                 std::lock_guard<std::mutex> report_lock(g_result_mtx);
                 report_rows(result).at(result.report_index) = entry_from_result(result);
+                report_revision.fetch_add(1, std::memory_order_relaxed);
             } else {
                 // An independent JS observation is eligible even after generated-name suppression.
                 new_js.push_back(s);
@@ -1299,20 +1886,65 @@ void subdomain_scan(const std::string& domain,
         std::cout << "\n" << BLOOD_RED << "  [*] DNS done. Waiting for "
                   << http_pipe.size() << " pending enrichments...\n" << RESET;
     }
-    http_pipe.close();
+    wait_enrichment_idle(true);
     for (auto& t : http_threads) t.join();
+
+    std::size_t http_complete = 0;
+    std::size_t http_truncated_headers = 0;
+    std::size_t http_truncated_body = 0;
+    std::size_t http_partial_transfer = 0;
+    std::size_t http_no_response = 0;
+    for (const auto& r : results) {
+        if (r.dns_status != "resolved" || r.http_observations.empty()) continue;
+        const auto& last = r.http_observations.back();
+        const bool timed_out = last.timed_out || last.transport_code == CURLE_OPERATION_TIMEDOUT;
+        if (last.truncated && !last.headers_complete && !timed_out) {
+            ++http_truncated_headers;
+        } else if (last.http_code <= 0) {
+            ++http_no_response;
+        } else if (last.truncated) {
+            ++http_truncated_body;
+        } else if (!last.headers_complete || !last.body_complete) {
+            ++http_partial_transfer;
+        } else {
+            ++http_complete;
+        }
+    }
+    if (http_truncated_headers > 0)
+        subdomain_warning("HTTP enrichment reached the 64 KiB header capture limit on " +
+            std::to_string(http_truncated_headers) +
+            " host(s); incomplete header blocks and body-based metadata were skipped");
+    if (http_truncated_body > 0)
+        subdomain_warning("HTTP enrichment reached the 50000-byte body capture limit on " +
+            std::to_string(http_truncated_body) +
+            " host(s); HTTP status was kept, while titles and body-based detection were skipped");
+    if (http_partial_transfer > 0)
+        subdomain_warning("HTTP enrichment had incomplete transfers after receiving an HTTP status on " +
+            std::to_string(http_partial_transfer) +
+            " host(s); see http_observations for details");
 
     if (dns_incomplete)
         subdomain_error("DNS lookup incomplete for " + std::to_string(dns_incomplete) +
             " candidate checks (" + std::to_string(dns_partial) + " with an address, " +
             std::to_string(dns_incomplete - dns_partial) + " without an address before DoH fallback). Example: " +
             dns_failure_example);
-    if (wildcard_filtered.load())
-        subdomain_warning("Filtered " + std::to_string(wildcard_filtered.load()) +
+    const auto& skipped = dns_stats.skipped_candidates;
+    if (skipped.probe_failure)
+        subdomain_error("Wildcard DNS checks failed in " + std::to_string(dns_stats.wildcard_scopes.probe_failure) +
+            " scope(s) after retries; " + std::to_string(skipped.probe_failure) +
+            " generated candidates were skipped without DNS checks. Check resolver connectivity and rerun.");
+    if (skipped.wildcard)
+        subdomain_warning("Filtered " + std::to_string(skipped.wildcard) +
             " generated candidates matching wildcard DNS; shared-address names may require independent verification");
-    if (unchecked_filtered)
-        subdomain_warning("Skipped " + std::to_string(unchecked_filtered) +
-            " generated candidates in branches with inconclusive wildcard checks");
+    if (skipped.inconclusive)
+        subdomain_warning("Skipped " + std::to_string(skipped.inconclusive) +
+            " generated candidates in scopes with inconsistent wildcard probe answers");
+    if (skipped.unprobeable)
+        subdomain_warning("Skipped " + std::to_string(skipped.unprobeable) +
+            " generated candidates in scopes whose wildcard probes would exceed DNS name limits");
+    if (skipped.scope_limit)
+        subdomain_warning("Skipped " + std::to_string(skipped.scope_limit) +
+            " generated candidates in scopes beyond the 64-scope wildcard budget");
     const auto candidate_count = results.size() - static_cast<std::size_t>(found_count.load());
     if (candidate_count)
         subdomain_warning(std::to_string(candidate_count) +
@@ -1327,6 +1959,7 @@ void subdomain_scan(const std::string& domain,
     }
 
     print_section("SUMMARY");
+    std::cout << "  DNS-resolved names and web responses for the probed root URL.\n";
     if (!features.full_addresses && std::any_of(results.begin(), results.end(), [](const auto& row) {
             return row.dns_status == "resolved" && (row.ips.size() > 1 || row.ipv6.size() > 1);
         }))
@@ -1334,23 +1967,30 @@ void subdomain_scan(const std::string& domain,
     std::cout << "\n" << BLOOD_RED << BOLD
               << "  " << std::left << std::setw(42) << "SUBDOMAIN"
               << std::setw(16) << "IPv4" << std::setw(6) << "v6"
-              << std::setw(8)  << "HTTP" << std::setw(16) << "WAF"
+              << std::setw(12) << "HTTP" << std::setw(17) << "WEB OUTCOME" << std::setw(16) << "WAF"
               << std::setw(12) << "TECH" << "TITLE\n"
-              << "  " << std::string(108,'-') << "\n" << RESET;
+              << "  " << std::string(129,'-') << "\n" << RESET;
 
     int cnt_cname=0, cnt_waf=0, cnt_ipv6=0;
+    std::array<std::size_t, web_outcome_labels.size()> web_counts{};
     std::map<std::string,int> server_stats, waf_stats, lang_stats, cms_stats, source_stats;
 
     for (auto& r : results) {
         if (r.dns_status != "resolved") continue;
         std::cout << BLOOD_RED << "  " << WHITE << std::left << std::setw(42) << r.sub;
         if (!r.ips.empty())  std::cout << value_color << std::setw(16) << r.ips[0] << RESET;
+        else if (r.ipv4_status == "failed") std::cout << YELLOW << std::setw(16) << "err" << RESET;
         else                 std::cout << DIM << std::setw(16) << "-" << RESET;
         if (!r.ipv6.empty()) { std::cout << value_color << std::setw(6) << "v6" << RESET; cnt_ipv6++; }
+        else if (r.ipv6_status == "failed") std::cout << YELLOW << std::setw(6) << "err" << RESET;
         else                   std::cout << DIM << std::setw(6) << "-" << RESET;
-        if (!r.http_code.empty() && r.http_code!="0")
-            std::cout << value_color << std::setw(8) << r.http_code << RESET;
-        else std::cout << DIM << std::setw(8) << "-" << RESET;
+        const auto http_summary = OutputWriter::summarize_subdomain_http(r.http_observations, r.http_code);
+        if (http_summary.has_status)
+            std::cout << value_color << std::setw(12) << http_summary.status_token << RESET;
+        else std::cout << DIM << std::setw(12) << "-" << RESET;
+        const auto outcome = static_cast<std::size_t>(web_outcome(r));
+        ++web_counts[outcome];
+        std::cout << std::setw(17) << web_outcome_labels[outcome];
         if (!r.waf.name.empty()) {
             std::string wn=r.waf.name; if(wn.size()>14) wn=wn.substr(0,14);
             std::cout << value_color << std::setw(16) << wn << RESET; cnt_waf++;
@@ -1359,12 +1999,20 @@ void subdomain_scan(const std::string& domain,
         if (ts.size()>12) ts=ts.substr(0,12);
         std::cout << (ts.empty() ? DIM : value_color) << std::setw(12) << (ts.empty()?"-":ts) << RESET;
         std::cout << WHITE << sanitize(r.title) << RESET;
-        if (!r.http_observations.empty() && !r.http_observations.back().body_complete)
-            std::cout << YELLOW << " [HTTP transfer incomplete]" << RESET;
+        if (!http_summary.note.empty())
+            std::cout << YELLOW << " " << http_summary.note << RESET;
         std::cout << '\n';
         if (r.ips.size() > 1) print_addresses("IPv4", r.ips);
         if (!r.cname.empty()) { std::cout << "    -> " << value_color << "CNAME: " << r.cname << RESET << "\n"; cnt_cname++; }
         if (!r.ipv6.empty()) print_addresses("IPv6", r.ipv6);
+        if (r.ipv4_status == "failed")
+            std::cout << "    -> " << YELLOW << "IPv4 lookup failed"
+                      << (r.ipv4_error.empty() ? "" : ": " + sanitize_subdomain_text(r.ipv4_error, 120))
+                      << RESET << '\n';
+        if (r.ipv6_status == "failed")
+            std::cout << "    -> " << YELLOW << "IPv6 lookup failed"
+                      << (r.ipv6_error.empty() ? "" : ": " + sanitize_subdomain_text(r.ipv6_error, 120))
+                      << RESET << '\n';
         if (!r.tech.stack.empty()) { std::cout << "    -> stack: " << value_color; for (auto& s:r.tech.stack) std::cout<<s<<" "; std::cout<<RESET<<"\n"; }
         if (!r.server.empty()) server_stats[r.server]++;
         if (!r.waf.name.empty()) waf_stats[r.waf.name]++;
@@ -1373,22 +2021,136 @@ void subdomain_scan(const std::string& domain,
         source_stats[r.source]++;
     }
 
+    if (features.service_hints && !g_cancel_token.cancelled) {
+        print_section("CNAME SERVICE HINTS");
+        std::size_t inspected = 0;
+        for (auto& result : results) {
+            if (g_cancel_token.cancelled) break;
+            if (result.dns_status != "resolved") continue;
+            if (result.cname.empty()) continue;
+            if (inspected >= 64) { subdomain_warning("CNAME service inspection limit of 64 reached"); break; }
+            const auto matched = match_cname_service(result.cname);
+            if (!matched) continue;
+            const std::string name = dns_response::name_key(result.cname);
+            ++inspected;
+            const auto answers = dns.resolve_batch_checked({name}, 2, 5000, DNS_TIMEOUT_MS);
+            if (g_cancel_token.cancelled) break;
+            const auto answer = answers.find(name);
+            std::string status = "UNKNOWN";
+            if (answer != answers.end()) {
+                if (!answer->second.ipv4.empty() || !answer->second.ipv6.empty()) {
+                    status = observe_cname_http(result, matched->fingerprints);
+                } else if (!answer->second.failed) {
+                    status = "DNS_NO_ADDRESS";
+                }
+            }
+            if (g_cancel_token.cancelled || status == "CANCELLED") break;
+            {
+                std::lock_guard<std::mutex> report_lock(g_result_mtx);
+                auto& entry = g_result.subdomains.at(result.report_index);
+                entry.cname_service = matched->service;
+                entry.cname_service_status = status;
+                report_revision.fetch_add(1, std::memory_order_relaxed);
+            }
+            std::cout << "  " << result.sub << " -> " << value_color << name << RESET
+                      << " (" << value_color << matched->service << RESET << "): "
+                      << YELLOW << status << RESET << "; manual verification required\n";
+            maybe_write_checkpoint(false, "service-hints");
+        }
+    }
+
     print_section("STATISTICS");
-    std::cout << "  [resolved names]  " << value_color << found_count.load() << RESET << '\n';
+    const auto& scope_stats = dns_stats.wildcard_scopes;
+    const uint64_t uncertain_scopes = scope_stats.probe_failure + scope_stats.inconclusive +
+        scope_stats.unprobeable + scope_stats.cancelled;
+    std::size_t uncertain_doh = 0;
+    std::size_t uncertain_wildcard = 0;
+    std::size_t uncertain_scope = 0;
+    for (const auto& r : results) {
+        if (r.dns_status == "resolved") continue;
+        if (!r.doh_fallback.empty()) ++uncertain_doh;
+        else if (r.dns_status == "wildcard") ++uncertain_wildcard;
+        else ++uncertain_scope;
+    }
+    const std::string module_status = [&] {
+        std::lock_guard<std::mutex> lock(g_result_mtx);
+        return OutputWriter::completion_status(g_result, g_cancel_token.cancelled);
+    }();
+    const auto coverage = OutputWriter::subdomain_coverage(dns_stats, module_status);
+    const auto unchecked_skipped = coverage.at("unchecked_candidates").get<uint64_t>();
+    const bool coverage_complete = coverage.at("complete").get<bool>();
+    std::cout << "  [dns resolved]    " << value_color << found_count.load() << RESET << '\n';
+    std::cout << "  [web outcomes]    ";
+    for (std::size_t i = 0; i < web_counts.size(); ++i) {
+        if (i != 0) std::cout << " | ";
+        std::cout << web_outcome_labels[i] << ' ' << web_counts[i];
+    }
+    std::cout << '\n';
+    if (features.http &&
+        (http_complete + http_truncated_headers + http_truncated_body +
+         http_partial_transfer + http_no_response) > 0) {
+        std::cout << "  [http transfers]  complete=" << http_complete
+                  << " truncated_headers=" << http_truncated_headers
+                  << " truncated_body=" << http_truncated_body
+                  << " partial_transfer=" << http_partial_transfer
+                  << " no_response=" << http_no_response << '\n';
+    }
     std::cout << "  [uncertain names] " << (candidate_count ? YELLOW : DIM) << candidate_count << RESET
-              << " (excluded from resolved names)\n";
-    std::cout << "  [dns checked]     " << value_color << dns_checked.load() << RESET << '\n';
-    std::cout << "  [dns retried]     " << value_color << dns_retry_checks << RESET << " candidate checks\n";
-    std::cout << "  [dns recovered]   " << value_color << dns_recovered << RESET << " candidate checks\n";
-    std::cout << "  [dns incomplete]  " << value_color << dns_incomplete << RESET << " candidate checks before DoH\n";
+              << " (excluded from resolved names";
+    if (candidate_count > 0) {
+        std::cout << "; doh=" << uncertain_doh
+                  << " wildcard=" << uncertain_wildcard
+                  << " unverified_scope=" << uncertain_scope
+                  << "; saved in subdomain_candidates";
+    }
+    std::cout << ")\n";
+    std::cout << "  [dns coverage]    " << (coverage_complete ? value_color : YELLOW)
+              << coverage.at("status").get<std::string>() << RESET << '\n';
+    std::cout << "  [dns checked]     " << value_color << dns_checked.load() << RESET << " candidate name checks\n";
+    std::cout << "  [dns incomplete]  " << value_color << dns_incomplete << RESET
+              << " candidate name checks before DoH (partial=" << dns_partial
+              << " no_address=" << (dns_incomplete - dns_partial)
+              << " A_failed=" << dns_ipv4_failed
+              << " AAAA_failed=" << dns_ipv6_failed << ")\n";
+    std::cout << "  [unchecked skipped] " << unchecked_skipped
+              << " generated candidates in unverified scopes (probe_failure=" << skipped.probe_failure
+              << " inconclusive=" << skipped.inconclusive
+              << " unprobeable=" << skipped.unprobeable
+              << " scope_limit=" << skipped.scope_limit << ")\n";
+    std::cout << BLOOD_RED << "  [wildcard filtered] " << WHITE << skipped.wildcard
+              << " generated candidates (confirmed wildcard scopes)\n" << RESET;
+    std::cout << "  [wildcard scopes] scopes=" << scope_stats.total
+              << " clear=" << scope_stats.clear << " wildcard=" << scope_stats.wildcard
+              << " uncertain=" << uncertain_scopes << " limit=" << scope_stats.limit
+              << " reached=" << (scope_stats.limit_reached ? "yes" : "no")
+              << " probe_failed=" << scope_stats.probe_failure
+              << " inconclusive=" << scope_stats.inconclusive
+              << " unprobeable=" << scope_stats.unprobeable << '\n';
+    std::cout << "  [dns retried]     " << value_color << dns_retry_checks << RESET
+              << " candidate names scheduled for retry (batches=" << dns_stats.retry_batches << ")\n";
+    std::cout << "  [dns recovered]   " << value_color << dns_recovered << RESET
+              << " candidate name checks recovered on retry\n";
+    std::cout << "  [dns query ops]   " << value_color << dns_stats.submitted_queries << RESET
+              << " A/AAAA queries submitted; transient query failures=" << dns_stats.temporary_failures
+              << " (timeouts=" << dns_stats.transient_failures.timeout_queries
+              << " servfail=" << dns_stats.transient_failures.servfail_queries
+              << " refused=" << dns_stats.transient_failures.refused_queries
+              << " other=" << dns_stats.transient_failures.other_queries
+              << " deadline=" << dns_stats.transient_failures.deadline_queries
+              << " queued_unattempted=" << dns_stats.unattempted_queries << ")\n";
+    std::cout << "  [wildcard retry]  " << value_color << dns_stats.wildcard_retries.retry_probes << RESET
+              << " probes scheduled for retry (batches=" << dns_stats.wildcard_retries.retry_batches
+              << " recovered_probes=" << dns_stats.wildcard_retries.recovered_probes
+              << " query_timeouts=" << dns_stats.wildcard_retries.timeout_queries
+              << " resolver_errors=" << dns_stats.wildcard_retries.resolver_error_queries
+              << " deadlines=" << dns_stats.wildcard_retries.deadline_queries << ")\n";
+    std::cout << "  [dns concurrency] adaptive query limit initial=" << dns_stats.concurrency_initial
+              << " min=" << dns_stats.concurrency_min
+              << " final=" << dns_stats.concurrency_final << '\n';
     std::cout << "  [DoH fallbacks]   " << value_color << doh_used.load() << RESET << '\n';
     std::cout << "  [with CNAME]      " << value_color << cnt_cname << RESET << '\n';
     std::cout << "  [with IPv6]       " << value_color << cnt_ipv6 << RESET << '\n';
-    std::cout << "  [behind WAF]      " << value_color << cnt_waf << RESET << '\n';
-    std::cout << "  [wildcard scopes] " << std::count_if(wildcard_scopes.begin(), wildcard_scopes.end(),
-        [](const auto& scope) { return scope.second == WildcardState::Wildcard; }) << '\n';
-    std::cout << BLOOD_RED << "  [wildcard filtered] " << WHITE << wildcard_filtered.load() << "\n" << RESET;
-    std::cout << "  [unchecked skipped] " << unchecked_filtered << '\n';
+    std::cout << "  [WAF signals]     " << value_color << cnt_waf << RESET << '\n';
     std::cout << BLOOD_RED << "  [enrich workers]  " << WHITE << HTTP_WORKERS           << "\n" << RESET;
 
     auto print_dist=[&](const std::map<std::string,int>& m, const std::string& label){
@@ -1406,42 +2168,6 @@ void subdomain_scan(const std::string& domain,
     print_dist(cms_stats,"CMS");
     print_dist(server_stats,"server distribution");
 
-    if (features.service_hints && !g_cancel_token.cancelled) {
-        print_section("CNAME SERVICE HINTS");
-        std::size_t inspected = 0;
-        for (auto& result : results) {
-            if (g_cancel_token.cancelled) break;
-            if (result.dns_status != "resolved") continue;
-            if (result.cname.empty()) continue;
-            if (inspected >= 64) { subdomain_warning("CNAME service inspection limit of 64 reached"); break; }
-            for (const auto& signature : takeover_db()) {
-                const auto& name = result.cname;
-                const auto& pattern = signature.cname_pattern;
-                const bool matches = name == pattern || (name.size() > pattern.size() &&
-                    name.compare(name.size() - pattern.size(), pattern.size(), pattern) == 0 &&
-                    name[name.size() - pattern.size() - 1] == '.');
-                if (!matches) continue;
-                ++inspected;
-                const auto answers = dns.resolve_batch_checked({name}, 2, 5000, DNS_TIMEOUT_MS);
-                if (g_cancel_token.cancelled) break;
-                const auto answer = answers.find(name);
-                std::string status = "UNKNOWN";
-                if (answer != answers.end() && !answer->second.failed) {
-                    status = answer->second.ipv4.empty() && answer->second.ipv6.empty() ?
-                        "DNS_NO_ADDRESS" : takeover_validate(result.sub, signature.fingerprints);
-                }
-                result.takeover_possible = status == "FINGERPRINT_MATCH" || status == "POSSIBLE" || status == "DNS_NO_ADDRESS";
-                {
-                    std::lock_guard<std::mutex> report_lock(g_result_mtx);
-                    g_result.subdomains.at(result.report_index).takeover_possible = result.takeover_possible;
-                }
-                std::cout << "  " << result.sub << " -> " << value_color << name << RESET
-                          << " (" << value_color << signature.service << RESET << "): "
-                          << YELLOW << status << RESET << "; manual verification required\n";
-                break;
-            }
-        }
-    }
     maybe_write_checkpoint(true, "module-finished");
 
     LOG_INFO("subdomain_scan","done domain="+scan_domain

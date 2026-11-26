@@ -1,5 +1,6 @@
 #pragma once
 
+#include "json_guard.hpp"
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cctype>
@@ -45,14 +46,19 @@ inline Result parse_doh_response(const std::string& body, const std::string& hos
     Result result;
     auto fail = [&](const std::string& error) { result.addresses.clear(); result.error = error; return result; };
     if ((qtype != 1 && qtype != 28) || !valid_name(hostname)) return fail("invalid DNS question");
-    if (body.size() > 1024 * 1024) return fail("DNS JSON response exceeds size limit");
+    const auto parsed = json_guard::parse_bounded(body, {1024 * 1024, 32, 65536});
+    if (!parsed.ok()) {
+        switch (parsed.status) {
+            case json_guard::Status::TooLarge: return fail("DNS JSON response exceeds size limit");
+            case json_guard::Status::TooDeep: return fail("DNS JSON nesting exceeded limit");
+            case json_guard::Status::TooManyNodes: return fail("DNS JSON element count exceeded limit");
+            case json_guard::Status::Malformed:
+            case json_guard::Status::Ok:
+                return fail("malformed DNS JSON response");
+        }
+    }
     try {
-        bool too_deep = false;
-        const auto data = nlohmann::json::parse(body, [&](int depth, nlohmann::json::parse_event_t, nlohmann::json&) {
-            if (depth > 32) { too_deep = true; return false; }
-            return true;
-        });
-        if (too_deep) return fail("DNS JSON nesting exceeded limit");
+        const auto& data = parsed.value;
         if (!data.is_object() || !data.contains("Status") || !data["Status"].is_number_integer()) return fail("missing DNS status");
         if (data["Status"] < 0 || data["Status"] > 65535) return fail("invalid DNS status range");
         result.status = data["Status"].get<int>();

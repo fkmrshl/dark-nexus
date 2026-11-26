@@ -5,6 +5,39 @@
 
 using json = nlohmann::json;
 
+struct SubdomainReportPaths {
+    std::string prefix;
+    std::string json_path;
+    std::string csv_path;
+    std::string checkpoint_path;
+    bool shortened = false;
+};
+
+struct SubdomainHttpSummary {
+    std::string status_token;
+    std::string note;
+    bool has_status = false;
+};
+
+class SubdomainReportLock {
+public:
+    SubdomainReportLock() = default;
+    ~SubdomainReportLock();
+    SubdomainReportLock(const SubdomainReportLock&) = delete;
+    SubdomainReportLock& operator=(const SubdomainReportLock&) = delete;
+    SubdomainReportLock(SubdomainReportLock&& other) noexcept;
+    SubdomainReportLock& operator=(SubdomainReportLock&& other) noexcept;
+
+    static SubdomainReportLock acquire(const std::string& raw_domain);
+    void release() noexcept;
+    bool matches(const std::string& domain) const;
+
+private:
+    int fd_ = -1;
+    std::string lock_path_;
+    pid_t owner_pid_ = -1;
+};
+
 class OutputWriter {
 public:
     static bool write(const ScanResult& r, const std::string& path, const std::string& format = "");
@@ -15,13 +48,49 @@ public:
     static std::string to_json_str(const ScanResult& r);
     static std::string completion_status(const ScanResult& r, bool cancelled);
     static json subdomain_checkpoint(const ScanResult& r, bool final);
+    static json subdomain_coverage(const ScanResult& r);
+    static json subdomain_coverage(const SubdomainDnsStats& dns, const std::string& run_status);
+    static SubdomainHttpSummary summarize_subdomain_http(
+        const std::vector<SubdomainHttpObservation>& observations,
+        const std::string& fallback_code = "");
+    static SubdomainReportPaths subdomain_report_paths(const std::string& domain);
+    static std::string subdomain_lock_path(const std::string& domain);
+    static bool is_subdomain_lock_path(const std::string& path);
+    static bool is_subdomain_auto_report_path(const std::string& path);
+    static bool is_own_subdomain_auto_report_path(const std::string& path, const std::string& domain);
+    static void hold_subdomain_report_lock(ScanResult& r, const std::string& domain);
+    static std::vector<std::string> resolver_search_paths();
+    static std::string normalize_destination_path(const std::string& path);
+    static bool paths_conflict(const std::string& first, const std::string& second);
+    static void validate_wordlist_destination(const std::string& wordlist, const std::string& output);
+    static void validate_resolver_destination(const std::string& resolvers, const std::string& output);
+    static void register_protected_input(ScanResult& r, const std::string& path, const std::string& description);
     static bool write_subdomain_reports(ScanResult& r);
 };
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(PortEntry, port, protocol, service, banner, version, risk, latency_ms, tls, tls_version, tls_cn, tls_expired, vulns)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(SubdomainHttpObservation, requested_url, effective_url, method, error, http_code, transport_code, success, cancelled, timed_out, truncated, callback_failed, headers_complete, body_complete, primary_ip, dns_pinned)
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(SubEntry, sub, ips, ipv6, cname, http_code, server, waf, language, cms, source, stack, discovery_sources, doh_fallback, title, takeover_possible, wildcard_match, dns_status, http_observations)
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(SubdomainDnsStats, candidate_checks, incomplete_checks, partial_checks, retry_checks, recovered_checks, submitted_queries, unattempted_queries, deadline_queries, temporary_failures, batches, retry_batches, elapsed_ms, concurrency_initial, concurrency_min, concurrency_final, stopped_early, stop_reason)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(SubEntry, sub, ips, ipv6, cname, http_code, server, waf, waf_confidence, cname_service, cname_service_status, language, cms, source, stack, discovery_sources, doh_fallback, title, takeover_possible, wildcard_match, dns_status, ipv4_status, ipv6_status, ipv4_error, ipv6_error, http_observations)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(SubdomainSkipStats, wildcard, probe_failure, inconclusive, unprobeable, scope_limit)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(SubdomainWildcardScopeStats, total, clear, wildcard, probe_failure, inconclusive, unprobeable, cancelled, limit, limit_reached)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(SubdomainTransientFailureStats, timeout_queries, servfail_queries, refused_queries, other_queries, deadline_queries)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(SubdomainWildcardRetryStats, retry_batches, retry_probes, recovered_probes, timeout_queries, resolver_error_queries, deadline_queries)
+
+inline void to_json(json& j, const SubdomainWordlistStats& stats) {
+    j = json{{"source", stats.source}, {"path", stats.path}, {"lines_read", stats.lines_read}};
+    j["size_bytes"] = stats.size_bytes ? json(*stats.size_bytes) : json(nullptr);
+}
+
+inline void from_json(const json& j, SubdomainWordlistStats& stats) {
+    stats.source = j.value("source", std::string{});
+    stats.path = j.value("path", std::string{});
+    stats.lines_read = j.value("lines_read", uint64_t{0});
+    stats.size_bytes.reset();
+    const auto size = j.find("size_bytes");
+    if (size != j.end() && !size->is_null()) stats.size_bytes = size->get<uint64_t>();
+}
+
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(SubdomainDnsStats, candidate_checks, incomplete_checks, partial_checks, ipv4_failed_checks, ipv6_failed_checks, dropped_observations, dropped_addresses, retry_checks, recovered_checks, submitted_queries, unattempted_queries, deadline_queries, temporary_failures, batches, retry_batches, elapsed_ms, concurrency_initial, concurrency_min, concurrency_final, stopped_early, stop_reason, skipped_candidates, wildcard_scopes, transient_failures, wildcard_retries, wordlist)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TraceHop, ttl, addr, hostname, avg_rtt_ms, loss_pct, asn)
 
 namespace nlohmann {
@@ -56,6 +125,7 @@ namespace nlohmann {
                 {"subdomain_counts", {{"resolved", r.subdomains.size()},
                                       {"candidates", r.subdomain_candidates.size()},
                                       {"total", r.subdomains.size() + r.subdomain_candidates.size()}}},
+                {"subdomain_coverage", OutputWriter::subdomain_coverage(r)},
                 {"trace", r.trace},
                 {"dns_records", r.dns_records},
                 {"whois_records", r.whois_records}

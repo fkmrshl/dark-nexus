@@ -5,6 +5,7 @@
 #include <curl/curl.h>
 #include <poll.h>
 #include <netdb.h>
+#include <net/if.h>
 #include <arpa/nameser.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -14,6 +15,8 @@
 #include <cstring>
 #include <algorithm>
 #include <cctype>
+#include <charconv>
+#include <limits>
 #include <random>
 #include <new>
 #include <map>
@@ -53,30 +56,21 @@ static constexpr size_t CUSTOM_HEALTHCHECK_TARGET_HEALTHY = 256;
 static constexpr int CUSTOM_HEALTHCHECK_CONCURRENCY = 128;
 static constexpr int RESOLVER_HEALTH_TIMEOUT_MS = 1000;
 
-static std::vector<std::string> g_custom_resolvers;
-static std::mutex                g_custom_resolvers_mtx;
-static std::once_flag            g_default_resolvers_once;
-static std::mutex                g_default_resolvers_mtx;
-static std::vector<std::string>  g_default_resolvers_checked;
-static bool g_default_resolvers_ready = false;
-
-static const std::vector<std::string>& default_resolver_pool();
-
 static int clamp_total_concurrency(int c) {
     return std::clamp(c, 1, MAX_TOTAL_CONCURRENCY);
 }
 
-static std::vector<std::string> resolver_pool_snapshot() {
-    std::vector<std::string> custom;
-    {
-        std::lock_guard<std::mutex> lk(g_custom_resolvers_mtx);
-        custom = g_custom_resolvers;
-    }
-    if (!custom.empty()) { return custom; }
-    return default_resolver_pool();
-}
-
 namespace {
+class AresLibrary {
+public:
+    AresLibrary() {
+        const int status = ares_library_init(ARES_LIB_INIT_ALL);
+        if (status != ARES_SUCCESS)
+            throw std::runtime_error(std::string("Failed to initialize c-ares: ") + ares_strerror(status));
+    }
+    ~AresLibrary() { ares_library_cleanup(); }
+};
+
 class AresChannelGuard {
 public:
     ares_channel channel = nullptr;
@@ -94,6 +88,7 @@ std::string dns_name_key(std::string name) {
 struct CheckedFamily {
     std::vector<std::string> addresses;
     bool completed = false, failed = false, retryable = false;
+    DnsFailureKind failure_kind = DnsFailureKind::None;
     std::string error;
 };
 
@@ -107,6 +102,10 @@ CheckedFamily parse_checked_address_reply(int status, const unsigned char* packe
         result.failed = true;
         result.retryable = status == ARES_ETIMEOUT || status == ARES_ESERVFAIL ||
                            status == ARES_ECONNREFUSED;
+        result.failure_kind = status == ARES_ETIMEOUT ? DnsFailureKind::Timeout :
+                              status == ARES_ESERVFAIL ? DnsFailureKind::Servfail :
+                              status == ARES_ECONNREFUSED ? DnsFailureKind::ConnRefused :
+                              DnsFailureKind::Other;
         result.error = ares_strerror(status);
         return result;
     }
@@ -116,7 +115,7 @@ CheckedFamily parse_checked_address_reply(int status, const unsigned char* packe
         ares_dns_parse(packet, static_cast<std::size_t>(length), 0, &raw) : ARES_EBADRESP;
     std::unique_ptr<ares_dns_record_t, decltype(&ares_dns_record_destroy)> message(raw, ares_dns_record_destroy);
     auto fail = [&](const char* error) {
-        result.addresses.clear(); result.failed = true; result.error = error;
+        result.addresses.clear(); result.failed = true; result.failure_kind = DnsFailureKind::Other; result.error = error;
         return result;
     };
     if (parsed != ARES_SUCCESS || !message) return fail("Malformed DNS response");
@@ -544,33 +543,137 @@ filter_healthy_resolvers(const std::vector<std::string>& input_resolvers,
     return healthy;
 }
 
-static const std::vector<std::string>& default_resolver_pool() {
-    std::call_once(g_default_resolvers_once, []() {
-        size_t tested = 0;
-        size_t passed = 0;
-        auto healthy = filter_healthy_resolvers(ALL_RESOLVERS,
-                                                ALL_RESOLVERS.size(),
-                                                ALL_RESOLVERS.size(),
-                                                (int)ALL_RESOLVERS.size(),
-                                                RESOLVER_HEALTH_TIMEOUT_MS,
-                                                &tested,
-                                                &passed);
+static unsigned int resolver_interface_index(const std::string& zone) {
+    if (zone.empty() || zone.size() >= IF_NAMESIZE || zone.find('%') != std::string::npos) return 0;
+    if (!std::all_of(zone.begin(), zone.end(), [](char ch) { return ch >= '0' && ch <= '9'; }))
+        return if_nametoindex(zone.c_str());
+    int index = 0;
+    const auto end = zone.data() + zone.size();
+    const auto parsed = std::from_chars(zone.data(), end, index);
+    char interface_name[IF_NAMESIZE]{};
+    if (parsed.ec != std::errc{} || parsed.ptr != end || index <= 0 ||
+        !if_indextoname(static_cast<unsigned int>(index), interface_name)) return 0;
+    return static_cast<unsigned int>(index);
+}
+
+static std::vector<std::string> read_system_resolvers(const std::string& path = "/etc/resolv.conf") {
+    FdGuard file(open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC));
+    if (file.get() < 0) return {};
+    constexpr std::size_t maximum_bytes = 65536;
+    struct stat metadata{};
+    if (fstat(file.get(), &metadata) != 0 || !S_ISREG(metadata.st_mode) ||
+        metadata.st_size < 0 || static_cast<std::uintmax_t>(metadata.st_size) > maximum_bytes) {
+        return {};
+    }
+    std::string content;
+    char buffer[4096];
+    while (!g_cancel_token.cancelled) {
+        const auto count = read(file.get(), buffer, sizeof(buffer));
+        if (count == 0) break;
+        if (count < 0) {
+            if (errno == EINTR) continue;
+            return {};
+        }
+        if (content.size() + static_cast<std::size_t>(count) > maximum_bytes) return {};
+        content.append(buffer, static_cast<std::size_t>(count));
+    }
+    if (g_cancel_token.cancelled) return {};
+    std::istringstream lines(content);
+    std::string line;
+    std::vector<std::string> resolvers;
+    std::unordered_set<std::string> seen;
+    std::size_t line_number = 0;
+    while (std::getline(lines, line)) {
+        if (++line_number > 1024) break;
+        const auto comment = line.find_first_of("#;");
+        if (comment != std::string::npos) line.resize(comment);
+        std::istringstream tokens(line);
+        std::string keyword, token;
+        if (!(tokens >> keyword >> token) || keyword != "nameserver") continue;
+        if (token.find('\0') != std::string::npos) continue;
+        const auto zone_pos = token.find('%');
+        const auto address = token.substr(0, zone_pos);
+        in_addr ipv4{};
+        in6_addr ipv6{};
+        char formatted[INET6_ADDRSTRLEN]{};
+        std::string normalized;
+        if (zone_pos == std::string::npos && inet_pton(AF_INET, address.c_str(), &ipv4) == 1 &&
+            inet_ntop(AF_INET, &ipv4, formatted, sizeof(formatted))) {
+            normalized = formatted;
+        } else if (inet_pton(AF_INET6, address.c_str(), &ipv6) == 1 &&
+                   inet_ntop(AF_INET6, &ipv6, formatted, sizeof(formatted))) {
+            normalized = '[' + std::string(formatted) + ']';
+            const bool link_local = IN6_IS_ADDR_LINKLOCAL(&ipv6);
+            if (link_local != (zone_pos != std::string::npos)) continue;
+            if (link_local) {
+                const auto index = resolver_interface_index(token.substr(zone_pos + 1));
+                if (index == 0 || index > static_cast<unsigned int>(std::numeric_limits<int>::max())) continue;
+                // c-ares takes the IPv6 zone outside the brackets.
+                normalized += '%' + std::to_string(index);
+            }
+        }
+        if (!normalized.empty() && seen.insert(normalized).second)
+            resolvers.push_back(std::move(normalized));
+    }
+    return resolvers;
+}
+
+static std::vector<std::string> select_default_resolvers(const std::vector<std::string>& builtin,
+                                                         const std::vector<std::string>& system_resolvers,
+                                                         bool& used_system_out,
+                                                         int timeout_ms = RESOLVER_HEALTH_TIMEOUT_MS) {
+    used_system_out = false;
+    size_t tested = 0;
+    size_t passed = 0;
+    auto healthy = filter_healthy_resolvers(builtin,
+                                            builtin.size(),
+                                            builtin.size(),
+                                            static_cast<int>(std::clamp<size_t>(builtin.size(), 1, 128)),
+                                            timeout_ms,
+                                            &tested,
+                                            &passed);
+    {
+        std::lock_guard<std::mutex> lk(g_print_mtx);
+        std::cout << BLOOD_RED << "  [*] DNS resolver health: " << WHITE
+                  << passed << "/" << tested
+                  << BLOOD_RED << " default resolvers passed\n" << RESET;
+    }
+    if (g_cancel_token.cancelled) throw std::runtime_error("DNS resolver health check cancelled");
+    if (healthy.empty() && !system_resolvers.empty()) {
+        size_t sys_tested = 0;
+        size_t sys_passed = 0;
+        auto sys_healthy = filter_healthy_resolvers(system_resolvers,
+                                                    system_resolvers.size(),
+                                                    system_resolvers.size(),
+                                                    static_cast<int>(std::clamp<size_t>(system_resolvers.size(), 1, 128)),
+                                                    timeout_ms,
+                                                    &sys_tested,
+                                                    &sys_passed);
         {
             std::lock_guard<std::mutex> lk(g_print_mtx);
             std::cout << BLOOD_RED << "  [*] DNS resolver health: " << WHITE
-                      << passed << "/" << tested
-                      << BLOOD_RED << " default resolvers passed\n" << RESET;
+                      << sys_passed << "/" << sys_tested
+                      << BLOOD_RED << " system resolvers passed (fallback from /etc/resolv.conf)\n" << RESET;
         }
         if (g_cancel_token.cancelled) throw std::runtime_error("DNS resolver health check cancelled");
+        if (!sys_healthy.empty()) {
+            used_system_out = true;
+            return sys_healthy;
+        }
+    }
+    return healthy;
+}
+
+const std::vector<std::string>& DnsEngine::default_resolver_pool() const {
+    std::call_once(default_resolvers_once_, [this]() {
+        bool used_system = false;
+        auto healthy = select_default_resolvers(ALL_RESOLVERS, read_system_resolvers(), used_system);
+        default_resolvers_used_system_.store(used_system, std::memory_order_relaxed);
         // Cache a failed health pass too: concurrent lookups must not repeat
         // the same network probes once for every waiting worker.
-        {
-            std::lock_guard<std::mutex> lk(g_default_resolvers_mtx);
-            g_default_resolvers_checked = std::move(healthy);
-            g_default_resolvers_ready = true;
-        }
+        default_resolvers_checked_ = std::move(healthy);
     });
-    return g_default_resolvers_checked;
+    return default_resolvers_checked_;
 }
 
 #if DNS_HAS_URING
@@ -641,16 +744,14 @@ DnsEngine& DnsEngine::get() {
 }
 
 DnsEngine::DnsEngine() {
-    ares_library_init(ARES_LIB_INIT_ALL);
+    static const AresLibrary library;
     io_uring_ok_ = detect_io_uring();
     for (int i = 0; i < N_SHARDS; i++) {
         shards_[i] = std::make_unique<CacheShard>();
     }
 }
 
-DnsEngine::~DnsEngine() {
-    ares_library_cleanup();
-}
+DnsEngine::~DnsEngine() = default;
 
 bool DnsEngine::detect_io_uring() {
 #if DNS_HAS_URING
@@ -687,9 +788,39 @@ std::vector<std::string> DnsEngine::cache_get(const std::string& host) {
 }
 
 void DnsEngine::cache_put(const std::string& host, const std::vector<std::string>& ips) {
+    static_assert(MAX_CACHE_ENTRIES == static_cast<size_t>(N_SHARDS) * MAX_CACHE_ENTRIES_PER_SHARD);
+    const auto now = std::chrono::steady_clock::now();
+    const auto expires = now + std::chrono::seconds(CACHE_TTL_S);
     auto& shard = *shards_[shard_idx(host)];
     std::lock_guard<std::mutex> lk(shard.mtx);
-    shard.map[host] = { ips, std::chrono::steady_clock::now() + std::chrono::seconds(CACHE_TTL_S) };
+    const auto existing = shard.map.find(host);
+    if (existing != shard.map.end()) {
+        existing->second = { ips, expires };
+        return;
+    }
+    if (shard.map.size() >= MAX_CACHE_ENTRIES_PER_SHARD) {
+        for (auto it = shard.map.begin(); it != shard.map.end();) {
+            if (now > it->second.expires) it = shard.map.erase(it);
+            else ++it;
+        }
+    }
+    if (shard.map.size() >= MAX_CACHE_ENTRIES_PER_SHARD && !shard.map.empty()) {
+        auto oldest = shard.map.begin();
+        for (auto it = std::next(oldest); it != shard.map.end(); ++it) {
+            if (it->second.expires < oldest->second.expires) oldest = it;
+        }
+        shard.map.erase(oldest);
+    }
+    shard.map.emplace(host, CacheEntry{ ips, expires });
+}
+
+size_t DnsEngine::cache_size() const {
+    size_t total = 0;
+    for (int i = 0; i < N_SHARDS; ++i) {
+        std::lock_guard<std::mutex> lk(shards_[i]->mtx);
+        total += shards_[i]->map.size();
+    }
+    return total;
 }
 
 void DnsEngine::set_concurrency(int c) { concurrency_ = clamp_total_concurrency(c); }
@@ -699,15 +830,23 @@ int DnsEngine::channel_count() const { return N_CHANNELS; }
 int DnsEngine::max_per_channel_concurrency() const { return MAX_PER_CHANNEL_CONCURRENCY; }
 
 size_t DnsEngine::resolver_count() const {
+    return active_resolvers().size();
+}
+
+std::vector<std::string> DnsEngine::active_resolvers() const {
     {
-        std::lock_guard<std::mutex> lk(g_custom_resolvers_mtx);
-        if (!g_custom_resolvers.empty()) { return g_custom_resolvers.size(); }
+        std::lock_guard<std::mutex> lk(custom_resolvers_mtx_);
+        if (!custom_resolvers_.empty()) return custom_resolvers_;
     }
+    return default_resolver_pool();
+}
+
+bool DnsEngine::using_system_resolvers() const {
     {
-        std::lock_guard<std::mutex> lk(g_default_resolvers_mtx);
-        if (g_default_resolvers_ready) { return g_default_resolvers_checked.size(); }
+        std::lock_guard<std::mutex> lk(custom_resolvers_mtx_);
+        if (!custom_resolvers_.empty()) return false;
     }
-    return ALL_RESOLVERS.size();
+    return default_resolvers_used_system_.load(std::memory_order_relaxed);
 }
 
 void DnsEngine::clear_cache() {
@@ -815,11 +954,19 @@ void DnsEngine::load_resolvers(const std::string& path) {
                                                 &tested,
                                                 &passed);
         if (g_cancel_token.cancelled) throw std::runtime_error("DNS resolver health check cancelled");
-        if (healthy.empty()) throw std::runtime_error("No custom DNS resolver passed positive and negative health checks");
+        if (healthy.empty()) {
+            {
+                std::lock_guard<std::mutex> lk(g_print_mtx);
+                std::cout << BLOOD_RED << "  [*] DNS resolver health: " << WHITE
+                          << passed << "/" << tested
+                          << BLOOD_RED << " custom resolvers passed\n" << RESET;
+            }
+            throw NoHealthyResolversError("No custom DNS resolver passed positive and negative health checks");
+        }
         const auto final_count = healthy.size();
         {
-            std::lock_guard<std::mutex> lk(g_custom_resolvers_mtx);
-            g_custom_resolvers = std::move(healthy);
+            std::lock_guard<std::mutex> lk(custom_resolvers_mtx_);
+            custom_resolvers_ = std::move(healthy);
         }
         {
             std::lock_guard<std::mutex> lk(g_print_mtx);
@@ -887,7 +1034,7 @@ DnsEngine::resolve_batch_checked_impl(const std::vector<std::string>& hosts, int
     std::vector<std::string> resolvers;
     std::string setup_error;
     if (!g_cancel_token.cancelled) {
-        try { resolvers = resolver_pool_snapshot(); }
+        try { resolvers = active_resolvers(); }
         catch (const std::exception& error) { setup_error = error.what(); }
         if (resolvers.empty() && setup_error.empty()) setup_error = "No healthy DNS resolvers available";
     }
@@ -954,6 +1101,7 @@ DnsEngine::resolve_batch_checked_impl(const std::vector<std::string>& hosts, int
             auto& failed = is_v4 ? result.ipv4_failed : result.ipv6_failed;
             auto& retryable = is_v4 ? result.ipv4_retryable : result.ipv6_retryable;
             auto& error = is_v4 ? result.ipv4_error : result.ipv6_error;
+            auto& failure_kind = is_v4 ? result.ipv4_failure_kind : result.ipv6_failure_kind;
             (is_v4 ? result.ipv4_attempted : result.ipv6_attempted) = attempted;
             const bool expired = !family.completed && !g_cancel_token.cancelled && !worker_failure &&
                                  std::chrono::steady_clock::now() >= deadline;
@@ -962,12 +1110,23 @@ DnsEngine::resolve_batch_checked_impl(const std::vector<std::string>& hosts, int
             failed = !family.completed || family.failed;
             retryable = !g_cancel_token.cancelled && !worker_failure && (family.retryable || expired);
             error.clear();
-            if (!failed) return;
-            if (g_cancel_token.cancelled) error = "DNS lookup cancelled";
-            else if (family.completed && !family.error.empty()) error = family.error;
-            else if (worker_failure) error = setup_error.empty() ? "DNS worker or channel initialization failed" : setup_error;
-            else if (expired) error = "DNS deadline exceeded or query was not completed";
-            else error = family.error.empty() ? "DNS response processing failed" : family.error;
+            if (!failed) { failure_kind = DnsFailureKind::None; return; }
+            if (g_cancel_token.cancelled) {
+                error = "DNS lookup cancelled";
+                failure_kind = DnsFailureKind::Other;
+            } else if (family.completed && !family.error.empty()) {
+                error = family.error;
+                failure_kind = family.failure_kind != DnsFailureKind::None ? family.failure_kind : DnsFailureKind::Other;
+            } else if (worker_failure) {
+                error = setup_error.empty() ? "DNS worker or channel initialization failed" : setup_error;
+                failure_kind = DnsFailureKind::Other;
+            } else if (expired) {
+                error = "DNS deadline exceeded or query was not completed";
+                failure_kind = DnsFailureKind::Deadline;
+            } else {
+                error = family.error.empty() ? "DNS response processing failed" : family.error;
+                failure_kind = DnsFailureKind::Other;
+            }
         };
         apply(states[i].ipv4, states[i].selected4, states[i].attempted4, true);
         apply(states[i].ipv6, states[i].selected6, states[i].attempted6, false);
@@ -1128,7 +1287,7 @@ std::string DnsEngine::resolve_cname(const std::string& host) {
     const auto key = host + ":CNAME";
     const auto cached = cache_get(key);
     if (!cached.empty()) return cached.front();
-    const auto resolvers = resolver_pool_snapshot();
+    const auto resolvers = active_resolvers();
     if (resolvers.empty()) return "";
     std::string cname;
     std::atomic<int> pending{0};
@@ -1136,8 +1295,12 @@ std::string DnsEngine::resolve_cname(const std::string& host) {
     ares_options options{};
     options.timeout = 500; options.tries = 1;
     if (ares_init_options(&guard.channel, &options, ARES_OPT_TIMEOUTMS | ARES_OPT_TRIES) != ARES_SUCCESS) return "";
-    const auto offset = resolver_rotation_.fetch_add(RESOLVERS_PER_CHANNEL);
-    const auto servers = make_shard_csv(resolvers, offset, 0, RESOLVERS_PER_CHANNEL);
+    // c-ares deduplicates by IP and port, which can collapse distinct IPv6 scopes.
+    const bool has_scoped_resolver = std::any_of(resolvers.begin(), resolvers.end(),
+        [](const auto& resolver) { return resolver.find('%') != std::string::npos; });
+    const int resolvers_per_request = has_scoped_resolver ? 1 : RESOLVERS_PER_CHANNEL;
+    const auto offset = resolver_rotation_.fetch_add(resolvers_per_request);
+    const auto servers = make_shard_csv(resolvers, offset, 0, resolvers_per_request);
     if (ares_set_servers_ports_csv(guard.channel, servers.c_str()) != ARES_SUCCESS) return "";
     auto* context = new CnameCtx{&cname, &pending, &host};
     pending = 1;

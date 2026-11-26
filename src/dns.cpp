@@ -320,8 +320,11 @@ void whois_lookup(const std::string& target, int timeout_ms) {
     if (cancelled()) return;
     if (!ip_literal(target) && !dns_query::valid_name(target))
         throw std::runtime_error("invalid WHOIS domain or IP address: " + clean(target));
+    std::string query_target = target;
+    if (!ip_literal(query_target) && !query_target.empty() && query_target.back() == '.')
+        query_target.pop_back();
     const auto limit = std::clamp(timeout_ms, 1, 60000);
-    const auto result = run_process({"whois", target}, limit, &g_cancel_token.cancelled, 1024 * 1024);
+    const auto result = run_process({"whois", query_target}, limit, &g_cancel_token.cancelled, 1024 * 1024);
     const auto previous_records = g_result.whois_records.size();
     std::istringstream lines(result.out);
     std::string line;
@@ -360,18 +363,27 @@ void whois_lookup(const std::string& target, int timeout_ms) {
 
 void site_lookup(const std::string& raw) {
     print_header("SITE -> IP // " + raw);
-    std::string s=raw;
-    for(auto& p:{"https://","http://","www."}) {
-        if(s.size()>=strlen(p)&&s.substr(0,strlen(p))==p) s=s.substr(strlen(p));
+    std::string host = raw;
+    for (const auto* prefix : {"https://", "http://", "www."}) {
+        if (host.rfind(prefix, 0) == 0) host.erase(0, std::char_traits<char>::length(prefix));
     }
-        for(char sep:{'/',  '?','#',':'}) {auto p=s.find(sep);if(p!=std::string::npos) s=s.substr(0,p);}
-        while(!s.empty()&&(s.back()==' '||s.back()==10||s.back()==13)) s.pop_back();
-        if(!valid_target(s)){std::cout<<BLOOD_RED<<"  invalid input\n"<<RESET;return;}
-        std::cout<<BLOOD_RED<<"  resolving "<<WHITE<<s<<BLOOD_RED<<"...\n"<<RESET;
-        std::string ip=resolve(s);
-        if(ip.empty()) throw std::runtime_error("could not resolve site hostname: " + s);
-        if (!InputGuard::is_valid_ipv4(ip)) throw std::runtime_error("site intelligence currently requires IPv4");
-        g_result.resolved_ip = ip;
-        std::cout<<BLOOD_RED<<"  "<<WHITE<<s<<BLOOD_RED<<" -> "<<WHITE<<ip<<"\n"<<RESET;
-        ip_intel(ip);
+    host = trim(host.substr(0, host.find_first_of("/?#")));
+    const bool bracketed = !host.empty() && host.front() == '[';
+    const auto close_bracket = host.find(']');
+    const std::string literal = bracketed && close_bracket != std::string::npos
+        ? host.substr(1, close_bracket - 1) : host;
+    in6_addr ipv6{};
+    if (inet_pton(AF_INET6, literal.c_str(), &ipv6) == 1)
+        throw std::runtime_error("site intelligence currently requires IPv4");
+
+    host = trim(host.substr(0, host.find(':')));
+    if (!host.empty() && host.back() == '.') host.pop_back();
+    if (!valid_target(host)) throw std::runtime_error("invalid site hostname");
+    std::cout << BLOOD_RED << "  resolving " << WHITE << host << BLOOD_RED << "...\n" << RESET;
+    const std::string ip = resolve(host);
+    if (ip.empty()) throw std::runtime_error("could not resolve site hostname: " + host);
+    if (!InputGuard::is_valid_ipv4(ip)) throw std::runtime_error("site intelligence currently requires IPv4");
+    g_result.resolved_ip = ip;
+    std::cout << BLOOD_RED << "  " << WHITE << host << BLOOD_RED << " -> " << WHITE << ip << "\n" << RESET;
+    ip_intel(ip);
 }

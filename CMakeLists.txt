@@ -123,7 +123,7 @@ if(BUILD_TESTING)
     add_test(NAME port_flag_behavior COMMAND port_flags_tests)
     add_executable(output_tests src/output.cpp src/terminal.cpp tests/output_tests.cpp)
     target_include_directories(output_tests PRIVATE include)
-    target_link_libraries(output_tests PRIVATE c-ares::cares_static nlohmann_json::nlohmann_json)
+    target_link_libraries(output_tests PRIVATE c-ares::cares_static ${DARK_NEXUS_CURL} nlohmann_json::nlohmann_json)
     add_test(NAME report_output COMMAND output_tests)
     if(Python3_Interpreter_FOUND)
         add_executable(subdomain_js_benchmark EXCLUDE_FROM_ALL tests/subdomain_js_benchmark.cpp

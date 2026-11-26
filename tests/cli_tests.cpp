@@ -52,6 +52,24 @@ void valid_cases() {
           "subdomain DNS limits are independent of enrichment threads");
     check(cli::parse({"--subdomain", "example.test", "--dns-retries", "0"}).dns_retries == 0,
           "DNS retries can be disabled");
+    const auto deep_dns_defaults = cli::parse({"--subdomain", "example.test", "--mode", "deep"});
+    check(deep_dns_defaults.dns_concurrency == subdomain_profile::DEEP_DNS_DEFAULTS.concurrency &&
+              deep_dns_defaults.dns_retries == subdomain_profile::DEEP_DNS_DEFAULTS.retries &&
+              deep_dns_defaults.dns_timeout_ms == subdomain_profile::DEEP_DNS_DEFAULTS.timeout_ms &&
+              cli::parse({"--subdomain", "example.test", "--mode", "D"}).dns_concurrency == 64 &&
+              cli::parse({"--subdomain", "example.test", "--mode", "d"}).dns_timeout_ms == 1500,
+          "deep mode selects conservative DNS defaults");
+    const auto deep_dns_overrides = cli::parse({"--subdomain", "example.test", "--dns-retries", "0",
+                                                "--dns-timeout", "800", "--mode", "deep",
+                                                "--dns-concurrency", "32"});
+    check(deep_dns_overrides.dns_concurrency == 32 && deep_dns_overrides.dns_retries == 0 &&
+              deep_dns_overrides.dns_timeout_ms == 800,
+          "explicit DNS settings override deep defaults independent of argument order");
+    const auto fast_dns_defaults = cli::parse({"--subdomain", "example.test", "--mode", "fast"});
+    check(fast_dns_defaults.dns_concurrency == 0 &&
+              fast_dns_defaults.dns_retries == subdomain_profile::FAST_DNS_DEFAULTS.retries &&
+              fast_dns_defaults.dns_timeout_ms == subdomain_profile::FAST_DNS_DEFAULTS.timeout_ms,
+          "fast mode retains its existing DNS defaults");
     const auto js_limits = cli::parse({"--subdomain", "example.test", "--js-workers=8", "--js-budget", "10"});
     check(js_limits.js_workers == 8 && js_limits.js_budget_seconds == 10, "independent JS work limits");
     for (const auto& args : std::vector<std::vector<std::string>> {
