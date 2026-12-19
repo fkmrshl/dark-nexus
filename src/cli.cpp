@@ -262,6 +262,10 @@ Options parse(const std::vector<std::string>& args) {
             once("banner-timeout", flag);
             options.banner_timeout_ms = integer(value(), 1, 60000, flag);
             scope("portscan");
+        } else if (flag == "--rate") {
+            once("rate", flag);
+            options.rate = integer(value(), 1, 100000, flag);
+            scope("portscan");
         } else if (flag == "--retries") {
             once("retries", flag);
             options.retries = integer(value(), 0, 10, flag);
@@ -547,11 +551,13 @@ std::string help(const std::string& module) {
             << "      --timeout MS         Probe timeout, 1..60000 (default: timing profile)\n"
             << "      --retries N          TCP retry count, 0..10 (default: timing profile; TCP only)\n"
             << "      --banner-timeout MS  Banner timeout, 1..60000 (default: timing profile)\n"
+            << "      --rate N             Max discovery probes per second, 1..100000\n"
+            << "                         (default: timing profile, 10/s at -T0 to 10000/s at -T5)\n"
             << "      --tls / --no-tls     Enable/disable TLS enrichment (TCP only; default: on)\n"
             << "      --http / --no-http   Enable/disable HTTP enrichment (TCP only; default: on)\n"
             << "                         Sends active requests: /, /.git/HEAD, /admin, /.env,\n"
             << "                         /api/v1, /swagger-ui.html; --no-http disables them\n"
-            << "\nLegacy: --portscan TARGET [PORTS]; 0=preset1000, 0-1=preset100, suffix U=UDP\n"
+            << "\nLegacy: --portscan TARGET [PORTS]; 0=preset1000, 0-1=preset100, suffix U/u=UDP\n"
             << "(conflicts with --udp and --connect).\n"
             << "Example: dark-nexus --portscan 127.0.0.1 -p 22,80,443 -T3 --output ports.json\n";
     } else if (module == "dns" || module == "whois") {
@@ -564,7 +570,7 @@ std::string help(const std::string& module) {
         out << "\nIncomplete lookups exit 1; requested reports retain partial data.\n";
     } else if (module == "subdomain") {
         out << "\nSubdomain options\n"
-            << "      --mode MODE          fast (default) or deep; F/D are accepted\n"
+            << "      --mode MODE          fast (default) or deep; F/D or f/d are accepted\n"
             << "      --wordlist PATH      Explicit DNS wordlist (either profile)\n"
             << "      --bruteforce         Use the large discovered wordlist in fast mode too\n"
             << "      --passive-only       Skip wordlist, permutations and JavaScript discovery\n"
@@ -590,6 +596,8 @@ std::string help(const std::string& module) {
             << "--wordlist PATH overrides automatic selection; --passive-only skips\n"
             << "wordlists, permutations and JS discovery. Optional stages can also be\n"
             << "enabled in fast mode. Wildcard protection always remains enabled.\n"
+            << "\nEnvironment (optional passive sources, used only when set):\n"
+            << "  VT_API_KEY, SHODAN_API_KEY, ST_API_KEY, CENSYS_API_ID + CENSYS_API_SECRET\n"
             << "\nExample: dark-nexus --subdomain example.com --mode deep --output names.json\n";
     } else if (module == "traceroute") {
         out << "\nTraceroute options\n"
@@ -608,7 +616,10 @@ std::string help(const std::string& module) {
             << "  dark-nexus --dns example.com\n"
             << "  dark-nexus --portscan 127.0.0.1 --ports 22,80,443 -T3\n"
             << "  dark-nexus --subdomain example.com --mode deep --output names.json\n"
-            << "\nUse --help portscan, --help subdomain or --help traceroute for tuning options.\n";
+            << "\nEnvironment\n"
+            << "  NO_COLOR                 Disable colors when --color is auto\n"
+            << "\nModule options: --help portscan, subdomain, traceroute, dns or whois.\n"
+            << "Local environment check: --help doctor.\n";
     }
     out << "\nUse --key=value for long options; '--' ends option parsing.\n";
     return out.str();

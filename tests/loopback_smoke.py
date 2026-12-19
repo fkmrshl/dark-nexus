@@ -1283,6 +1283,24 @@ elif name == 'openssl':
             ), item21_logs
             print('loopback: Item 21 post-exclude count, zero-open SCAN STATS, and JSONL LOG_INFO passed')
 
+            # --rate paces discovery: 40 loopback probes at 20/s (burst 20) need about one extra
+            # second over an unthrottled run. Only a lower bound is asserted to stay robust.
+            def timed_rate_scan(rate):
+                t0 = time.monotonic()
+                r = subprocess.run([
+                    binary, '--portscan', '127.0.0.1', '--connect', '--ports', '1-40',
+                    '--threads', '8', '--timeout', '200', '--retries', '0',
+                    '--no-http', '--no-tls', '--no-color', '-T5', '--rate', str(rate),
+                ], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+                return r, time.monotonic() - t0
+            r_fast, t_fast = timed_rate_scan(100000)
+            r_slow, t_slow = timed_rate_scan(20)
+            assert r_fast.returncode == 0 and r_slow.returncode == 0, (r_fast.stderr, r_slow.stderr)
+            assert 'rate: 20 probes/s  burst: 20  (--rate)' in r_slow.stdout, r_slow.stdout
+            assert 'rate: 100000 probes/s' in r_fast.stdout, r_fast.stdout
+            assert t_slow - t_fast >= 0.7, f'--rate 20 did not pace probes: {t_slow:.2f}s vs {t_fast:.2f}s'
+            print(f'loopback: --rate paces discovery ({t_fast:.2f}s unthrottled, {t_slow:.2f}s at 20/s)')
+
             # End-to-end CLI checks (Item 22): short -o with '=', explicit --tls/--http flags,
             # and prompt SIGINT cancellation during a rate-limited -T0 scan.
             item22_eq_out = Path(temp_dir) / 'item22_out=1.json'

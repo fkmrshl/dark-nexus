@@ -1412,6 +1412,15 @@ void port_scan(const std::string& ip, int start, int end_port, bool scan_udp, in
 
     if (cfg.skip_rate_limiting) {
         std::cout << BLOOD_RED << "  [opt] rate limiter disabled for large scan\n" << RESET;
+    } else {
+        const bool custom_rate = std::isfinite(cfg.rate_limit_rps) && cfg.rate_limit_rps > 0.0;
+        const double rps = custom_rate ? cfg.rate_limit_rps : default_rate_limit_rps(cfg.timing);
+        const double burst = (std::isfinite(cfg.rate_limit_burst) && cfg.rate_limit_burst > 0.0)
+            ? cfg.rate_limit_burst
+            : (custom_rate ? std::max(1.0, rps) : default_rate_limit_burst(cfg.timing));
+        std::cout << BLOOD_RED << "  rate: " << WHITE << std::llround(rps) << BLOOD_RED
+                  << " probes/s  burst: " << WHITE << std::llround(burst)
+                  << BLOOD_RED << (custom_rate ? "  (--rate)" : "") << "\n" << RESET;
     }
 
     PortScanEngine engine(cfg, g_cancel_token);

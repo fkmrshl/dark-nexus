@@ -152,6 +152,7 @@ dark-nexus --portscan 127.0.0.1 --top-ports 100 --exclude 21-25,80
 | `--timeout MS` | Probe timeout, `1..60000`; otherwise derived from timing profile |
 | `--banner-timeout MS` | Banner/inspection timeout, `1..60000`; otherwise derived from timing profile |
 | `--retries N` | TCP probe retry count, `0..10`; TCP only, otherwise derived from timing profile |
+| `--rate N` | Maximum discovery probes per second, `1..100000` (TCP and UDP); otherwise derived from timing profile. Burst equals one second of the rate. Keeps rate limiting on even for large `-T3`..`-T5` scans |
 | `--tls` / `--no-tls` | Enable/disable optional TLS inspection (TCP only; default on) |
 | `--http` / `--no-http` | Enable/disable optional HTTP inspection (TCP only; default on) |
 
@@ -196,7 +197,7 @@ These are active requests that the target will log and that intrusion detection 
 | `-T4` | 5000 | 500 | calibrated, halved (min. 100 ms) | calibrated, halved (min. 500 ms) | at least 1 | calibrated x 2 |
 | `-T5` | 10000 | 2000 | 50 ms (raised toward 3x median RTT, up to 800 ms) | 300 ms | 0 | calibrated x 4, max 1000 |
 
-For `-T0`..`-T2`, the listed timeouts are lower bounds: the effective value is the larger of the profile value and the calibrated value. Calibrated values come from the TCP latency calibration described above. Explicit `--timeout`, `--banner-timeout`, `--retries` and `--threads` override the profile. For large selections (more than 1,000 ports) `-T3`..`-T5` adjust retries and workers, and above 5,000 ports they also disable rate limiting. UDP scans use their own timeout and worker rules described above.
+For `-T0`..`-T2`, the listed timeouts are lower bounds: the effective value is the larger of the profile value and the calibrated value. Calibrated values come from the TCP latency calibration described above. Explicit `--timeout`, `--banner-timeout`, `--retries`, `--threads` and `--rate` override the profile. For large selections (more than 1,000 ports) `-T3`..`-T5` adjust retries and workers, and above 5,000 ports they also disable rate limiting unless `--rate` is given. The calibration phase prints the effective `rate:` and `burst:` (or that the limiter is disabled). `--rate` limits Phase 1 discovery probes; Phase 2 enrichment runs only on open ports and is bounded by its worker count. UDP scans use their own timeout and worker rules described above.
 
 For compatibility, the positional port argument remains available:
 
@@ -360,7 +361,7 @@ Building requires Linux, a C++17 compiler, CMake 3.15+, Git, pkg-config, OpenSSL
 
 DNS checks use `dig`; WHOIS uses `whois`. Other workflows can use `host`, `ping`, `curl`, and `openssl`. The installer provisions network dependencies and the DNS wordlist; it does not install account-lookup tools or Python/Go helper environments.
 
-The installer attempts to grant the executable `cap_net_raw+ep` for use as a regular user. When launched as root or under `sudo`, scan commands drop root IDs and supplementary groups before running. Automatic IPv4 TCP port scanning and recon can retain only `CAP_NET_RAW` if it was already effective and Linux permits the transition. Raw socket access still depends on host or container policy. Results also depend on target responses, firewall behavior, DNS configuration, and external-source availability.
+The installer attempts to grant the executable `cap_net_raw+ep` for use as a regular user. When launched as root or under `sudo`, scan commands drop root IDs and supplementary groups before running: they switch to `SUDO_UID`/`SUDO_GID` when set (and not `0`), otherwise to `65534` (`nobody`). If that switch is impossible, for example as root in a user namespace where `65534` is not mapped, the scan stops with `failed to drop privileges` instead of running as root; run as a regular user there. Automatic IPv4 TCP port scanning and recon can retain only `CAP_NET_RAW` if it was already effective and Linux permits the transition. Raw socket access still depends on host or container policy. Results also depend on target responses, firewall behavior, DNS configuration, and external-source availability.
 
 In a container whose capability bounding set excludes `CAP_NET_RAW`, use an executable without the file capability for TCP connect scans. Linux may refuse to start an executable marked `cap_net_raw+ep` in that environment.
 

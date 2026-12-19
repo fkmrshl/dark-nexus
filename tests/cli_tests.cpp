@@ -92,7 +92,13 @@ void valid_cases() {
     check(defaults.top_ports == 1000 && defaults.timing == 3 && defaults.ports.empty(),
           "default port selection");
     check(defaults.threads == 0 && defaults.timeout_ms == 0 && defaults.retries == -1 &&
-              defaults.log_file.empty() && defaults.format.empty(), "unset override defaults");
+              defaults.rate == 0 && defaults.log_file.empty() && defaults.format.empty(),
+          "unset override defaults");
+    check(cli::parse({"--portscan", "x", "--rate=250"}).rate == 250 &&
+              cli::parse({"--portscan", "x", "--rate", "1"}).rate == 1 &&
+              cli::parse({"--portscan", "x", "--rate", "100000"}).rate == 100000,
+          "--rate accepts 1..100000 in both value forms");
+    rejects({"--portscan", "x", "--rate", "5", "--rate", "6"}, "--rate given twice");
 
     const auto ports = cli::parse({"--portscan=127.0.0.1", "-p22,80-82,81,443", "-T4",
                                   "--exclude=81-82,443", "--threads=16", "--timeout=250",
@@ -242,6 +248,66 @@ void valid_cases() {
     check(cli::help("portscan").find("--retries") != std::string::npos &&
               cli::help("subdomain").find("--wordlist") != std::string::npos &&
               cli::help("traceroute").find("--max-hops") != std::string::npos, "scoped help options");
+
+    // Help/parser parity: every option a module accepts is listed in that module's help,
+    // and every global option is listed in every module's help. A new flag without help
+    // text (or help text for a flag the parser rejects) fails here.
+    struct ModuleOption { const char* module; const char* flag; const char* value; };
+    const std::vector<ModuleOption> module_options = {
+        {"portscan", "--ports", "80"}, {"portscan", "--top-ports", "100"},
+        {"portscan", "--exclude", "81"}, {"portscan", "--udp", nullptr},
+        {"portscan", "--connect", nullptr}, {"portscan", "--ipv4", nullptr},
+        {"portscan", "--ipv6", nullptr}, {"portscan", "--timing", "3"},
+        {"portscan", "--threads", "2"}, {"portscan", "--timeout", "10"},
+        {"portscan", "--retries", "0"}, {"portscan", "--banner-timeout", "10"},
+        {"portscan", "--rate", "10"}, {"portscan", "--tls", nullptr},
+        {"portscan", "--no-tls", nullptr}, {"portscan", "--http", nullptr},
+        {"portscan", "--no-http", nullptr},
+        {"subdomain", "--mode", "deep"}, {"subdomain", "--wordlist", "a"},
+        {"subdomain", "--bruteforce", nullptr}, {"subdomain", "--passive-only", nullptr},
+        {"subdomain", "--threads", "2"}, {"subdomain", "--dns-concurrency", "16"},
+        {"subdomain", "--dns-retries", "0"}, {"subdomain", "--dns-timeout", "100"},
+        {"subdomain", "--permutations", nullptr}, {"subdomain", "--no-permutations", nullptr},
+        {"subdomain", "--deep-passive", nullptr}, {"subdomain", "--no-deep-passive", nullptr},
+        {"subdomain", "--http", nullptr}, {"subdomain", "--no-http", nullptr},
+        {"subdomain", "--cname", nullptr}, {"subdomain", "--no-cname", nullptr},
+        {"subdomain", "--tech", nullptr}, {"subdomain", "--no-tech", nullptr},
+        {"subdomain", "--js", nullptr}, {"subdomain", "--no-js", nullptr},
+        {"subdomain", "--js-workers", "1"}, {"subdomain", "--js-budget", "1"},
+        {"subdomain", "--service-hints", nullptr}, {"subdomain", "--no-service-hints", nullptr},
+        {"subdomain", "--no-enrich", nullptr}, {"subdomain", "--full-addresses", nullptr},
+        {"traceroute", "--protocol", "udp"}, {"traceroute", "--max-hops", "2"},
+        {"traceroute", "--probes", "2"}, {"traceroute", "--parallel-hops", "2"},
+        {"traceroute", "--timeout", "10"}, {"traceroute", "--destination-port", "80"},
+        {"traceroute", "--no-rdns", nullptr}, {"traceroute", "--no-asn", nullptr},
+        {"traceroute", "--no-mtu", nullptr},
+        {"dns", "--timeout", "10"}, {"whois", "--timeout", "10"},
+    };
+    for (const auto& item : module_options) {
+        std::vector<std::string> args {std::string("--") + item.module, "example.test", item.flag};
+        if (item.value) args.push_back(item.value);
+        if (std::string(item.flag) == "--exclude") args.insert(args.end(), {"--ports", "80,81"});
+        bool accepted = true;
+        try { (void)cli::parse(args); } catch (const cli::Error&) { accepted = false; }
+        check(accepted, std::string("parser accepts ") + item.flag + " for " + item.module);
+        check(cli::help(item.module).find(item.flag) != std::string::npos,
+              std::string("help ") + item.module + " lists " + item.flag);
+    }
+    for (const char* module : {"portscan", "subdomain", "dns", "whois", "ip-intel", "site",
+                               "traceroute", "os-detect", "netscan", "recon"}) {
+        for (const char* flag : {"--help", "--version", "--list-modules", "--doctor", "--quiet",
+                                 "--color", "--no-color", "--output", "--format", "--json",
+                                 "--log-file", "--no-log"}) {
+            check(cli::help(module).find(flag) != std::string::npos,
+                  std::string("help ") + module + " lists global " + flag);
+        }
+    }
+    check(cli::help("portscan").find("-T0..5") != std::string::npos &&
+              cli::help("portscan").find("-p, --ports") != std::string::npos,
+          "portscan help lists short -T and -p forms");
+    check(cli::help().find("NO_COLOR") != std::string::npos &&
+              cli::help("subdomain").find("SHODAN_API_KEY") != std::string::npos,
+          "help documents environment variables");
 }
 
 void invalid_cases() {
@@ -368,7 +434,9 @@ void invalid_cases() {
             {"--timing", "6"}, {"--timing", "-1"}, {"--timing", "3x"}, {"-T", "44"},
             {"--threads", "0"}, {"--threads", "513"}, {"--threads", "999999999999999999"},
             {"--timeout", "0"}, {"--timeout", "60001"}, {"--retries", "11"},
-            {"--retries", "-1"}, {"--banner-timeout", "0"}, {"--banner-timeout", "60001"}}) {
+            {"--retries", "-1"}, {"--banner-timeout", "0"}, {"--banner-timeout", "60001"},
+            {"--rate", "0"}, {"--rate", "100001"}, {"--rate", "-5"}, {"--rate", "1.5"},
+            {"--rate", "999999999999999999"}}) {
         rejects({"--portscan", "x", item.first + "=" + item.second}, "port range " + item.first);
     }
     for (const auto& item : std::vector<std::pair<std::string, std::string>> {
@@ -380,7 +448,7 @@ void invalid_cases() {
     const std::vector<std::pair<std::string, std::string>> port_flags = {
         {"--ports", "80"}, {"--top-ports", "100"}, {"--exclude", "80"}, {"--timing", "3"},
         {"--retries", "0"}, {"--banner-timeout", "10"}, {"--udp", ""}, {"--connect", ""},
-        {"--ipv4", ""}, {"--ipv6", ""}, {"--no-tls", ""}, {"--no-http", ""}
+        {"--ipv4", ""}, {"--ipv6", ""}, {"--no-tls", ""}, {"--no-http", ""}, {"--rate", "10"}
     };
     for (const auto& item : port_flags) {
         std::vector<std::string> args {"--dns", "x", item.first};

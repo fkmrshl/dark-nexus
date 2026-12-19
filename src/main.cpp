@@ -244,6 +244,7 @@ void run_module(const cli::Options& options) {
         overrides.connect = options.connect;
         overrides.tls = !options.no_tls;
         overrides.http = !options.no_http;
+        overrides.rate_limit_rps = static_cast<double>(options.rate);
         port_scan(ip, 0, options.top_ports == 100 ? 1 : 0, options.udp, options.timing,
                   options.exclude_ports, family, options.ports, overrides);
     } else if (module == "netscan") {

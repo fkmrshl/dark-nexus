@@ -24,6 +24,8 @@ struct Options {
     Family family = Family::Auto;
     int timing = 3, threads = 0, timeout_ms = 0, retries = -1;
     int banner_timeout_ms = 0;
+    // Discovery probes per second; 0 keeps the timing profile default.
+    int rate = 0;
     int dns_concurrency = 0;
     int dns_retries = subdomain_profile::FAST_DNS_DEFAULTS.retries;
     int dns_timeout_ms = subdomain_profile::FAST_DNS_DEFAULTS.timeout_ms;

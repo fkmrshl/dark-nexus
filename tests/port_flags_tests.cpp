@@ -1366,6 +1366,38 @@ int main() {
           "explicit UDP timeout and workers supersede defaults while retries stay zero");
     reset();
     {
+        // --rate: an explicit probe rate re-enables the limiter that -T5 drops above 5,000 ports.
+        output.str("");
+        cancel_at_discovery_start = true;
+        overrides = PortScanOverrides{};
+        overrides.connect = true; overrides.tls = false; overrides.http = false;
+        port_scan("127.0.0.1", 1, 10001, false, 5, {}, ScanAddrFamily::Auto, {}, overrides);
+        const auto profile_trace = output.str();
+        check(profile_trace.find("rate limiter disabled") != std::string::npos &&
+                  profile_trace.find("  rate: ") == std::string::npos,
+              "-T5 above 5,000 ports disables the limiter without --rate");
+        reset();
+        output.str("");
+        cancel_at_discovery_start = true;
+        overrides = PortScanOverrides{};
+        overrides.connect = true; overrides.tls = false; overrides.http = false;
+        overrides.rate_limit_rps = 50.0;
+        port_scan("127.0.0.1", 1, 10001, false, 5, {}, ScanAddrFamily::Auto, {}, overrides);
+        const auto rate_trace = output.str();
+        check(rate_trace.find("rate limiter disabled") == std::string::npos &&
+                  rate_trace.find("  rate: 50 probes/s  burst: 50  (--rate)\n") != std::string::npos,
+              "explicit --rate keeps the limiter on and reports rate and burst");
+        reset();
+        output.str("");
+        cancel_at_discovery_start = true;
+        overrides = PortScanOverrides{};
+        overrides.connect = true; overrides.tls = false; overrides.http = false;
+        port_scan("127.0.0.1", 0, 0, false, 0, {}, ScanAddrFamily::Auto, {22, 80}, overrides);
+        check(output.str().find("  rate: 10 probes/s  burst: 5\n") != std::string::npos,
+              "default profile rate is reported (-T0: 10/s, burst 5)");
+        reset();
+    }
+    {
         // Item 21.1: open_c / filt_c / err_c must update before draw_progress is invoked.
         auto phase1_progress = [&]() {
             std::vector<ProgressEvent> out;

@@ -107,10 +107,11 @@ Expand a module for its purpose, behavior, and an example. Domain examples use r
 <details>
 <summary><strong>Port scan</strong> — TCP/UDP ports and service inspection</summary>
 
-Find reachable ports using TCP SYN probes with a connect fallback, explicit TCP connect mode, or UDP probes. Select ports, concurrency, timeouts, retries, address family, and optional TLS/HTTP inspection. Service banners, OS guesses, port risk labels, and CVE hints help prioritize manual investigation: version-based hints do not establish a vulnerability, LOW risk or an empty hint list does not establish service safety or the absence of vulnerabilities, unverified UDP service guesses carry a trailing ?, and unanswered UDP probes remain ambiguous.
+Find reachable ports using TCP SYN probes with a connect fallback, explicit TCP connect mode, or UDP probes. Select ports, concurrency, probe rate (`--rate`), timeouts, retries, address family, and optional TLS/HTTP inspection. HTTP inspection sends a few active requests to common web ports; `--no-http` turns it off. Service banners, OS guesses, port risk labels, and CVE hints help prioritize manual investigation: version-based hints do not establish a vulnerability, LOW risk or an empty hint list does not establish service safety or the absence of vulnerabilities, unverified UDP service guesses carry a trailing ?, and unanswered UDP probes remain ambiguous.
 
 ```sh
 dark-nexus --portscan 127.0.0.1 --ports 22,80,8000-8010 --connect --timeout 500
+dark-nexus --portscan 127.0.0.1 --ports 1-1024 --rate 50 --no-http
 ```
 
 [Port scan options](docs/cli.md#port-scan)
