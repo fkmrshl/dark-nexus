@@ -181,6 +181,8 @@ Unless `--no-http` is given, TCP scans send HTTP requests to the following 29 po
 - On the other 21 ports, it sends a plain-text `GET /`.
 - If that plain-text `GET /` returns status `200`, `401` or `403` (without a preceding informational response), the scanner sends five additional requests, one per connection: `/.git/HEAD`, `/admin`, `/.env`, `/api/v1` and `/swagger-ui.html`. These requests check whether such resources are exposed. They are not sent over TLS.
 
+HTTP requests always carry a `Host` header with the port when it is not the scheme default (RFC 9110 §7.2), for example `Host: [2001:db8::11]:8080`. For a hostname target, that hostname is used for `Host` and TLS SNI. For an IP-literal target, the scanner uses the address's reverse DNS (PTR) name for `Host` and SNI when one exists and is not a generic loopback name such as `localhost`; otherwise it sends the bracketed IP literal in `Host` and no SNI (RFC 6066 forbids IP literals in SNI). Scan by hostname when a specific virtual host matters.
+
 These are active requests that the target will log and that intrusion detection systems may flag. They run by default. `--no-http` disables all of them, including HTTP requests in generic banner probes. `--no-tls` disables TLS inspection; the 8 TLS+HTTP ports then receive no HTTP request, because the plain-text HTTP probe skips TLS ports. Only scan hosts you own or are authorized to test.
 
 ### Timing profiles

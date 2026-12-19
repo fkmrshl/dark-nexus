@@ -119,7 +119,43 @@ With the option off, `port_flag_behavior` enforces the 64 MiB RSS growth thresho
 
 The system resolver fallback regressions in `dns_engine_tests` require `DARK_NEXUS_BUILD_APP=ON`. Run them under Clang ASan+UBSan (`ASAN_OPTIONS=detect_leaks=0:halt_on_error=1` where LeakSanitizer is blocked, `UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1`) and TSan (`TSAN_OPTIONS=halt_on_error=1`) in separate sequential builds, without `RLIMIT_AS`.
 
+Full-suite ASan+UBSan+LSan run with the application (Clang, sequential). LeakSanitizer needs `ptrace`; it runs on a normal host session but can be blocked inside seccomp-restricted sandboxes:
+
+```bash
+F='-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer'
+cmake -S . -B build-asan-app -G Ninja -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=Debug \
+  -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+  "-DCMAKE_CXX_FLAGS=-Werror $F" "-DCMAKE_EXE_LINKER_FLAGS=$F"
+cmake --build build-asan-app --parallel 1
+ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+  ctest --test-dir build-asan-app -j1 --output-on-failure
+```
+
+The sanitized profile registers 28 tests: `thread_pool_resource` and `thread_pool_partial_creation` are omitted as described above. Integration tests and `loopback_smoke` run the instrumented `dark_nexus` binary, so leak checking covers the application process as well.
+
 Record **PASS** for completed checks meeting their criteria and **FAIL** for observed test failures. Record **BLOCKED** when an environment restriction prevents a run and **OPEN** for remaining validation. If the environment prevents LeakSanitizer from running, record LSan as BLOCKED. ASan and UBSan can then be run separately with `ASAN_OPTIONS=detect_leaks=0:halt_on_error=1`.
+
+### Isolated TLS and IPv6 Bench
+
+`tests/bench/tls_ipv6_bench.py` runs the scanner against real TLS and HTTP servers inside a private user, network and mount namespace (`unshare -rnm`). It needs `unshare`, `ip`, `tc` (netem) and `openssl`, no root, and sends no packet outside the namespace. The scanner itself runs as the invoking unprivileged user.
+
+```bash
+python3 tests/bench/tls_ipv6_bench.py build/dark_nexus
+# or under sanitizers:
+ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
+  python3 tests/bench/tls_ipv6_bench.py build-asan-app/dark_nexus
+```
+
+It generates a private PKI and checks, with no delay and with netem 150 ms each way (300 ms RTT):
+
+- SNI-selected certificate, issuer and SANs through an intermediate chain;
+- an unordered chain with a cross-signed intermediate and a cross-signed root;
+- self-signed and expired leaves;
+- a chain of six RSA-4096 intermediates (large Certificate message);
+- an Ed25519 leaf with 300 DNS SANs, a 253-character name, IDN, IP, email and URI SANs (only DNS SANs reported, capped at 128);
+- a listener that accepts TCP but never answers the TLS handshake (bounded time, no TLS data).
+
+For IPv6 it serves strict virtual hosts on `[2001:db8::10]` and `[2001:db8::11]` ports 8080 (HTTP) and 8443 (HTTPS), which answer only for an exact `Host` authority, and checks the hostname target, an IP literal with a PTR name and an IP literal without one: resolved address, `Host` with the non-default port on every request, and DNS-only SNI. Exit status 0 means every check passed.
 
 ## Remaining Lab / External Validation
 
@@ -127,6 +163,9 @@ Record **PASS** for completed checks meeting their criteria and **FAIL** for obs
 | --- | --- |
 | Raw sockets and packet capture | OPEN for live cases beyond the local fixtures. They require an authorized lab, raw-socket capability and independent captures. |
 | Multi-host routing and packet loss | OPEN. Controlled endpoints, routing and known packet counts are required. |
-| External DNS, WHOIS and DoH and real service daemons | OPEN for unverified configurations. Local fixture results cover the configured responses. |
+| TLS chains, X.509 variants and latency (`DV-07`) | PASS on the isolated bench above with OpenSSL `s_server`. Other TLS stacks and an OpenSSL 1.1.1/3.x/FIPS library matrix (`DV-17`) remain OPEN. |
+| IPv6 virtual hosts on non-standard ports (`DV-16`) | PASS on the isolated bench above. A routed multi-host IPv6 path remains OPEN. |
+| Real service daemons by version (`DV-15`, `DV-18`) | OPEN. Local fixtures cover framing, segmentation and strict reply validation; a matrix of real MySQL/MariaDB, PostgreSQL, Redis/Valkey, MongoDB, mail and web server versions is still required. |
+| External DNS, WHOIS and DoH | OPEN for unverified configurations. Local fixture results cover the configured responses. |
 | Historical TSan report (`DV-22`) | OPEN. The cause of the historical report remains unresolved. |
 | Hung system NSS modules (`DV-11`) | OPEN. Local regressions inject a blocking `getaddrinfo()`. A live multi-interface stand with mDNS, systemd-resolved or mymachines NSS modules and a measured hung lookup is still required. |

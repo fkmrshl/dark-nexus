@@ -975,14 +975,16 @@ int main() {
 
             check(!b1.empty() && !b2.empty() && b3 == "Server=UtilsV6/1.0",
                   "banner, smart_banner, and analyze_http_headers complete over IPv6 [::1]");
+            // RFC 9110 7.2: a non-default port stays in the Host authority.
+            const std::string want_host = "\r\nHost: [::1]:" + std::to_string(v6_port) + "\r\n";
             bool all_v6_hosts_bracketed = (v6_requests.size() == 3U);
             for (const auto& r : v6_requests) {
-                if (r.find("\r\nHost: [::1]\r\n") == std::string::npos) {
+                if (r.find(want_host) == std::string::npos) {
                     all_v6_hosts_bracketed = false;
                 }
             }
             check(all_v6_hosts_bracketed,
-                  "banner, smart_banner, and analyze_http_headers all send Host: [::1] on IPv6");
+                  "banner, smart_banner, and analyze_http_headers send Host: [::1]:<port> on IPv6");
         }
 
         // Item 15: banner, analyze_http_headers, and smb_os_probe observe cross-thread cancellation promptly.

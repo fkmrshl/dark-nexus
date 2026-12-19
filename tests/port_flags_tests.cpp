@@ -1913,6 +1913,9 @@ int main() {
                     check(false, "Item 23: RSS measurement is unavailable");
                 } else {
                     const size_t rss_delta = rss_after > rss_before ? (rss_after - rss_before) : 0U;
+                    std::cerr << "Item 23: RSS before=" << rss_before / 1024U << " KiB after="
+                              << rss_after / 1024U << " KiB delta=" << rss_delta / 1024U
+                              << " KiB (limit 65536 KiB)\n";
                     check(rss_delta < 64U * 1024U * 1024U,
                           "Item 23: 65,535-port worker-bounded scan keeps RSS growth below 64 MiB");
                 }

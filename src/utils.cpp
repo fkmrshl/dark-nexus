@@ -19,9 +19,13 @@ static void utils_enable_v6_dualstack_client(int fd) {
     (void)setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
 }
 
-static std::string utils_http_host_header(const std::string& ip) {
+// RFC 9110 7.2: the Host authority carries the port unless it is the scheme
+// default. These generic probes speak plain HTTP, so only port 80 is implied.
+static std::string utils_http_host_header(const std::string& ip, int port) {
     std::string formatted = InputGuard::format_http_host(ip);
-    return formatted.empty() ? std::string("localhost") : formatted;
+    if (formatted.empty()) formatted = "localhost";
+    if (port > 0 && port <= 65535 && port != 80) formatted += ":" + std::to_string(port);
+    return formatted;
 }
 
 static std::string resolve_for_scan_impl(const std::string& host,
@@ -289,7 +293,7 @@ std::string banner(const std::string& ip, int port, int ms) {
     if (!utils_wait_connected_until(fd.get(), deadline)) return "";
 
     if (port == 80 || port == 8080 || port == 8888) {
-        const std::string req = "HEAD / HTTP/1.0\r\nHost: " + utils_http_host_header(ip) + "\r\n\r\n";
+        const std::string req = "HEAD / HTTP/1.0\r\nHost: " + utils_http_host_header(ip, port) + "\r\n\r\n";
         if (!utils_send_all_until(fd.get(), req.data(), req.size(), deadline)) return "";
     }
 
@@ -504,7 +508,7 @@ std::string smart_banner(const std::string& ip, int port, int ms, bool skip_http
     std::string probe;
     switch (port) {
         case 80: case 8080: case 8888: case 8000: case 3000: case 9090:
-            probe = "GET / HTTP/1.1\r\nHost: " + utils_http_host_header(ip) +
+            probe = "GET / HTTP/1.1\r\nHost: " + utils_http_host_header(ip, port) +
             "\r\nUser-Agent: " + random_ua() + "\r\nAccept: */*\r\nConnection: close\r\n\r\n";
             break;
         case 6379:
@@ -835,7 +839,7 @@ std::string analyze_http_headers(const std::string& ip, int port, int ms) {
     if (!tcp_connect_endpoint(fd.get(), ip, port)) return "";
     if (!utils_wait_connected_until(fd.get(), deadline)) return "";
 
-    const std::string req = "HEAD / HTTP/1.1\r\nHost: " + utils_http_host_header(ip) + "\r\nUser-Agent: " + random_ua() + "\r\nAccept: */*\r\nConnection: close\r\n\r\n";
+    const std::string req = "HEAD / HTTP/1.1\r\nHost: " + utils_http_host_header(ip, port) + "\r\nUser-Agent: " + random_ua() + "\r\nAccept: */*\r\nConnection: close\r\n\r\n";
     if (!utils_send_all_until(fd.get(), req.data(), req.size(), deadline)) return "";
 
     std::string res;
