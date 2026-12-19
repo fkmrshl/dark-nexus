@@ -1,18 +1,19 @@
 #include "doctor.hpp"
+#include "security.hpp"
 #include "terminal.hpp"
 
 #include <cerrno>
 #include <cstring>
 #include <nlohmann/json.hpp>
 #include <ostream>
-#include <sys/capability.h>
 #include <unistd.h>
 
 namespace doctor {
 namespace {
 std::string clean(const std::string& value) {
     std::string result;
-    for (unsigned char c : value) {
+    for (char ch : value) {
+        const unsigned char c = static_cast<unsigned char>(ch);
         if (c < 32 || c == 127) result += '?';
         else result += static_cast<char>(c);
     }
@@ -54,18 +55,18 @@ Report inspect(const environment::Context& context) {
         wordlist.empty() ? "Use --subdomain DOMAIN --wordlist PATH, or install best-dns-wordlist.txt in /usr/share/wordlists/dark-nexus/." : "",
         {"subdomain deep / --bruteforce"}});
 
-    struct __user_cap_header_struct header = {_LINUX_CAPABILITY_VERSION_3, 0};
-    struct __user_cap_data_struct data[2] = {};
-    const bool inspected = capget(&header, data) == 0;
-    const bool raw = inspected && (data[CAP_NET_RAW / 32].effective & (1U << (CAP_NET_RAW % 32)));
+    bool raw = false;
+    const bool inspected = read_effective_net_raw(raw);
+    const int inspection_error = errno;
+    const bool root = geteuid() == 0;
     std::string detail;
-    if (!inspected) detail = std::string("Cannot inspect effective capabilities: ") + std::strerror(errno);
+    if (!inspected) detail = std::string("Cannot inspect effective capabilities: ") + std::strerror(inspection_error);
     else detail = raw ? "CAP_NET_RAW is effective in this process." : "CAP_NET_RAW is not effective in this process.";
-    detail += " Checked before privilege dropping; capability metadata does not guarantee raw socket access under containers or security policies.";
-    if (geteuid() == 0) detail += " Running scans as root drops privileges, so this result may change; run doctor as your normal user.";
-    report.checks.push_back({"raw", raw && geteuid() != 0 ? "ok" : "warn", detail,
-        !raw || geteuid() == 0 ? "Prefer the installer-assigned cap_net_raw capability and run as a normal user; TCP connect scanning remains available." : "",
-        {"traceroute", "UDP portscan", "raw network probes"}});
+    detail += " Checked before privilege dropping. Container or security policy may still deny raw sockets.";
+    if (root) detail += " Scan commands drop root IDs. Only automatic IPv4 TCP port scanning and recon can retain CAP_NET_RAW across that drop.";
+    report.checks.push_back({"raw", raw && !root ? "ok" : "warn", detail,
+        !raw || root ? "Run as a normal user with the installer-assigned cap_net_raw capability. TCP connect scanning remains available." : "",
+        {"traceroute", "TCP SYN portscan", "raw network probes"}});
     return report;
 }
 

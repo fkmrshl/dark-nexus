@@ -194,6 +194,41 @@ void valid_cases() {
     check(cli::parse({"--subdomain", "x", "--passive-only", "--http", "--cname", "--tech"}).tech,
           "passive-only permits metadata enrichment");
     check(cli::parse({"--portscan", "x", "--http"}).http, "positive HTTP switch also applies to portscan");
+    check(cli::parse({"--portscan", "x", "--tls"}).tls, "positive TLS switch applies to portscan");
+    check(cli::parse({"--portscan", "x", "--tls", "--http"}).tls &&
+              cli::parse({"--portscan", "x", "--tls", "--http"}).http,
+          "positive TLS and HTTP switches combine cleanly on portscan");
+    check(cli::parse({"--portscan", "x", "--udp", "--no-tls", "--no-http"}).udp,
+          "UDP accepts negative --no-tls and --no-http switches");
+    check(cli::parse({"--portscan", "x", "0", "--udp"}).udp &&
+              cli::parse({"--portscan", "x", "0", "--udp"}).top_ports == 1000,
+          "legacy preset without U suffix combines cleanly with --udp");
+    check(cli::parse({"--portscan", "x", "53", "--udp"}).udp &&
+              cli::parse({"--portscan", "x", "53", "--udp"}).ports == std::vector<int>({53}),
+          "legacy port without U suffix combines cleanly with --udp");
+
+    // Item 22: short flags containing '=' in attached values and backward-compatible '=value' form.
+    check(cli::parse({"--portscan", "x", "-oout=1.json"}).output == "out=1.json",
+          "short -o preserves attached value containing '='");
+    check(cli::parse({"--portscan", "x", "-odir/a=b=c.json"}).output == "dir/a=b=c.json",
+          "short -o preserves attached path containing multiple '='");
+    check(cli::parse({"--portscan", "x", "-o=out.json"}).output == "out.json",
+          "short -o=value keeps backward compatibility");
+    check(cli::parse({"--portscan", "x", "-o=out=1.json"}).output == "out=1.json",
+          "short -o=value preserves subsequent '=' in filename");
+    check(cli::parse({"--portscan", "x", "-p=80,443"}).ports == std::vector<int>({80, 443}),
+          "short -p=value keeps backward compatibility");
+    check(cli::parse({"--portscan", "x", "-T=4"}).timing == 4,
+          "short -T=value keeps backward compatibility");
+    check(cli::parse({"-h=portscan"}).help && cli::parse({"-h=portscan"}).module == "portscan",
+          "short -h=module keeps backward compatibility");
+
+    const auto portscan_help = cli::help("portscan");
+    check(portscan_help.find("--tls / --no-tls") != std::string::npos &&
+              portscan_help.find("--http / --no-http") != std::string::npos &&
+              portscan_help.find("TCP only") != std::string::npos &&
+              portscan_help.find("conflicts with --udp") != std::string::npos,
+          "portscan help documents --tls/--http sync, TCP-only rules, and UDP conflicts");
 
     const auto trace = cli::parse({"--traceroute", "192.0.2.1", "--protocol=udp", "--max-hops=255",
                                   "--probes=10", "--parallel-hops=32", "--destination-port=65535",
@@ -261,8 +296,18 @@ void invalid_cases() {
         {"--help", "--version"}, {"--help", "-h"}, {"--version", "--dns", "x"},
         {"--list-modules", "--portscan"}, {"--portscan", "x", "--ipv4", "--ipv6"},
         {"--portscan", "x", "--udp", "--connect"}, {"--portscan", "x", "0U", "--connect"},
+        {"--portscan", "x", "0U", "--udp"}, {"--portscan", "x", "--udp", "0U"},
+        {"--portscan", "x", "0-1u", "--udp"}, {"--portscan", "x", "53U", "--udp"},
         {"--portscan", "x", "--udp", "--retries=1"},
         {"--portscan", "x", "0U", "--retries=0"},
+        {"--portscan", "x", "--udp", "--tls"}, {"--portscan", "x", "--udp", "--http"},
+        {"--portscan", "x", "0U", "--tls"}, {"--portscan", "x", "0U", "--http"},
+        {"--portscan", "x", "--tls", "--no-tls"}, {"--portscan", "x", "--no-tls", "--tls"},
+        {"--portscan", "x", "--tls", "--tls"}, {"--portscan", "x", "--tls=true"},
+        {"--portscan", "x", "--http", "--no-http"}, {"--portscan", "x", "--no-http", "--http"},
+        {"--subdomain", "x", "--tls"}, {"--dns", "x", "--tls"},
+        {"--portscan", "x", "-o="}, {"--portscan", "x", "-p80=90"},
+        {"--portscan", "x", "-T4=5"}, {"--portscan", "x", "-q=1"}, {"--portscan", "x", "-V=1"},
         {"--portscan", "x", "-p80", "--top-ports=100"},
         {"--portscan", "x", "80", "-p80"}, {"--portscan", "x", "80", "81"},
         {"--portscan", "x", "-p80", "--exclude=80"},

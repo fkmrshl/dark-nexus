@@ -1,11 +1,15 @@
 #include "process.hpp"
 
+#include <cerrno>
 #include <chrono>
+#include <csignal>
 #include <cstdio>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <future>
 #include <iostream>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
@@ -50,13 +54,49 @@ int helper(int argc, char** argv) {
         const auto result = run_process({argv[0], "argument", "nested"}, 1000);
         return result.code == 0 && result.out == "nested" ? 0 : 4;
     }
+    if (mode == "sigxfsz-state") {
+        struct sigaction cur{};
+        if (sigaction(SIGXFSZ, nullptr, &cur) != 0) return 6;
+        return cur.sa_handler == SIG_DFL ? 0 : 7;
+    }
+    if (mode == "fsize-write") {
+        if (argc < 3) return 6;
+        struct rlimit core_lim{0, 0};
+        (void)setrlimit(RLIMIT_CORE, &core_lim);
+        struct rlimit fsize_lim{};
+        if (getrlimit(RLIMIT_FSIZE, &fsize_lim) != 0) return 6;
+        const rlim_t cap = (fsize_lim.rlim_max == RLIM_INFINITY || fsize_lim.rlim_max > 16U)
+                               ? static_cast<rlim_t>(16U)
+                               : fsize_lim.rlim_max;
+        fsize_lim.rlim_cur = cap;
+        fsize_lim.rlim_max = cap;
+        if (setrlimit(RLIMIT_FSIZE, &fsize_lim) != 0) return 6;
+        const int fd = open(argv[2], O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (fd < 0) return 7;
+        const std::string data(64U, 'A');
+        std::size_t off = 0U;
+        while (off < data.size()) {
+            const ssize_t n = write(fd, data.data() + off, data.size() - off);
+            if (n > 0) {
+                off += static_cast<std::size_t>(n);
+                continue;
+            }
+            if (n < 0 && errno == EINTR) continue;
+            const int err = errno;
+            close(fd);
+            return err == EFBIG ? 9 : 10;
+        }
+        close(fd);
+        return 8;
+    }
     (void)argc;
     return 5;
 }
 
 std::size_t descriptors() {
-    return std::distance(std::filesystem::directory_iterator("/proc/self/fd"),
-                         std::filesystem::directory_iterator{});
+    const auto count = std::distance(std::filesystem::directory_iterator("/proc/self/fd"),
+                                     std::filesystem::directory_iterator{});
+    return count > 0 ? static_cast<std::size_t>(count) : 0U;
 }
 } // namespace
 
@@ -115,6 +155,27 @@ int main(int argc, char** argv) {
     check(run_process({(root / "not-executable").string()}, 1000).code == 126, "non-executable helper is rejected");
     check(!run_process({}, 1000).err.empty(), "empty argv is rejected");
     check(!run_process({binary}, 0).err.empty(), "invalid timeout is rejected");
+    {
+        struct ScopedIgnoreSigxfsz {
+            struct sigaction prev{};
+            bool installed = false;
+            ScopedIgnoreSigxfsz() {
+                struct sigaction ign{};
+                ign.sa_handler = SIG_IGN;
+                sigemptyset(&ign.sa_mask);
+                installed = sigaction(SIGXFSZ, &ign, &prev) == 0;
+            }
+            ~ScopedIgnoreSigxfsz() {
+                if (installed) (void)sigaction(SIGXFSZ, &prev, nullptr);
+            }
+        } ignore_sigxfsz;
+        check(ignore_sigxfsz.installed, "parent installs SIG_IGN for SIGXFSZ");
+        result = run_process({binary, "sigxfsz-state"}, 1000);
+        check(result.code == 0, "child inherits SIG_DFL for SIGXFSZ even when parent ignores SIGXFSZ");
+        result = run_process({binary, "fsize-write", (root / "child_fsize.dat").string()}, 1000);
+        check(result.code == 128 + SIGXFSZ,
+              "child receives default SIGXFSZ termination under RLIMIT_FSIZE while parent stays alive");
+    }
     check(descriptors() == before, "descriptors are released across success and failure paths");
     std::filesystem::remove_all(root);
     std::cout << checks << " process supervisor checks, " << failures << " failures\n";

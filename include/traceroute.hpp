@@ -57,15 +57,15 @@ struct HopStats {
         const auto limits = std::minmax_element(rtts.begin(), rtts.end());
         min_rtt = *limits.first;
         max_rtt = *limits.second;
-        avg_rtt = std::accumulate(rtts.begin(), rtts.end(), 0.0) / rtts.size();
+        avg_rtt = std::accumulate(rtts.begin(), rtts.end(), 0.0) / static_cast<double>(rtts.size());
         double var = 0;
         for (auto r : rtts) var += (r - avg_rtt) * (r - avg_rtt);
-        stddev = std::sqrt(var / rtts.size());
+        stddev = std::sqrt(var / static_cast<double>(rtts.size()));
         if (rtts.size() > 1) {
             double j = 0;
             for (size_t i = 1; i < rtts.size(); i++)
                 j += std::abs(rtts[i] - rtts[i-1]);
-            jitter = j / (rtts.size() - 1);
+            jitter = j / static_cast<double>(rtts.size() - 1U);
         }
         loss_pct = sent > 0 ? 100.0 * (1.0 - (double)received / sent) : 0.0;
     }

@@ -84,6 +84,33 @@ struct PortEntry {
     std::string tls_cn;
     bool tls_expired = false;
     std::vector<std::string> vulns;
+    std::string tls_cipher;
+    std::string tls_issuer;
+    std::string tls_expiry;
+    std::vector<std::string> tls_sans;
+    bool tls_self_signed = false;
+    bool http = false;
+    int http_status_code = 0;
+    std::string http_server;
+    std::string http_powered_by;
+    std::string http_title;
+    std::string http_redirect_location;
+    bool http_hsts = false;
+    bool http_csp = false;
+    bool http_x_frame = false;
+    std::vector<std::string> http_interesting_paths;
+    // In-memory merge metadata for a fresh assessment with no significant hints.
+    bool vulns_checked = false;
+};
+
+struct PortScanReport {
+    std::string protocol;
+    std::size_t open_count = 0;
+    std::size_t scanned_count = 0;
+    std::vector<int> filtered_ports;
+    std::vector<int> error_ports;
+    double total_time_s = 0.0;
+    int ports_per_sec = 0;
 };
 
 struct SubdomainHttpObservation {
@@ -212,6 +239,7 @@ struct ScanResult {
 
     std::string os_guess;
     std::vector<PortEntry> ports;
+    std::optional<PortScanReport> port_scan;
     std::vector<SubEntry> subdomains;
     std::vector<SubEntry> subdomain_candidates;
     SubdomainDnsStats subdomain_dns;
@@ -273,10 +301,10 @@ std::string banner(const std::string& ip, int port, int ms = 1500);
 std::string smart_banner(const std::string& ip, int port, int ms = 2000, bool skip_http_on_tls = false);
 
 std::string now_str();
-void        export_json(const std::string& fname);
 std::string json_val(const std::string& json, const std::string& key);
 int         term_width();
 void        draw_progress(int done, int total, const std::string& label = "");
+void        clear_progress();
 void        print_sep();
 void        print_header(const std::string& title);
 void        print_section(const std::string& title);
@@ -293,6 +321,8 @@ struct PortScanOverrides {
     bool connect = false;
     bool tls = true;
     bool http = true;
+    double rate_limit_rps = 0.0;
+    double rate_limit_burst = 0.0;
 };
 void        port_scan(const std::string& ip, int start, int end_port, bool scan_udp = false, int timing_profile = 3, const std::set<int>& exclude_ports = {}, ScanAddrFamily addr_family = ScanAddrFamily::Auto, const std::vector<int>& selected_ports = {}, const PortScanOverrides& overrides = {});
 void        net_scan(const std::string& subnet);

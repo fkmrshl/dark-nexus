@@ -1,5 +1,6 @@
 #include "../include/dark_nexus.hpp"
 #include "../include/security.hpp"
+#include <limits>
 
 static std::atomic<uint16_t> g_probe_counter{1};
 
@@ -23,7 +24,8 @@ public:
     static const char* quoted_transport(const char* packet, ssize_t length,
                                         int outer_header_length, int protocol,
                                         const std::string& target_ip) {
-        const int offset = outer_header_length + sizeof(struct icmphdr);
+        if (outer_header_length < 0) return nullptr;
+        const int offset = outer_header_length + static_cast<int>(sizeof(struct icmphdr));
         if (length < offset + static_cast<int>(sizeof(struct iphdr))) return nullptr;
         const auto* original = reinterpret_cast<const struct iphdr*>(packet + offset);
         if (original->version != 4 || original->ihl < 5 || original->protocol != protocol)
@@ -386,7 +388,7 @@ public:
 
         struct sockaddr_in dest{};
         dest.sin_family = AF_INET;
-        dest.sin_port = htons(cfg_.dst_port);
+        dest.sin_port = htons(static_cast<uint16_t>(cfg_.dst_port));
         inet_pton(AF_INET, target_ip.c_str(), &dest.sin_addr);
         const uint16_t src_port = static_cast<uint16_t>(1 +
             (cfg_.src_port - 1 + probe_id) % 65535);
@@ -395,8 +397,8 @@ public:
 
         struct tcphdr tcph_only{};
         tcph_only.source = htons(src_port);
-        tcph_only.dest = htons(cfg_.dst_port);
-        tcph_only.seq = htonl(probe_id * 1000 + ttl);
+        tcph_only.dest = htons(static_cast<uint16_t>(cfg_.dst_port));
+        tcph_only.seq = htonl(static_cast<uint32_t>(probe_id * 1000 + ttl));
         tcph_only.ack_seq = 0;
         tcph_only.doff = 5;
         tcph_only.syn = 1;
@@ -442,8 +444,9 @@ public:
 
         while (!cancel_token_.cancelled) {
             auto now = std::chrono::high_resolution_clock::now();
-            int remaining_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
-            if (remaining_ms <= 0) break;
+            const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+            if (rem <= 0) break;
+            const int remaining_ms = static_cast<int>(std::min<long long>(rem, std::numeric_limits<int>::max()));
 
             struct pollfd pfds[2];
             pfds[0].fd = sock_recv;
@@ -542,7 +545,7 @@ public:
 
         struct sockaddr_in dest{};
         dest.sin_family = AF_INET;
-        dest.sin_port   = htons(cfg_.dst_port);
+        dest.sin_port   = htons(static_cast<uint16_t>(cfg_.dst_port));
         inet_pton(AF_INET, target_ip.c_str(), &dest.sin_addr);
 
         fcntl(sock_send, F_SETFL, O_NONBLOCK);
@@ -564,8 +567,9 @@ public:
 
         while (!cancel_token_.cancelled) {
             auto now = std::chrono::high_resolution_clock::now();
-            int remaining_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
-            if (remaining_ms <= 0) break;
+            const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+            if (rem <= 0) break;
+            const int remaining_ms = static_cast<int>(std::min<long long>(rem, std::numeric_limits<int>::max()));
 
             struct pollfd pfds[2];
             pfds[0].fd = sock_recv;
@@ -639,20 +643,23 @@ public:
         for (int base = 1; base <= cfg_.max_hops && !reached && !cancel_token_.cancelled; base += cfg_.parallel_hops) {
             int end   = std::min(base + cfg_.parallel_hops - 1, cfg_.max_hops);
             int count = end - base + 1;
+            const size_t hop_count = count > 0 ? static_cast<size_t>(count) : 0U;
+            const size_t qph = cfg_.queries_per_hop > 0 ? static_cast<size_t>(cfg_.queries_per_hop) : 0U;
 
-            auto results = std::make_shared<std::vector<std::vector<ProbeResult>>>(count,
-                                                          std::vector<ProbeResult>(cfg_.queries_per_hop));
+            auto results = std::make_shared<std::vector<std::vector<ProbeResult>>>(hop_count,
+                                                          std::vector<ProbeResult>(qph));
 
             std::vector<std::future<void>> futs;
-            futs.reserve(count * cfg_.queries_per_hop);
+            futs.reserve(hop_count * qph);
 
             for (int h = 0; h < count; h++) {
                 for (int p = 0; p < cfg_.queries_per_hop; p++) {
                     int ttl = base + h;
                     int pid = p;
-                    int hi  = h;
+                    const size_t hi = static_cast<size_t>(h);
+                    const size_t pi = static_cast<size_t>(p);
                     std::string ip_copy = target_ip;
-                    futs.push_back(pool_.submit([this, ttl, pid, hi, p,
+                    futs.push_back(pool_.submit([this, ttl, pid, hi, pi,
                                                 results, ip_copy] {
                                                     ProbeResult pr;
                                                     switch (cfg_.protocol) {
@@ -660,7 +667,7 @@ public:
                                                         case TraceConfig::UDP:     pr = probe_udp(ttl, pid, ip_copy);     break;
                                                         case TraceConfig::TCP_SYN: pr = probe_tcp_syn(ttl, pid, ip_copy); break;
                                                     }
-                                                    (*results)[hi][p] = pr;
+                                                    (*results)[hi][pi] = pr;
                                                 }));
                 }
             }
@@ -675,7 +682,7 @@ public:
                 hs.ttl  = base + h;
                 hs.sent = cfg_.queries_per_hop;
 
-                for (auto& pr : (*results)[h]) {
+                for (auto& pr : (*results)[static_cast<size_t>(h)]) {
                     if (pr.rtt_ms >= 0) {
                         hs.rtts.push_back(pr.rtt_ms);
                         hs.received++;
@@ -800,7 +807,8 @@ void traceroute(const std::string& target, const TraceConfig& config) {
     if (cfg.as_lookup) std::cout << "AS";
     std::cout << '\n';
 
-    ThreadPool pool(std::min(cfg.parallel_hops, cfg.max_hops) * cfg.queries_per_hop);
+    const int pool_threads = std::max(1, std::min(cfg.parallel_hops, cfg.max_hops) * cfg.queries_per_hop);
+    ThreadPool pool(static_cast<size_t>(pool_threads));
     TracerouteEngine engine(cfg, pool, g_cancel_token);
     const auto hops = engine.run(target_ip);
     bool reached = false;
@@ -853,9 +861,13 @@ void traceroute(const std::string& target, const TraceConfig& config) {
 }
 
 void full_recon(const std::string& ip) {
+    if (g_cancel_token.cancelled.load(std::memory_order_relaxed)) return;
     print_header("Recon · " + ip);
     ip_intel(ip);
+    if (g_cancel_token.cancelled.load(std::memory_order_relaxed)) return;
     dns_lookup(ip);
+    if (g_cancel_token.cancelled.load(std::memory_order_relaxed)) return;
     os_detect(ip);
+    if (g_cancel_token.cancelled.load(std::memory_order_relaxed)) return;
     port_scan(ip, 0, 0, false);
 }

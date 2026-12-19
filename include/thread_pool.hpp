@@ -38,6 +38,10 @@ public:
                                 cv.notify_all();
                             }
                         } guard{active_, mtx_, done_cv_};
+                        struct TaskClear {
+                            std::function<void()>& t;
+                            ~TaskClear() { t = nullptr; }
+                        } clear{task};
                         task();
                     }
                 });

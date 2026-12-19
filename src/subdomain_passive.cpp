@@ -22,7 +22,8 @@ std::string lower(std::string value) {
 std::string encode(const std::string& value) {
     static constexpr char hex[] = "0123456789ABCDEF";
     std::string result;
-    for (unsigned char c : value) {
+    for (char ch : value) {
+        const unsigned char c = static_cast<unsigned char>(ch);
         if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') result += static_cast<char>(c);
         else { result += '%'; result += hex[c >> 4]; result += hex[c & 15]; }
     }

@@ -28,6 +28,8 @@ public:
         controls_ = controls;
         state_ = State::Text;
         sequence_.clear();
+        line_has_text_ = false;
+        emitted_cr_newline_ = false;
     }
 
 protected:
@@ -74,12 +76,15 @@ private:
                 if (sequence_.size() < 128) sequence_ += value;
                 if (byte >= 0x40 && byte <= 0x7e) {
                     bool success = true;
-                    if (color_ && value == 'm')
-                        success = destination_->sputn(sequence_.data(), sequence_.size())
-                            == static_cast<std::streamsize>(sequence_.size());
-                    else if (controls_)
-                        success = destination_->sputn(sequence_.data(), sequence_.size())
-                            == static_cast<std::streamsize>(sequence_.size());
+                    if (value == 'm') {
+                        if (color_) {
+                            const auto len = static_cast<std::streamsize>(sequence_.size());
+                            success = destination_->sputn(sequence_.data(), len) == len;
+                        }
+                    } else if (controls_) {
+                        const auto len = static_cast<std::streamsize>(sequence_.size());
+                        success = destination_->sputn(sequence_.data(), len) == len;
+                    }
                     state_ = State::Text;
                     sequence_.clear();
                     return success;
@@ -147,12 +152,13 @@ void configure(ColorMode mode) {
     const char* term = std::getenv("TERM");
     const bool capable = !term || std::strcmp(term, "dumb") != 0;
     const bool tty = isatty(STDOUT_FILENO) != 0 && capable;
+    const bool err_tty = isatty(STDERR_FILENO) != 0 && capable;
     const bool color = mode == ColorMode::Always ||
         (mode == ColorMode::Auto && tty && std::getenv("NO_COLOR") == nullptr);
     use_color.store(color, std::memory_order_relaxed);
-    use_progress.store(tty && color, std::memory_order_relaxed);
-    session.out.configure(color, tty && color);
-    session.err.configure(color, isatty(STDERR_FILENO) != 0 && capable && color);
+    use_progress.store(tty, std::memory_order_relaxed);
+    session.out.configure(color, tty);
+    session.err.configure(color, err_tty);
 }
 
 bool interactive() { return use_progress.load(std::memory_order_relaxed); }

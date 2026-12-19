@@ -25,9 +25,10 @@ std::string name_key(std::string value) {
 bool number(const std::string& value, std::uint64_t maximum = UINT32_MAX) {
     if (value.empty() || value.size() > 10) return false;
     std::uint64_t parsed = 0;
-    for (unsigned char c : value) {
+    for (char ch : value) {
+        const unsigned char c = static_cast<unsigned char>(ch);
         if (c < '0' || c > '9') return false;
-        parsed = parsed * 10 + c - '0';
+        parsed = parsed * 10 + static_cast<std::uint64_t>(c - '0');
         if (parsed > maximum) return false;
     }
     return true;
@@ -47,7 +48,7 @@ bool escaped_octet(const std::string& value, std::size_t& position, unsigned cha
         unsigned int decoded = 0;
         for (std::size_t i = position; i <= position + 2; ++i) {
             if (value[i] < '0' || value[i] > '9') return false;
-            decoded = decoded * 10 + value[i] - '0';
+            decoded = decoded * 10U + static_cast<unsigned int>(value[i] - '0');
         }
         if (decoded > 255) return false;
         position += 2;
@@ -128,8 +129,9 @@ bool base64_data(const std::string& value) {
     if (!length || length % 4 == 1) return false;
     if (padding != std::string::npos &&
         (value.size() % 4 || value.size() - padding > 2 ||
-         !std::all_of(value.begin() + padding, value.end(), [](char c) { return c == '='; }))) return false;
-    return std::all_of(value.begin(), value.begin() + length, [](unsigned char c) {
+         !std::all_of(value.begin() + static_cast<std::ptrdiff_t>(padding), value.end(), [](char c) { return c == '='; }))) return false;
+    return std::all_of(value.begin(), value.begin() + static_cast<std::ptrdiff_t>(length), [](char ch) {
+        const unsigned char c = static_cast<unsigned char>(ch);
         return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/';
     });
 }
@@ -206,7 +208,7 @@ bool valid_name(const std::string& name, bool service_labels) {
         const auto count = (end == std::string::npos ? value.size() : end) - start;
         if (!count || count > 63 || value[start] == '-' || value[start + count - 1] == '-') return false;
         for (std::size_t i = start; i < start + count; ++i) {
-            const unsigned char c = value[i];
+            const unsigned char c = static_cast<unsigned char>(value[i]);
             if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' ||
                   (service_labels && c == '_'))) return false;
         }

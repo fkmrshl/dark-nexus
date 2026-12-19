@@ -1293,7 +1293,7 @@ void subdomain_scan(const std::string& domain,
     PipelineQueue<DnsPending> http_pipe(1024);
 
     std::vector<std::thread> http_threads;
-    http_threads.reserve(HTTP_WORKERS);
+    http_threads.reserve(static_cast<size_t>(HTTP_WORKERS));
     PipelineJoinGuard<DnsPending> join_http(http_pipe, http_threads);
     for (int i=0; i<HTTP_WORKERS; i++) {
         http_threads.emplace_back([&](){

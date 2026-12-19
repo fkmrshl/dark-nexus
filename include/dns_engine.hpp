@@ -105,6 +105,7 @@ private:
     mutable std::atomic<bool> default_resolvers_used_system_{false};
 
     const std::vector<std::string>& default_resolver_pool() const;
+    bool has_custom_resolvers() const;
 
     std::vector<std::string> cache_get(const std::string& host);
     void                     cache_put(const std::string& host,

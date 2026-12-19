@@ -30,8 +30,9 @@ void packet_boundaries_and_correlation() {
     for (int length = 0; length < minimum_length; ++length) {
         // Use an allocation of precisely the claimed length so sanitizers also
         // detect accidental reads beyond a truncated packet's real buffer.
-        std::unique_ptr<char[]> truncated(new char[std::max(length, 1)]);
-        std::memcpy(truncated.get(), packet.data(), length);
+        const std::size_t alloc_len = static_cast<std::size_t>(std::max(length, 1));
+        std::unique_ptr<char[]> truncated(new char[alloc_len]);
+        if (length > 0) std::memcpy(truncated.get(), packet.data(), static_cast<std::size_t>(length));
         assert(!TracerouteEngine::quoted_transport(truncated.get(), length,
             outer_length, IPPROTO_UDP, "127.0.0.1"));
     }
@@ -44,8 +45,8 @@ void packet_boundaries_and_correlation() {
     assert(!TracerouteEngine::quoted_transport(packet.data(), minimum_length,
         outer_length, IPPROTO_UDP, "127.0.0.2"));
 
-    for (const int invalid_ihl : {0, 4, 15}) {
-        original->ihl = invalid_ihl;
+    for (const unsigned int invalid_ihl : {0U, 4U, 15U}) {
+        original->ihl = static_cast<unsigned char>(invalid_ihl & 0x0FU);
         assert(!TracerouteEngine::quoted_transport(packet.data(), minimum_length,
             outer_length, IPPROTO_UDP, "127.0.0.1"));
     }

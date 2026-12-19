@@ -32,7 +32,7 @@ struct Options {
     std::set<int> exclude_ports;
     // Zero means that an explicit port list is present in ports.
     int top_ports = 1000;
-    bool udp = false, connect = false, no_tls = false, no_http = false;
+    bool udp = false, connect = false, tls = false, no_tls = false, no_http = false;
     bool deep = false, no_permutations = false, no_enrich = false;
     bool no_deep_passive = false;
     bool bruteforce = false, passive_only = false;

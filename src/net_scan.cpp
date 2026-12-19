@@ -1,111 +1,224 @@
+#include <array>
+
 #include "../include/dark_nexus.hpp"
+#include "../include/net_scan.hpp"
 #include "../include/security.hpp"
 #include "../include/os_fingerprint.hpp"
 
-void net_scan(const std::string& subnet) {
+void net_scan_run(const std::string& subnet, const NetScanDeps& deps) {
     print_header("NETWORK SCAN // " + subnet + ".0/24");
 
-    static const std::vector<int> PROBE_PORTS = {21,22,23,25,80,443,445,3389,8080,5985};
+    static constexpr std::array<int, 10> PROBE_PORTS = {
+        21, 22, 23, 25, 80, 443, 445, 3389, 8080, 5985
+    };
 
     std::cout << BLOOD_RED << "  phase 1: host discovery...\n" << RESET;
 
     struct HostInfo {
         std::string ip, hostname, os;
-        std::vector<std::pair<int,std::string>> ports;
+        std::vector<std::pair<int, std::string>> ports;
         bool alive = false;
     };
 
-    std::vector<HostInfo> hosts(254);
-    std::atomic<int> alive_c(0);
+    const int first_host = std::clamp(deps.first_host, 1, 254);
+    const int last_host = std::clamp(deps.last_host, 0, 254);
+    const std::size_t host_slots = (last_host >= first_host)
+        ? static_cast<std::size_t>(last_host - first_host + 1)
+        : 0U;
 
-    ThreadPool pool(100);
-    std::vector<std::future<void>> futs;
-    futs.reserve(254);
+    std::vector<HostInfo> hosts(host_slots);
+    std::atomic<int> alive_c{0};
+    std::vector<HostInfo*> alive_hosts;
+    std::mutex hosts_mtx;
+    const std::size_t pool_size = deps.pool_threads > 0U ? deps.pool_threads : 1U;
+    ThreadPool pool(pool_size);
 
-    for (int i = 1; i <= 254; i++) {
-        futs.push_back(pool.submit([&, i] {
-            if (g_cancel_token.cancelled) return;
-            std::string ip = subnet + "." + std::to_string(i);
-            HostInfo& h = hosts[i - 1];
-            h.ip = ip;
+    struct PoolDrainGuard {
+        ThreadPool& p;
+        ~PoolDrainGuard() noexcept {
+            try {
+                p.wait();
+            } catch (...) {
+            }
+        }
+    };
 
-            auto pout = safe_exec({"ping", "-c1", "-W1", "-q", ip}, 2);
-            bool alive = !pout.empty() && pout.find("1 received") != std::string::npos;
-            if (!alive) {
-                for (int p : PROBE_PORTS) {
-                    if (tcp_probe(ip, p, 300)) {
-                        alive = true;
-                        break;
+    if (host_slots > 0U) {
+        PoolDrainGuard phase1_drain{pool};
+        std::vector<std::future<void>> futs;
+        futs.reserve(host_slots);
+
+        for (int i = first_host; i <= last_host; ++i) {
+            const std::size_t slot = static_cast<std::size_t>(i - first_host);
+            if (deps.before_submit) deps.before_submit(1, slot);
+            futs.push_back(pool.submit([&subnet, &deps, &hosts, &alive_c, i, slot] {
+                if (g_cancel_token.cancelled.load(std::memory_order_relaxed)) return;
+                const std::string ip = subnet + "." + std::to_string(i);
+                HostInfo& h = hosts[slot];
+                h.ip = ip;
+
+                const std::string pout = deps.ping_probe ? deps.ping_probe(ip) : std::string{};
+                bool alive = !pout.empty() && pout.find("1 received") != std::string::npos;
+                if (!alive && deps.tcp_discover_probe) {
+                    for (int p : PROBE_PORTS) {
+                        if (g_cancel_token.cancelled.load(std::memory_order_relaxed)) return;
+                        if (deps.tcp_discover_probe(ip, p, 300)) {
+                            alive = true;
+                            break;
+                        }
                     }
                 }
+                if (!alive) return;
+
+                h.alive = true;
+                alive_c.fetch_add(1, std::memory_order_relaxed);
+
+                if (deps.reverse_dns_lookup) {
+                    h.hostname = deps.reverse_dns_lookup(ip);
+                }
+
+                std::lock_guard<std::mutex> lk(g_print_mtx);
+                std::cout << "\x1B[2K\r" << BLOOD_RED << "  [+] " << WHITE
+                          << std::left << std::setw(16) << ip;
+                if (!h.hostname.empty()) {
+                    std::cout << BLOOD_RED << " (" << WHITE << h.hostname << BLOOD_RED << ")";
+                }
+                std::cout << RESET << "\n";
+            }));
+        }
+        pool.wait();
+        for (auto& f : futs) {
+            try {
+                f.get();
+            } catch (const std::exception& ex) {
+                try {
+                    LOG_WARN("net_scan", sanitize(ex.what()));
+                } catch (...) {
+                }
+            } catch (...) {
+                try {
+                    LOG_WARN("net_scan", "phase 1 worker task failed: unknown exception");
+                } catch (...) {
+                }
             }
-            if (!alive) return;
-
-            h.alive = true;
-            alive_c++;
-
-            char hbuf[NI_MAXHOST] = {};
-            sockaddr_in sa{};
-            sa.sin_family = AF_INET;
-            inet_pton(AF_INET, ip.c_str(), &sa.sin_addr);
-            getnameinfo(reinterpret_cast<sockaddr*>(&sa), sizeof(sa), hbuf, sizeof(hbuf), nullptr, 0, 0);
-            h.hostname = strlen(hbuf) ? sanitize(hbuf) : "";
-
-            std::lock_guard<std::mutex> lk(g_print_mtx);
-            std::cout << "\x1B[2K\r" << BLOOD_RED << "  [+] " << WHITE << std::left << std::setw(16) << ip;
-            if (!h.hostname.empty()) std::cout << BLOOD_RED << " (" << WHITE << h.hostname << BLOOD_RED << ")";
-            std::cout << RESET << "\n";
-        }));
+        }
     }
-    pool.wait();
 
-    std::cout << BLOOD_RED << "\n  found " << WHITE << alive_c << BLOOD_RED << " hosts -- phase 2: port scan...\n\n" << RESET;
+    const int alive_count = alive_c.load(std::memory_order_relaxed);
+    std::cout << BLOOD_RED << "\n  found " << WHITE << alive_count << BLOOD_RED
+              << " hosts -- phase 2: port scan...\n\n" << RESET;
 
-    std::vector<HostInfo*> alive_hosts;
+    alive_hosts.reserve(hosts.size());
     for (auto& h : hosts) {
         if (h.alive) alive_hosts.push_back(&h);
     }
 
-    int ntasks = static_cast<int>(alive_hosts.size() * PROBE_PORTS.size());
-    std::vector<std::future<void>> futs2;
-    futs2.reserve(ntasks);
-    std::mutex hosts_mtx;
+    const std::size_t ntasks = alive_hosts.size() * PROBE_PORTS.size();
+    if (ntasks > 0U) {
+        PoolDrainGuard phase2_drain{pool};
+        std::vector<std::future<void>> futs2;
+        futs2.reserve(ntasks);
 
-    for (int i = 0; i < static_cast<int>(alive_hosts.size()); i++) {
-        for (int p : PROBE_PORTS) {
-            futs2.push_back(pool.submit([&, i, p] {
-                auto [open, latency] = tcp_probe_ms(alive_hosts[i]->ip, p, 400);
-                if (!open || latency <= 0) return;
-                std::string b = banner(alive_hosts[i]->ip, p, 1000);
-                std::lock_guard<std::mutex> lk(hosts_mtx);
-                alive_hosts[i]->ports.emplace_back(p, b);
-            }));
+        std::size_t submit_idx = 0U;
+        for (std::size_t i = 0U; i < alive_hosts.size(); ++i) {
+            for (int p : PROBE_PORTS) {
+                if (deps.before_submit) deps.before_submit(2, submit_idx);
+                ++submit_idx;
+                futs2.push_back(pool.submit([&deps, &alive_hosts, &hosts_mtx, i, p] {
+                    if (g_cancel_token.cancelled.load(std::memory_order_relaxed)) return;
+                    if (!deps.tcp_port_probe_ms) return;
+                    auto [open, latency] = deps.tcp_port_probe_ms(alive_hosts[i]->ip, p, 400);
+                    if (!open || latency <= 0) return;
+                    std::string b = deps.banner_probe
+                        ? deps.banner_probe(alive_hosts[i]->ip, p, 1000)
+                        : std::string{};
+                    std::lock_guard<std::mutex> lk(hosts_mtx);
+                    alive_hosts[i]->ports.emplace_back(p, std::move(b));
+                }));
+            }
+        }
+        pool.wait();
+        for (auto& f : futs2) {
+            try {
+                f.get();
+            } catch (const std::exception& ex) {
+                try {
+                    LOG_WARN("net_scan", sanitize(ex.what()));
+                } catch (...) {
+                }
+            } catch (...) {
+                try {
+                    LOG_WARN("net_scan", "phase 2 worker task failed: unknown exception");
+                } catch (...) {
+                }
+            }
         }
     }
-    pool.wait();
 
     std::cout << BLOOD_RED << "  results:\n\n" << RESET;
     int total_open = 0;
     for (auto* h : alive_hosts) {
         std::sort(h->ports.begin(), h->ports.end());
         std::vector<int> op;
-        for (auto& [p, _] : h->ports) op.push_back(p);
+        op.reserve(h->ports.size());
+        for (const auto& entry : h->ports) op.push_back(entry.first);
         h->os = guess_os_from_ports(op);
 
         std::cout << BLOOD_RED << "  ┌─ " << WHITE << std::left << std::setw(16) << h->ip;
-        if (!h->hostname.empty()) std::cout << BLOOD_RED << " [" << WHITE << h->hostname << BLOOD_RED << "]";
+        if (!h->hostname.empty()) {
+            std::cout << BLOOD_RED << " [" << WHITE << h->hostname << BLOOD_RED << "]";
+        }
         std::cout << BLOOD_RED << "  os: " << WHITE << h->os << RESET << "\n";
 
-        if (h->ports.empty()) std::cout << BLOOD_RED << "  │  " << WHITE << "no open ports\n" << RESET;
-        for (auto& [p, b] : h->ports) {
-            std::cout << BLOOD_RED << "  │  " << WHITE << std::setw(6) << p << " " << std::setw(18) << svc(p);
+        if (h->ports.empty()) {
+            std::cout << BLOOD_RED << "  │  " << WHITE << "no open ports\n" << RESET;
+        }
+        for (const auto& [p, b] : h->ports) {
+            std::cout << BLOOD_RED << "  │  " << WHITE << std::setw(6) << p << " "
+                      << std::setw(18) << svc(p);
             if (!b.empty()) std::cout << "  " << sanitize(b);
             std::cout << RESET << "\n";
-            total_open++;
+            ++total_open;
         }
         std::cout << BLOOD_RED << "  └" << std::string(36, '-') << RESET << "\n";
     }
 
-    std::cout << "\n" << BLOOD_RED << "  hosts alive: " << WHITE << alive_c << BLOOD_RED << "  open ports: " << WHITE << total_open << "\n" << RESET;
-    LOG_INFO("net_scan", "done subnet=" + subnet + " alive=" + std::to_string(alive_c));
+    std::cout << "\n" << BLOOD_RED << "  hosts alive: " << WHITE << alive_count << BLOOD_RED
+              << "  open ports: " << WHITE << total_open << "\n" << RESET;
+    LOG_INFO("net_scan", "done subnet=" + subnet + " alive=" + std::to_string(alive_count));
+}
+
+void net_scan(const std::string& subnet) {
+    NetScanDeps deps;
+    deps.ping_probe = [](const std::string& ip) {
+        return safe_exec({"ping", "-c1", "-W1", "-q", ip}, 2);
+    };
+    deps.tcp_discover_probe = [](const std::string& ip, int port, int timeout_ms) {
+        return tcp_probe(ip, port, timeout_ms);
+    };
+    deps.reverse_dns_lookup = [](const std::string& ip) -> std::string {
+        char hbuf[NI_MAXHOST] = {};
+        sockaddr_in sa{};
+        sa.sin_family = AF_INET;
+        if (inet_pton(AF_INET, ip.c_str(), &sa.sin_addr) != 1) {
+            return {};
+        }
+        if (getnameinfo(reinterpret_cast<const sockaddr*>(&sa),
+                        static_cast<socklen_t>(sizeof(sa)),
+                        hbuf,
+                        static_cast<socklen_t>(sizeof(hbuf)),
+                        nullptr,
+                        0,
+                        0) != 0) {
+            return {};
+        }
+        return std::strlen(hbuf) != 0U ? sanitize(hbuf) : std::string{};
+    };
+    deps.tcp_port_probe_ms = [](const std::string& ip, int port, int timeout_ms) {
+        return tcp_probe_ms(ip, port, timeout_ms);
+    };
+    deps.banner_probe = [](const std::string& ip, int port, int timeout_ms) {
+        return banner(ip, port, timeout_ms);
+    };
+    net_scan_run(subnet, deps);
 }

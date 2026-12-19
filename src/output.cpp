@@ -37,14 +37,7 @@ std::string http_scheme_label(const std::string& url) {
 std::string classify_http_issue(const SubdomainHttpObservation& obs) {
     if (obs.cancelled) return "cancelled";
 
-    auto sanitize_single_line = [](const std::string& text) {
-        std::string out = sanitize(text);
-        for (char& ch : out) {
-            if (ch == '\r' || ch == '\n' || ch == '\t') ch = ' ';
-        }
-        return out.substr(0, 80);
-    };
-    const std::string clean_err = sanitize_single_line(obs.error);
+    const std::string clean_err = sanitize_display(obs.error, 80U);
     const bool timed_out = obs.timed_out || obs.transport_code == CURLE_OPERATION_TIMEDOUT;
 
     if (obs.http_code > 0) {
@@ -144,15 +137,18 @@ void csv_row(std::ostream& out, const std::string& type, const ScanResult& resul
 
 void write_csv_report(const ScanResult& result, std::ostream& out) {
     out << "record_type,target,identifier,value,details\n";
-    csv_row(out, "metadata", result, result.scan_type, result.tool_version,
-            {{"schema_version", result.schema_version}, {"resolved_ip", result.resolved_ip},
-             {"start_time", result.start_time}, {"end_time", result.end_time},
-             {"duration_ms", result.duration_ms}, {"status", result.status},
-             {"subdomain_dns", result.subdomain_dns},
-             {"subdomain_counts", {{"resolved", result.subdomains.size()},
-                                   {"candidates", result.subdomain_candidates.size()},
-                                   {"total", result.subdomains.size() + result.subdomain_candidates.size()}}},
-             {"subdomain_coverage", OutputWriter::subdomain_coverage(result)}});
+    json metadata = {{"schema_version", result.schema_version}, {"resolved_ip", result.resolved_ip},
+                     {"start_time", result.start_time}, {"end_time", result.end_time},
+                     {"duration_ms", result.duration_ms}, {"status", result.status}};
+    if (OutputWriter::has_subdomain_report_data(result)) {
+        metadata["subdomain_dns"] = result.subdomain_dns;
+        metadata["subdomain_counts"] = {{"resolved", result.subdomains.size()},
+                                        {"candidates", result.subdomain_candidates.size()},
+                                        {"total", result.subdomains.size() + result.subdomain_candidates.size()}};
+        metadata["subdomain_coverage"] = OutputWriter::subdomain_coverage(result);
+    }
+    if (result.port_scan) metadata["port_scan"] = *result.port_scan;
+    csv_row(out, "metadata", result, result.scan_type, result.tool_version, metadata);
     for (const auto& error : result.errors)
         csv_row(out, "error", result, "", error, json::object());
     for (const auto& warning : result.warnings)
@@ -176,13 +172,62 @@ void write_csv_report(const ScanResult& result, std::ostream& out) {
         csv_row(out, "whois", result, "", record, json::object());
 }
 
+void write_port_scan_text(const PortScanReport& scan, std::ostream& out) {
+    const auto write_ports = [&](const char* label, const std::vector<int>& ports) {
+        out << "  " << label << " (" << ports.size() << "):";
+        for (const int port : ports) out << ' ' << port;
+        out << '\n';
+    };
+    out << "\nPort scan (" << sanitize_display(scan.protocol) << ")\n"
+        << "  Scanned: " << scan.scanned_count << '\n'
+        << "  Open: " << scan.open_count << '\n';
+    write_ports(scan.protocol == "udp" ? "Open|filtered" : "Filtered", scan.filtered_ports);
+    write_ports("Probe errors", scan.error_ports);
+    out << "  Scan time: " << scan.total_time_s << " s\n"
+        << "  Speed: " << scan.ports_per_sec << " ports/sec\n";
+}
+
+void write_port_text(const PortEntry& p, std::ostream& out) {
+    const auto write_field = [&](const char* label, const std::string& value) {
+        if (!value.empty()) out << "  " << label << ": " << sanitize_display(value) << '\n';
+    };
+    const auto yes_no = [](bool value) { return value ? "yes" : "no"; };
+    out << p.port << '/' << sanitize_display(p.protocol) << "  " << sanitize_display(p.service)
+        << "  " << sanitize_display(p.version) << "  " << sanitize_display(p.banner) << '\n';
+    write_field("Risk", p.risk);
+    out << "  Latency: " << p.latency_ms << " ms\n";
+    if (p.tls) {
+        out << "  TLS: yes\n";
+        write_field("TLS version", p.tls_version);
+        write_field("TLS CN", p.tls_cn);
+        write_field("TLS cipher", p.tls_cipher);
+        write_field("TLS issuer", p.tls_issuer);
+        write_field("TLS expiry", p.tls_expiry);
+        for (const auto& name : p.tls_sans) write_field("TLS SAN", name);
+        out << "  TLS expired: " << yes_no(p.tls_expired) << '\n'
+            << "  TLS self-signed: " << yes_no(p.tls_self_signed) << '\n';
+    }
+    if (p.http) {
+        out << "  HTTP status: " << p.http_status_code << '\n';
+        write_field("HTTP server", p.http_server);
+        write_field("HTTP powered by", p.http_powered_by);
+        write_field("HTTP title", p.http_title);
+        write_field("HTTP redirect", p.http_redirect_location);
+        out << "  HTTP HSTS: " << yes_no(p.http_hsts) << '\n'
+            << "  HTTP CSP: " << yes_no(p.http_csp) << '\n'
+            << "  HTTP X-Frame-Options: " << yes_no(p.http_x_frame) << '\n';
+        for (const auto& path : p.http_interesting_paths) write_field("HTTP interesting path", path);
+    }
+    for (const auto& hint : p.vulns) write_field("Vulnerability hint", hint);
+}
+
 void write_text_report(const ScanResult& r, std::ostream& out) {
-    out << "Dark Nexus / " << sanitize(r.scan_type) << '\n'
-        << "Target: " << sanitize(r.target) << '\n'
-        << "Resolved IP: " << sanitize(r.resolved_ip) << '\n'
-        << "Started: " << r.start_time << "\nEnded: " << r.end_time
+    out << "Dark Nexus / " << sanitize_display(r.scan_type) << '\n'
+        << "Target: " << sanitize_display(r.target) << '\n'
+        << "Resolved IP: " << sanitize_display(r.resolved_ip) << '\n'
+        << "Started: " << sanitize_display(r.start_time) << "\nEnded: " << sanitize_display(r.end_time)
         << "\nDuration: " << r.duration_ms << " ms\n"
-        << "Status: " << sanitize(r.status) << '\n';
+        << "Status: " << sanitize_display(r.status) << '\n';
     if (r.scan_type == "subdomain") {
         const auto& skip = r.subdomain_dns.skipped_candidates;
         const uint64_t unchecked = skip.probe_failure + skip.inconclusive +
@@ -198,61 +243,60 @@ void write_text_report(const ScanResult& r, std::ostream& out) {
             << " scope_limit=" << skip.scope_limit << ']'
             << " wildcard_filtered=" << skip.wildcard << ")\n";
     }
-    for (const auto& error : r.errors) out << "Error: " << sanitize(error) << '\n';
-    for (const auto& warning : r.warnings) out << "Warning: " << sanitize(warning) << '\n';
+    for (const auto& error : r.errors) out << "Error: " << sanitize_display(error) << '\n';
+    for (const auto& warning : r.warnings) out << "Warning: " << sanitize_display(warning) << '\n';
     if (!r.geo_country.empty() || !r.geo_city.empty())
-        out << "\nLocation: " << sanitize(r.geo_country) << ", " << sanitize(r.geo_city)
-            << "\nISP: " << sanitize(r.geo_isp) << "\nAS: " << sanitize(r.geo_as) << '\n';
-    if (!r.os_guess.empty()) out << "\nOS: " << sanitize(r.os_guess) << '\n';
+        out << "\nLocation: " << sanitize_display(r.geo_country) << ", " << sanitize_display(r.geo_city)
+            << "\nISP: " << sanitize_display(r.geo_isp) << "\nAS: " << sanitize_display(r.geo_as) << '\n';
+    if (!r.os_guess.empty()) out << "\nOS: " << sanitize_display(r.os_guess) << '\n';
+    if (r.port_scan) write_port_scan_text(*r.port_scan, out);
     if (!r.ports.empty()) {
         out << "\nPorts\n";
-        for (const auto& p : r.ports)
-            out << p.port << '/' << sanitize(p.protocol) << "  " << sanitize(p.service)
-                << "  " << sanitize(p.version) << "  " << sanitize(p.banner) << '\n';
+        for (const auto& p : r.ports) write_port_text(p, out);
     }
     if (!r.subdomains.empty()) {
         out << "\nSubdomains\n";
         for (const auto& s : r.subdomains) {
-            out << sanitize(s.sub);
-            for (const auto& ip : s.ips) out << "  " << sanitize(ip);
-            for (const auto& ip : s.ipv6) out << "  " << sanitize(ip);
+            out << sanitize_display(s.sub);
+            for (const auto& ip : s.ips) out << "  " << sanitize_display(ip);
+            for (const auto& ip : s.ipv6) out << "  " << sanitize_display(ip);
             if (s.ipv4_status == "failed")
-                out << "  [IPv4 lookup failed" << (s.ipv4_error.empty() ? "" : ": " + sanitize(s.ipv4_error)) << ']';
+                out << "  [IPv4 lookup failed" << (s.ipv4_error.empty() ? "" : ": " + sanitize_display(s.ipv4_error)) << ']';
             if (s.ipv6_status == "failed")
-                out << "  [IPv6 lookup failed" << (s.ipv6_error.empty() ? "" : ": " + sanitize(s.ipv6_error)) << ']';
+                out << "  [IPv6 lookup failed" << (s.ipv6_error.empty() ? "" : ": " + sanitize_display(s.ipv6_error)) << ']';
             if (s.wildcard_match) out << "  [possible wildcard]";
             const auto http_summary = OutputWriter::summarize_subdomain_http(s.http_observations, s.http_code);
             if (http_summary.has_status) out << "  " << http_summary.status_token;
             if (!http_summary.note.empty()) out << "  " << http_summary.note;
-            out << "  " << sanitize(s.title) << '\n';
+            out << "  " << sanitize_display(s.title) << '\n';
         }
     }
     if (!r.subdomain_candidates.empty()) {
         out << "\nUncertain subdomain candidates (excluded from resolved results)\n";
         for (const auto& s : r.subdomain_candidates) {
-            out << sanitize(s.sub) << "  [" << sanitize(s.dns_status) << ']';
-            for (const auto& ip : s.ips) out << "  " << sanitize(ip);
-            for (const auto& ip : s.ipv6) out << "  " << sanitize(ip);
+            out << sanitize_display(s.sub) << "  [" << sanitize_display(s.dns_status) << ']';
+            for (const auto& ip : s.ips) out << "  " << sanitize_display(ip);
+            for (const auto& ip : s.ipv6) out << "  " << sanitize_display(ip);
             if (s.ipv4_status == "failed")
-                out << "  [IPv4 lookup failed" << (s.ipv4_error.empty() ? "" : ": " + sanitize(s.ipv4_error)) << ']';
+                out << "  [IPv4 lookup failed" << (s.ipv4_error.empty() ? "" : ": " + sanitize_display(s.ipv4_error)) << ']';
             if (s.ipv6_status == "failed")
-                out << "  [IPv6 lookup failed" << (s.ipv6_error.empty() ? "" : ": " + sanitize(s.ipv6_error)) << ']';
+                out << "  [IPv6 lookup failed" << (s.ipv6_error.empty() ? "" : ": " + sanitize_display(s.ipv6_error)) << ']';
             out << '\n';
         }
     }
     if (!r.trace.empty()) {
         out << "\nTrace\n";
         for (const auto& hop : r.trace)
-            out << hop.ttl << "  " << sanitize(hop.addr) << "  " << sanitize(hop.hostname)
+            out << hop.ttl << "  " << sanitize_display(hop.addr) << "  " << sanitize_display(hop.hostname)
                 << "  " << hop.avg_rtt_ms << " ms\n";
     }
     if (!r.dns_records.empty()) {
         out << "\nDNS\n";
-        for (const auto& record : r.dns_records) out << sanitize(record) << '\n';
+        for (const auto& record : r.dns_records) out << sanitize_display(record) << '\n';
     }
     if (!r.whois_records.empty()) {
         out << "\nWHOIS\n";
-        for (const auto& record : r.whois_records) out << sanitize(record) << '\n';
+        for (const auto& record : r.whois_records) out << sanitize_display(record) << '\n';
     }
 }
 uint32_t rotr(uint32_t x, unsigned int n) {
@@ -352,27 +396,47 @@ bool OutputWriter::write_stream(const ScanResult& result, std::ostream& out, con
     return out.good();
 }
 
-bool OutputWriter::write(const ScanResult& result, const std::string& path, const std::string& format) {
-    if (path.empty() || is_subdomain_lock_path(path)) return false;
+bool OutputWriter::write(const ScanResult& result, const std::string& path,
+                         const std::string& format, std::string* error_out) {
+    auto fail = [&](const std::string& message) {
+        if (error_out) *error_out = message;
+        return false;
+    };
+    if (error_out) error_out->clear();
+    if (path.empty()) return fail("invalid output filename");
+    if (is_subdomain_lock_path(path)) {
+        return fail("output path is reserved for subdomain report locks: " + path);
+    }
     if (result.subdomain_report_lock_failed ||
-        (result.subdomain_report_lock && !result.subdomain_report_lock->matches(result.target))) return false;
+        (result.subdomain_report_lock && !result.subdomain_report_lock->matches(result.target))) {
+        return fail("subdomain report lock does not match the publication destination");
+    }
     if (is_subdomain_auto_report_path(path) &&
-        (!result.subdomain_report_lock || !is_own_subdomain_auto_report_path(path, result.target))) return false;
+        (!result.subdomain_report_lock || !is_own_subdomain_auto_report_path(path, result.target))) {
+        return fail("output path conflicts with a reserved automatic subdomain report path: " + path);
+    }
     for (const auto& item : result.protected_inputs) {
-        if (paths_conflict(item.path, path)) return false;
+        if (paths_conflict(item.path, path)) {
+            return fail("report path conflicts with " + item.description + ": " + path);
+        }
     }
     std::ostringstream out;
-    if (!write_stream(result, out, format_for(path, format))) return false;
-    std::string error;
-    return write_atomic_file(path, out.str(), error);
+    if (!write_stream(result, out, format_for(path, format))) {
+        return fail("failed to render report: " + path);
+    }
+    std::string write_error;
+    if (!write_atomic_file(path, out.str(), write_error)) {
+        return fail(write_error.empty() ? ("cannot write " + path) : write_error);
+    }
+    return true;
 }
 
-bool OutputWriter::write_json(const ScanResult& result, const std::string& path) {
-    return write(result, path, "json");
+bool OutputWriter::write_json(const ScanResult& result, const std::string& path, std::string* error_out) {
+    return write(result, path, "json", error_out);
 }
 
-bool OutputWriter::write_csv(const ScanResult& result, const std::string& path) {
-    return write(result, path, "csv");
+bool OutputWriter::write_csv(const ScanResult& result, const std::string& path, std::string* error_out) {
+    return write(result, path, "csv", error_out);
 }
 
 std::string OutputWriter::completion_status(const ScanResult& r, bool cancelled) {
@@ -382,7 +446,41 @@ std::string OutputWriter::completion_status(const ScanResult& r, bool cancelled)
         !r.trace.empty() || !r.dns_records.empty() || !r.whois_records.empty() ||
         !r.open_ports.empty() || !r.os_guess.empty() || !r.geo_country.empty() || !r.geo_city.empty())
         return "partial";
+    // Closed ports are counted in scanned_count and have no report rows.
+    if (r.port_scan && (!r.port_scan->filtered_ports.empty() ||
+                        r.port_scan->scanned_count > r.port_scan->error_ports.size()))
+        return "partial";
     return "failed";
+}
+
+bool OutputWriter::has_subdomain_report_data(const ScanResult& r) {
+    if (r.scan_type == "subdomain") return true;
+    if (!r.subdomains.empty() || !r.subdomain_candidates.empty()) return true;
+    const auto& d = r.subdomain_dns;
+    return d.candidate_checks != 0 || d.incomplete_checks != 0 || d.partial_checks != 0 ||
+        d.ipv4_failed_checks != 0 || d.ipv6_failed_checks != 0 ||
+        d.dropped_observations != 0 || d.dropped_addresses != 0 ||
+        d.retry_checks != 0 || d.recovered_checks != 0 ||
+        d.submitted_queries != 0 || d.unattempted_queries != 0 ||
+        d.deadline_queries != 0 || d.temporary_failures != 0 ||
+        d.batches != 0 || d.retry_batches != 0 || d.elapsed_ms != 0 ||
+        d.concurrency_initial != 0 || d.concurrency_min != 0 || d.concurrency_final != 0 ||
+        d.stopped_early || !d.stop_reason.empty() ||
+        d.skipped_candidates.wildcard != 0 || d.skipped_candidates.probe_failure != 0 ||
+        d.skipped_candidates.inconclusive != 0 || d.skipped_candidates.unprobeable != 0 ||
+        d.skipped_candidates.scope_limit != 0 ||
+        d.wildcard_scopes.total != 0 || d.wildcard_scopes.clear != 0 || d.wildcard_scopes.wildcard != 0 ||
+        d.wildcard_scopes.probe_failure != 0 || d.wildcard_scopes.inconclusive != 0 ||
+        d.wildcard_scopes.unprobeable != 0 || d.wildcard_scopes.cancelled != 0 ||
+        d.wildcard_scopes.limit != 0 || d.wildcard_scopes.limit_reached ||
+        d.transient_failures.timeout_queries != 0 || d.transient_failures.servfail_queries != 0 ||
+        d.transient_failures.refused_queries != 0 || d.transient_failures.other_queries != 0 ||
+        d.transient_failures.deadline_queries != 0 ||
+        d.wildcard_retries.retry_batches != 0 || d.wildcard_retries.retry_probes != 0 ||
+        d.wildcard_retries.recovered_probes != 0 || d.wildcard_retries.timeout_queries != 0 ||
+        d.wildcard_retries.resolver_error_queries != 0 || d.wildcard_retries.deadline_queries != 0 ||
+        !d.wordlist.source.empty() || !d.wordlist.path.empty() ||
+        d.wordlist.lines_read != 0 || d.wordlist.size_bytes.has_value();
 }
 
 json OutputWriter::subdomain_coverage(const ScanResult& r) {
@@ -424,7 +522,7 @@ SubdomainHttpSummary OutputWriter::summarize_subdomain_http(
     const std::string& fallback_code) {
     SubdomainHttpSummary summary;
     if (observations.empty()) {
-        const std::string clean = sanitize(fallback_code);
+        const std::string clean = sanitize_display(fallback_code);
         if (!clean.empty() && clean != "0") {
             summary.status_token = "HTTP " + clean;
             summary.has_status = true;
@@ -467,6 +565,14 @@ SubdomainHttpSummary OutputWriter::summarize_subdomain_http(
 
 json OutputWriter::subdomain_checkpoint(const ScanResult& r, bool final) {
     json report = r;
+    if (!report.contains("subdomain_candidates")) report["subdomain_candidates"] = r.subdomain_candidates;
+    if (!report.contains("subdomain_dns")) report["subdomain_dns"] = r.subdomain_dns;
+    if (!report.contains("subdomain_counts")) {
+        report["subdomain_counts"] = {{"resolved", r.subdomains.size()},
+                                      {"candidates", r.subdomain_candidates.size()},
+                                      {"total", r.subdomains.size() + r.subdomain_candidates.size()}};
+    }
+    if (!report.contains("subdomain_coverage")) report["subdomain_coverage"] = OutputWriter::subdomain_coverage(r);
     const std::time_t now = std::time(nullptr);
     std::tm utc{};
     char timestamp[21] = {};

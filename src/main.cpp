@@ -6,9 +6,11 @@
 #include "security.hpp"
 #include "terminal.hpp"
 #include <algorithm>
+#include <cerrno>
 #include <csignal>
 #include <filesystem>
 #include <limits>
+#include <system_error>
 
 namespace {
 volatile std::sig_atomic_t interrupted = 0;
@@ -17,6 +19,13 @@ void interrupt_scan(int) {
     if (interrupted) _exit(130);
     interrupted = 1;
     g_cancel_token.cancelled.store(true, std::memory_order_relaxed);
+}
+
+void ignore_signal(int signum) {
+    struct sigaction action{};
+    action.sa_handler = SIG_IGN;
+    sigemptyset(&action.sa_mask);
+    sigaction(signum, &action, nullptr);
 }
 
 class NullBuffer : public std::streambuf {
@@ -49,9 +58,7 @@ void require_helper(const std::string& helper) {
 
 void validate_target(const cli::Options& options) {
     auto is_ip_literal = [](const std::string& value) {
-        unsigned char address[sizeof(in6_addr)] = {};
-        return inet_pton(AF_INET, value.c_str(), address) == 1 ||
-               inet_pton(AF_INET6, value.c_str(), address) == 1;
+        return InputGuard::is_valid_ipv4(value) || InputGuard::is_valid_ipv6(value);
     };
     auto strip_single_trailing_dot = [](std::string value) {
         if (!value.empty() && value.back() == '.') value.pop_back();
@@ -79,6 +86,10 @@ void validate_target(const cli::Options& options) {
     } else if (!is_ip_literal(options.target) && !is_valid_fqdn(options.target)) {
         throw cli::Error("invalid hostname or IP address: " + options.target);
     }
+    if (options.family == cli::Family::IPv4 && InputGuard::is_valid_ipv6(options.target))
+        throw cli::Error("IPv6 target conflicts with --ipv4: " + options.target);
+    if (options.family == cli::Family::IPv6 && InputGuard::is_valid_ipv4(options.target))
+        throw cli::Error("IPv4 target conflicts with --ipv6: " + options.target);
     if (!options.wordlist.empty()) {
         std::error_code error;
         if (!std::filesystem::is_regular_file(options.wordlist, error))
@@ -178,7 +189,10 @@ bool validate_cli_paths(const cli::Options& options) {
 void run_module(const cli::Options& options) {
     const auto& module = options.module;
     const auto& target = options.target;
-    g_result.scan_type = module == "portscan" ? "port_scan" : module;
+    {
+        std::lock_guard<std::mutex> lock(g_result_mtx);
+        g_result.scan_type = module == "portscan" ? "port_scan" : module;
+    }
 
     // Domain modules keep the original domain: MX/TXT/WHOIS are not IP queries.
     if (module == "dns") return dns_lookup(target, options.timeout_ms ? options.timeout_ms : 6000);
@@ -209,9 +223,16 @@ void run_module(const cli::Options& options) {
 
     const auto family = family_for(options.family);
     const auto ip = resolve_for_scan(target, family);
+    if (!ip.empty()) {
+        std::lock_guard<std::mutex> lock(g_result_mtx);
+        g_result.resolved_ip = ip;
+    }
+    // SIGINT/SIGTERM during target resolution (including the bounded system NSS fallback)
+    // ends the run as cancelled (exit 130) before any module work starts, without a
+    // spurious "cannot resolve target" error.
+    if (interrupted != 0) return;
     if (ip.empty()) throw std::runtime_error("cannot resolve target in the requested address family: " + target);
-    g_result.resolved_ip = ip;
-    if (module != "portscan" && !InputGuard::is_valid_ipv4(ip))
+    if (module != "portscan" && module != "ip-intel" && !InputGuard::is_valid_ipv4(ip))
         throw std::runtime_error(module + " currently requires an IPv4 target");
 
     if (module == "portscan") {
@@ -251,6 +272,7 @@ void run_module(const cli::Options& options) {
 } // namespace
 
 int main(int argc, char** argv) {
+    ignore_signal(SIGXFSZ);
     bool finalized = false;
     bool scan_cancelled = false;
     try {
@@ -263,13 +285,22 @@ int main(int argc, char** argv) {
         if (options.version) { std::cout << "dark-nexus 2.1.0\n"; return 0; }
         if (options.list_modules) { std::cout << cli::modules(); return 0; }
         if (options.doctor) {
-            signal(SIGPIPE, SIG_IGN);
+            ignore_signal(SIGPIPE);
             const auto report = doctor::inspect(environment::current());
+            errno = 0;
             if (options.output == "-") {
                 std::ostream output(terminal::stdout_buffer());
-                if (!doctor::write_json(report, output)) throw std::runtime_error("failed to write doctor report to stdout");
+                if (!doctor::write_json(report, output)) {
+                    const int write_err = errno;
+                    std::string err = "failed to write doctor report to stdout";
+                    if (write_err != 0) err += " (" + std::generic_category().message(write_err) + ")";
+                    throw std::runtime_error(err);
+                }
             } else if (!doctor::write_text(report, std::cout)) {
-                throw std::runtime_error("failed to write doctor report to stdout");
+                const int write_err = errno;
+                std::string err = "failed to write doctor report to stdout";
+                if (write_err != 0) err += " (" + std::generic_category().message(write_err) + ")";
+                throw std::runtime_error(err);
             }
             return report.exit_code();
         }
@@ -279,7 +310,10 @@ int main(int argc, char** argv) {
                            [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
             if (!options.target.empty() && options.target.back() == '.') options.target.pop_back();
         }
-        if (!drop_privileges()) throw std::runtime_error("failed to drop privileges");
+        const bool needs_raw_discovery = options.module == "recon" ||
+            (options.module == "portscan" && !options.udp && !options.connect &&
+             options.family != cli::Family::IPv6 && !InputGuard::is_valid_ipv6(options.target));
+        if (!drop_privileges(needs_raw_discovery)) throw std::runtime_error("failed to drop privileges");
         if (options.module == "subdomain" && options.wordlist.empty() && !options.passive_only &&
             (options.deep || options.bruteforce))
             options.wordlist = auto_find_wordlist();
@@ -288,9 +322,12 @@ int main(int argc, char** argv) {
             OutputWriter::hold_subdomain_report_lock(g_result, options.target);
         }
         if (!options.no_log && !options.log_file.empty()) {
-            if (!Logger::get().init(options.log_file))
-                throw std::runtime_error("cannot open log file: " + options.log_file +
-                    " (expected a writable regular file without multiple hard links)");
+            if (!Logger::get().init(options.log_file)) {
+                const std::string reason = Logger::get().init_error();
+                throw std::runtime_error("cannot open log file: " + sanitize_display(options.log_file) +
+                    " (" + (reason.empty() ? "expected a writable regular file without multiple hard links"
+                                           : sanitize_display(reason)) + ")");
+            }
         }
 
         struct sigaction action{};
@@ -298,7 +335,7 @@ int main(int argc, char** argv) {
         sigemptyset(&action.sa_mask);
         sigaction(SIGINT, &action, nullptr);
         sigaction(SIGTERM, &action, nullptr);
-        signal(SIGPIPE, SIG_IGN);
+        ignore_signal(SIGPIPE);
         g_cancel_token.cancelled = false;
         const auto start = std::chrono::steady_clock::now();
         const auto start_text = now_str();
@@ -334,8 +371,14 @@ int main(int argc, char** argv) {
             std::chrono::steady_clock::now() - start).count();
         const int final_duration_ms = static_cast<int>(
             std::min<long long>(std::max<long long>(0, elapsed), std::numeric_limits<int>::max()));
+        const std::string log_write_warning = Logger::get().write_error_summary();
         {
             std::lock_guard<std::mutex> lock(g_result_mtx);
+            if (!log_write_warning.empty() &&
+                std::find(g_result.warnings.begin(), g_result.warnings.end(), log_write_warning) ==
+                    g_result.warnings.end()) {
+                g_result.warnings.push_back(log_write_warning);
+            }
             g_result.status = OutputWriter::completion_status(g_result, scan_cancelled);
             g_result.target = options.target;
             g_result.start_time = start_text;
@@ -362,10 +405,13 @@ int main(int argc, char** argv) {
                     if (options.module == "subdomain")
                         saved_subdomain_reports = OutputWriter::write_subdomain_reports(g_result);
                 }
+                errno = 0;
                 std::ostream report(terminal::stdout_buffer());
                 stdout_report_published = OutputWriter::write_stream(g_result, report, explicit_format);
                 if (!stdout_report_published) {
-                    const std::string err = "failed to write report to stdout";
+                    const int write_err = errno;
+                    std::string err = "failed to write report to stdout";
+                    if (write_err != 0) err += " (" + std::generic_category().message(write_err) + ")";
                     if (std::find(g_result.errors.begin(), g_result.errors.end(), err) == g_result.errors.end())
                         g_result.errors.push_back(err);
                     scan_cancelled = scan_cancelled || (interrupted != 0);
@@ -378,8 +424,11 @@ int main(int argc, char** argv) {
                 std::string export_error;
                 try {
                     if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path());
-                    if (!OutputWriter::write(g_result, options.output, explicit_format))
+                    std::string write_error;
+                    if (!OutputWriter::write(g_result, options.output, explicit_format, &write_error)) {
                         export_error = "failed to write report: " + options.output;
+                        if (!write_error.empty()) export_error += " (" + write_error + ")";
+                    }
                 } catch (const std::exception& error) { export_error = error.what(); }
                 if (!export_error.empty()) {
                     const std::string clean_err = sanitize(export_error);
@@ -401,8 +450,11 @@ int main(int argc, char** argv) {
             if (options.module == "subdomain")
                 saved_subdomain_reports = OutputWriter::write_subdomain_reports(g_result);
             if (explicit_report_saved) {
-                if (!OutputWriter::write(g_result, options.output, explicit_format)) {
-                    const std::string err = "failed to write report: " + options.output;
+                std::string write_error;
+                if (!OutputWriter::write(g_result, options.output, explicit_format, &write_error)) {
+                    std::string err = "failed to write report: " + options.output;
+                    if (!write_error.empty()) err += " (" + write_error + ")";
+                    err = sanitize(err);
                     if (std::find(g_result.errors.begin(), g_result.errors.end(), err) == g_result.errors.end())
                         g_result.errors.push_back(err);
                     if (options.module == "subdomain")
@@ -429,9 +481,14 @@ int main(int argc, char** argv) {
         }
         if (explicit_report_saved && !options.quiet)
             std::cerr << "Report saved: " << options.output << '\n';
-        for (const auto& error : g_result.errors) std::cerr << "dark-nexus: " << sanitize(error) << '\n';
-        if (!options.quiet)
-            for (const auto& warning : g_result.warnings) std::cerr << "dark-nexus: warning: " << sanitize(warning) << '\n';
+        for (const auto& error : g_result.errors) std::cerr << "dark-nexus: " << sanitize_display(error) << '\n';
+        if (!options.quiet) {
+            const bool log_err_already_reported = Logger::get().error_reported();
+            for (const auto& warning : g_result.warnings) {
+                if (log_err_already_reported && warning == log_write_warning) continue;
+                std::cerr << "dark-nexus: warning: " << sanitize_display(warning) << '\n';
+            }
+        }
         if (scan_cancelled) {
             if (options.module == "subdomain" && !options.quiet && saved_subdomain_reports) {
                 std::cerr << "dark-nexus: interrupted. Partial results saved: resolved="

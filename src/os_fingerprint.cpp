@@ -44,10 +44,12 @@ OsPortSignal make_os_port_signal(int port,
 
 OsTtlSignal collect_os_ttl_signal(const std::string& ip, int probes, int timeout_sec) {
     OsTtlSignal signal;
+    if (g_cancel_token.cancelled.load(std::memory_order_relaxed)) return signal;
     if (probes < 1) probes = 1;
     if (timeout_sec < 1) timeout_sec = 1;
 
     auto output = safe_exec({"ping", "-c" + std::to_string(probes), "-W" + std::to_string(timeout_sec), ip}, timeout_sec * probes + 2);
+    if (g_cancel_token.cancelled.load(std::memory_order_relaxed)) return signal;
     size_t pos = 0;
     while (true) {
         size_t ttl_pos = output.find("ttl=", pos);
@@ -107,8 +109,8 @@ OsFingerprintResult fingerprint_os(const OsFingerprintInput& input) {
     else if (result.ttl.initial_ttl == 255) result.scores[3] += 15;
 
     static const char* names[4] = {"Windows", "Linux/Unix", "BSD/macOS", "Network Device"};
-    int best = 0;
-    for (int i = 1; i < 4; ++i) {
+    size_t best = 0U;
+    for (size_t i = 1U; i < 4U; ++i) {
         if (result.scores[i] > result.scores[best]) best = i;
     }
 
@@ -133,7 +135,7 @@ OsFingerprintResult fingerprint_os(const OsFingerprintInput& input) {
 std::string os_score_line(const OsFingerprintResult& result) {
     static const char* names[4] = {"Windows", "Linux/Unix", "BSD/macOS", "Network Device"};
     std::ostringstream out;
-    for (int i = 0; i < 4; ++i) {
+    for (size_t i = 0U; i < 4U; ++i) {
         if (i) out << " ";
         out << names[i] << ":" << result.scores[i];
     }

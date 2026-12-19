@@ -37,7 +37,8 @@ void extract_subs(const std::string& text, const std::string& domain, std::set<s
         token.clear();
         overlong = false;
     };
-    for (unsigned char c : text) {
+    for (char ch : text) {
+        const unsigned char c = static_cast<unsigned char>(ch);
         if (g_cancel_token.cancelled.load(std::memory_order_relaxed)) return;
         if (out.size() >= 50000) { subdomain_warning("Passive candidate limit of 50000 reached; additional names were skipped"); return; }
         if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||

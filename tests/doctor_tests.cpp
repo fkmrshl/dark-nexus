@@ -1,4 +1,5 @@
 #include "doctor.hpp"
+#include <algorithm>
 #include "environment.hpp"
 
 #include <cstdlib>
@@ -82,6 +83,10 @@ int main() {
         report = doctor::inspect(context);
         check(find(report, "core.whois").status == "fail" && report.exit_code() == 1, "missing core helper fails readiness");
         check(find(report, "raw").detail.find("before privilege dropping") != std::string::npos, "capability limitation explained");
+        const auto& raw_workflows = find(report, "raw").workflows;
+        check(std::find(raw_workflows.begin(), raw_workflows.end(), "TCP SYN portscan") != raw_workflows.end() &&
+              std::find(raw_workflows.begin(), raw_workflows.end(), "UDP portscan") == raw_workflows.end(),
+              "raw capability check names TCP SYN and excludes UDP port scanning");
         std::ostringstream serialized;
         check(doctor::write_json(report, serialized), "JSON report writes successfully");
         const auto parsed = nlohmann::json::parse(serialized.str());

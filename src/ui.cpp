@@ -1,19 +1,16 @@
 #include "../include/dark_nexus.hpp"
 #include "../include/security.hpp"
-#include "../include/output.hpp"
 
 std::string now_str() {
-    time_t t=time(nullptr); char buf[32];
-    strftime(buf,sizeof(buf),"%Y-%m-%d %H:%M:%S",localtime(&t));
-    return buf;
-}
-
-void export_json(const std::string& fname) {
-    if (!InputGuard::is_safe_path(fname) && fname.find('/') != 0) {
-        std::cout << BLOOD_RED << "  invalid filename\n" << RESET;
-        return;
+    const std::time_t t = std::time(nullptr);
+    struct tm tm_buf{};
+    char buf[32] = "1970-01-01 00:00:00";
+    if (::localtime_r(&t, &tm_buf) != nullptr) {
+        if (std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tm_buf) == 0U) {
+            return "1970-01-01 00:00:00";
+        }
     }
-    OutputWriter::write_json(g_result, fname);
+    return buf;
 }
 
 std::string json_val(const std::string& json, const std::string& key) {
@@ -46,12 +43,18 @@ void draw_progress(int done, int total, const std::string& label) {
               << RESET << "  " << label << std::flush;
 }
 
+// Erase an in-place progress line so the next output starts on a clean line.
+void clear_progress() {
+    if (!terminal::interactive()) return;
+    std::cout << "\r\033[2K" << std::flush;
+}
+
 void print_sep() {
     std::cout << '\n';
 }
 
 void print_header(const std::string& title) {
-    std::cout << '\n' << CYAN << BOLD << title << RESET << '\n';
+    std::cout << '\n' << CYAN << BOLD << sanitize_display(title) << RESET << '\n';
 }
 
 void print_section(const std::string& title) {
@@ -60,7 +63,7 @@ void print_section(const std::string& title) {
 
 void print_row(const std::string& label, const std::string& val) {
     if(val.empty()||val=="null") return;
-    std::cout << "  " << std::left << std::setw(18) << label << sanitize(val) << '\n';
+    std::cout << "  " << std::left << std::setw(18) << label << sanitize_display(val) << '\n';
 }
 
 std::vector<std::string> split_lines(const std::string& s) {

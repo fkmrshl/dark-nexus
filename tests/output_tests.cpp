@@ -1,11 +1,14 @@
 #include "output.hpp"
 #include "atomic_file.hpp"
+#include "bidi_cases.hpp"
+#include "security.hpp"
 #include <iostream>
 #include <sstream>
 #include <filesystem>
 #include <fstream>
 #include <cstdlib>
 #include <csignal>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -31,7 +34,377 @@ json read_json(const std::string& path) {
     return json::parse(in);
 }
 
+bool test_port_scan_reports() {
+    auto legacy = json::parse(R"({
+        "schema_version":"2.0", "tool_version":"dark-nexus/2.0",
+        "scan_type":"port_scan", "target":"127.0.0.1", "resolved_ip":"127.0.0.1",
+        "start_time":"fixture-start", "end_time":"fixture-end", "duration_ms":250,
+        "geo":{"country":"", "city":"", "isp":"", "as":"", "proxy":false, "hosting":false},
+        "os":"unknown", "subdomains":[], "trace":[], "dns_records":[],
+        "ports":[{"port":443,"protocol":"tcp","service":"https","banner":"fixture banner",
+                  "version":"Fixture/1","risk":"HIGH","latency_ms":7,"tls":true,
+                  "tls_version":"TLSv1.3","tls_cn":"example.test","tls_expired":true,
+                  "vulns":["fixture:HIGH:fixture hint"]}]
+    })");
+    const auto legacy_port = legacy.at("ports").at(0);
+    ScanResult report = legacy.get<ScanResult>();
+    if (report.port_scan || json(report).contains("port_scan") || json(report).contains("open_ports")) return false;
+
+    report.port_scan = PortScanReport{"tcp", 1U, 5U, {80}, {81}, 0.25, 4};
+    auto& port = report.ports.at(0);
+    port.tls_cipher = "TLS_AES_128_GCM_SHA256";
+    port.tls_issuer = "Fixture CA";
+    port.tls_expiry = "Jan 1 00:00:00 2030 GMT";
+    port.tls_sans = {"example.test", "alias.example.test"};
+    port.tls_self_signed = true;
+    port.http = true;
+    port.http_status_code = 200;
+    port.http_server = "fixture-server";
+    port.http_powered_by = "fixture-runtime";
+    port.http_title = "fixture title";
+    port.http_redirect_location = "/next";
+    port.http_hsts = true;
+    port.http_csp = true;
+    port.http_x_frame = true;
+    port.http_interesting_paths = {"/health", "/status"};
+
+    const auto encoded = json::parse(OutputWriter::to_json_str(report));
+    const json expected_summary = {{"protocol", "tcp"}, {"open_count", 1}, {"scanned_count", 5},
+        {"filtered_ports", {80}}, {"filtered_count", 1}, {"error_ports", {81}}, {"error_count", 1},
+        {"total_time_s", 0.25}, {"ports_per_sec", 4}};
+    auto expected_port = legacy_port;
+    expected_port.update({{"tls_cipher", "TLS_AES_128_GCM_SHA256"}, {"tls_issuer", "Fixture CA"},
+        {"tls_expiry", "Jan 1 00:00:00 2030 GMT"}, {"tls_sans", {"example.test", "alias.example.test"}},
+        {"tls_self_signed", true}, {"http", true}, {"http_status_code", 200}, {"http_server", "fixture-server"},
+        {"http_powered_by", "fixture-runtime"}, {"http_title", "fixture title"},
+        {"http_redirect_location", "/next"}, {"http_hsts", true}, {"http_csp", true},
+        {"http_x_frame", true}, {"http_interesting_paths", {"/health", "/status"}}});
+    if (encoded.at("schema_version") != "3.0" || encoded.at("port_scan") != expected_summary ||
+        encoded.at("ports").at(0) != expected_port || json(encoded.get<ScanResult>()) != encoded) return false;
+    // Item 24: Non-subdomain port_scan reports omit irrelevant subdomain_* metadata blocks.
+    if (encoded.contains("subdomain_candidates") || encoded.contains("subdomain_dns") ||
+        encoded.contains("subdomain_counts") || encoded.contains("subdomain_coverage")) return false;
+    // Backward compatibility: older port_scan JSON containing empty subdomain_* keys still parses cleanly.
+    auto with_legacy_subdomain_noise = encoded;
+    with_legacy_subdomain_noise["subdomain_candidates"] = json::array();
+    with_legacy_subdomain_noise["subdomain_dns"] = json(SubdomainDnsStats{});
+    with_legacy_subdomain_noise["subdomain_counts"] = {{"resolved", 0}, {"candidates", 0}, {"total", 0}};
+    with_legacy_subdomain_noise["subdomain_coverage"] = {{"status", "complete"}, {"complete", true}};
+    if (json(with_legacy_subdomain_noise.get<ScanResult>()) != encoded) return false;
+
+    std::ostringstream csv, txt;
+    if (!OutputWriter::write_stream(report, csv, "csv") || !OutputWriter::write_stream(report, txt, "txt")) return false;
+    const auto csv_text = csv.str();
+    if (csv_text.find("subdomain_dns") != std::string::npos ||
+        csv_text.find("subdomain_counts") != std::string::npos ||
+        csv_text.find("subdomain_coverage") != std::string::npos) return false;
+    for (const char* token : {"port,127.0.0.1,443,https,", "\"\"port_scan\"\":{",
+         "\"\"filtered_ports\"\":[80]", "\"\"error_ports\"\":[81]", "\"\"scanned_count\"\":5", "\"\"tls_self_signed\"\":true",
+         "\"\"http_title\"\":\"\"fixture title\"\""}) {
+        if (csv_text.find(token) == std::string::npos) return false;
+    }
+    const auto txt_text = txt.str();
+    for (const char* token : {"Port scan (tcp)", "Scanned: 5", "Open: 1", "Filtered (1): 80", "Probe errors (1): 81",
+         "Scan time: 0.25 s", "Speed: 4 ports/sec", "Risk: HIGH", "Latency: 7 ms", "TLS: yes",
+         "TLS cipher: TLS_AES_128_GCM_SHA256", "TLS issuer: Fixture CA", "TLS expiry: Jan 1 00:00:00 2030 GMT",
+         "TLS SAN: alias.example.test", "TLS self-signed: yes", "HTTP status: 200", "HTTP title: fixture title",
+         "HTTP HSTS: yes", "Vulnerability hint: fixture:HIGH:fixture hint"}) {
+        if (txt_text.find(token) == std::string::npos) return false;
+    }
+
+    // Item 24: UDP text reports label unanswered probes "Open|filtered" while JSON keeps filtered_ports.
+    auto udp_report = report;
+    udp_report.port_scan->protocol = "udp";
+    udp_report.port_scan->filtered_ports = {53};
+    std::ostringstream udp_txt;
+    if (!OutputWriter::write_stream(udp_report, udp_txt, "txt")) return false;
+    if (udp_txt.str().find("Port scan (udp)\n") == std::string::npos ||
+        udp_txt.str().find("  Open|filtered (1): 53\n") == std::string::npos ||
+        udp_txt.str().find("  Filtered (") != std::string::npos) return false;
+
+    auto zero_open = report;
+    zero_open.ports.clear();
+    zero_open.port_scan->open_count = 0;
+    const auto empty_report = json(zero_open);
+    if (!empty_report.at("ports").empty() || empty_report.at("port_scan").at("open_count") != 0 ||
+        empty_report.at("port_scan").at("error_ports") != json::array({81})) return false;
+
+    for (const char* version : {"2.0", "3.0"}) {
+        legacy["schema_version"] = version;
+        ScanResult reused = report;
+        legacy.get_to(reused);
+        const auto& old_port = reused.ports.at(0);
+        if (reused.schema_version != "3.0" || reused.status != "complete" ||
+            !reused.errors.empty() || !reused.warnings.empty() || reused.port_scan ||
+            old_port.http || old_port.http_status_code != 0 ||
+            old_port.tls_self_signed || !old_port.tls_sans.empty() || !old_port.tls_cipher.empty() ||
+            !old_port.tls || !old_port.tls_expired || old_port.latency_ms != 7 || old_port.vulns != port.vulns) return false;
+    }
+
+    auto malformed = encoded;
+    malformed["port_scan"]["filtered_ports"] = "invalid";
+    try {
+        (void)malformed.get<ScanResult>();
+        return false;
+    } catch (const json::type_error&) {}
+    malformed = encoded;
+    malformed["ports"][0]["tls_sans"] = 42;
+    try {
+        (void)malformed.get<ScanResult>();
+        return false;
+    } catch (const json::type_error&) {}
+    for (const auto& [path, value] : std::vector<std::pair<json::json_pointer, json>>{
+             {json::json_pointer("/port_scan/scanned_count"), -1},
+             {json::json_pointer("/port_scan/ports_per_sec"), 1e200},
+             {json::json_pointer("/port_scan/error_ports/0"), 65536},
+             {json::json_pointer("/port_scan/filtered_ports/0"), 1.5},
+             {json::json_pointer("/ports/0/http_status_code"), 1e200}}) {
+        malformed = encoded;
+        malformed[path] = value;
+        try {
+            (void)malformed.get<ScanResult>();
+            return false;
+        } catch (const json::type_error&) {}
+    }
+    return true;
+}
+
+bool test_port_scan_completion_status() {
+    struct Fixture {
+        const char* name;
+        std::optional<PortScanReport> summary;
+        std::vector<std::string> errors;
+        const char* status;
+        bool cancelled = false;
+        bool recon_data = false;
+    };
+    const PortScanReport audit{"tcp", 0, 3, {80}, {81}, 0.25, 12};
+    const PortScanReport all_errors{"tcp", 0, 2, {}, {80, 81}, 0.25, 8};
+    const std::string probe_error = "1 probe failed (errno=113)";
+    const std::string grouped_error = "2 probes failed (errno=113)";
+    const std::string warning = "optional enrichment unavailable";
+    const Fixture fixtures[] = {
+        {"audit mixed zero-open", audit, {probe_error}, "partial"},
+        {"closed and error", PortScanReport{"tcp", 0, 2, {}, {81}, 0.25, 8}, {probe_error}, "partial"},
+        {"UDP open|filtered and error", PortScanReport{"udp", 0, 2, {53}, {81}, 0.25, 8}, {probe_error}, "partial"},
+        {"filtered result and later error on same port", PortScanReport{"tcp", 0, 1, {80}, {80}, 0.25, 4},
+         {probe_error}, "partial"},
+        {"open and error", PortScanReport{"tcp", 1, 2, {}, {81}, 0.25, 8}, {probe_error}, "partial"},
+        {"all probes failed, one diagnostic", all_errors, {grouped_error}, "failed"},
+        {"all probes failed after prior recon data", all_errors, {grouped_error}, "partial", false, true},
+        {"closed with warning only", PortScanReport{"tcp", 0, 1, {}, {}, 0.25, 4}, {}, "complete"},
+        {"filtered with warning only", PortScanReport{"tcp", 0, 1, {80}, {}, 0.25, 4}, {}, "complete"},
+        {"error before summary", std::nullopt, {"cannot prepare scan"}, "failed"},
+        {"empty summary with error", PortScanReport{"tcp", 0, 0, {}, {}, 0, 0}, {"discovery failed"}, "failed"},
+        {"error count exceeds scanned count", PortScanReport{"tcp", 0, 1, {}, {80, 81}, 0.25, 4},
+         {grouped_error}, "failed"},
+        {"cancelled before discovery", std::nullopt, {}, "cancelled", true},
+        {"cancelled with results and error", audit, {probe_error}, "cancelled", true},
+    };
+
+    bool passed = true;
+    for (const auto& fixture : fixtures) {
+        const auto check = [&](bool ok, const std::string& field) {
+            if (!ok) {
+                std::cerr << "FAIL: C10 " << fixture.name << ": " << field << '\n';
+                passed = false;
+            }
+        };
+        ScanResult report;
+        report.scan_type = fixture.recon_data ? "recon" : "port_scan";
+        report.target = "192.0.2.10";
+        report.port_scan = fixture.summary;
+        report.errors = fixture.errors;
+        report.warnings = {warning};
+        if (fixture.recon_data || (fixture.summary && fixture.summary->open_count > 0)) {
+            PortEntry port{};
+            port.port = 443;
+            port.protocol = "tcp";
+            port.service = "https";
+            report.ports.push_back(port);
+        }
+        report.status = OutputWriter::completion_status(report, fixture.cancelled);
+        if (report.status != fixture.status) {
+            check(false, "expected " + std::string(fixture.status) + ", got " + report.status);
+            continue;
+        }
+
+        json summary;
+        std::ostringstream txt_summary;
+        if (const auto& scan = fixture.summary) {
+            summary = {{"protocol", scan->protocol}, {"scanned_count", scan->scanned_count},
+                       {"open_count", scan->open_count}, {"filtered_ports", scan->filtered_ports},
+                       {"filtered_count", scan->filtered_ports.size()}, {"error_ports", scan->error_ports},
+                       {"error_count", scan->error_ports.size()}, {"total_time_s", scan->total_time_s},
+                       {"ports_per_sec", scan->ports_per_sec}};
+            const auto append_ports = [&](const char* label, const std::vector<int>& ports) {
+                txt_summary << "  " << label << " (" << ports.size() << "):";
+                for (int port : ports) txt_summary << ' ' << port;
+                txt_summary << '\n';
+            };
+            txt_summary << "Port scan (" << scan->protocol << ")\n  Scanned: " << scan->scanned_count
+                        << "\n  Open: " << scan->open_count << '\n';
+            append_ports(scan->protocol == "udp" ? "Open|filtered" : "Filtered", scan->filtered_ports);
+            append_ports("Probe errors", scan->error_ports);
+        }
+
+        std::ostringstream json_out, csv_out, txt_out;
+        if (!OutputWriter::write_stream(report, json_out, "json") ||
+            !OutputWriter::write_stream(report, csv_out, "csv") ||
+            !OutputWriter::write_stream(report, txt_out, "txt")) {
+            check(false, "report rendering failed");
+            continue;
+        }
+
+        const auto encoded = json::parse(json_out.str());
+        check(encoded.at("schema_version") == "3.0" && encoded.at("status") == fixture.status &&
+              encoded.at("errors") == fixture.errors && encoded.at("warnings") == json::array({warning}) &&
+              encoded.at("ports") == json(report.ports) &&
+              encoded.contains("port_scan") == fixture.summary.has_value() &&
+              encoded.value("port_scan", json{}) == summary, "JSON status, summary or diagnostics");
+
+        json metadata = {{"schema_version", "3.0"}, {"resolved_ip", ""}, {"start_time", ""},
+                         {"end_time", ""}, {"duration_ms", 0}, {"status", fixture.status}};
+        if (fixture.summary) metadata["port_scan"] = summary;
+        std::string csv_prefix = "record_type,target,identifier,value,details\nmetadata," +
+            report.target + ',' + report.scan_type + ',' + report.tool_version + ",\"";
+        for (const char c : metadata.dump()) {
+            if (c == '"') csv_prefix += '"';
+            csv_prefix += c;
+        }
+        csv_prefix += "\"\n";
+        std::string txt_diagnostics = "Status: " + std::string(fixture.status) + '\n';
+        for (const auto& error : fixture.errors) {
+            csv_prefix += "error," + report.target + ",," + error + ",{}\n";
+            txt_diagnostics += "Error: " + error + '\n';
+        }
+        csv_prefix += "warning," + report.target + ",," + warning + ",{}\n";
+        txt_diagnostics += "Warning: " + warning + '\n';
+        check(csv_out.str().compare(0, csv_prefix.size(), csv_prefix) == 0, "CSV status, summary or diagnostics");
+        const auto text = txt_out.str();
+        check(text.find(txt_diagnostics) != std::string::npos &&
+              (fixture.summary ? text.find(txt_summary.str()) != std::string::npos
+                               : text.find("Port scan (") == std::string::npos),
+              "TXT status, summary or diagnostics");
+
+        if (fixture.summary && fixture.summary->scanned_count == 3 && !fixture.cancelled) {
+            auto historical = encoded;
+            historical["status"] = "failed";
+            check(json(historical.get<ScanResult>()) == historical, "stored schema 3.0 status and data");
+        }
+    }
+    if (passed) std::cout << "C10: " << sizeof(fixtures) / sizeof(fixtures[0]) << " report fixtures passed\n";
+    return passed;
+}
+
+bool test_unicode_display() {
+    bool passed = true;
+    const auto check = [&](bool ok, const std::string& label) {
+        if (!ok) {
+            std::cerr << "FAIL: C11 " << label << '\n';
+            passed = false;
+        }
+    };
+
+    constexpr auto display = InputGuard::OutputMode::Display;
+    const std::string ordinary = u8"café € 🚀 العربية עברית \u200c\u200d";
+    for (const auto& test : bidi_cases) {
+        const std::string marked = "A" + std::string(test.utf8) + ordinary;
+        const std::string clean = "A" + ordinary;
+        const std::string label = std::string("U+") + test.hex;
+        check(sanitize_display(marked, clean.size()) == clean, label + " display and byte budget");
+        check(InputGuard::sanitize_clip(marked, clean.size(), display) == clean,
+              label + " display clipping after filtering");
+        check(InputGuard::sanitize_output(marked) == (test.legacy_keeps ? marked : clean) &&
+                  InputGuard::sanitize_clip(marked, marked.size()) == (test.legacy_keeps ? marked : clean),
+              label + " legacy output and clipping");
+
+        ScanResult report;
+        report.warnings.push_back(marked);
+        std::ostringstream text;
+        check(OutputWriter::write_stream(report, text, "txt") &&
+                  text.str().find("Warning: " + clean + "\n") != std::string::npos &&
+                  text.str().find(test.utf8) == std::string::npos,
+              label + " TXT display");
+    }
+
+    const std::string replacement = "\xEF\xBF\xBD";
+    for (const std::string_view bad : {
+             "\x80", "\xC0\xAF", "\xE0\x80\x80", "\xF0\x8F\xBF\xBF", "\xED\xA0\x80",
+             "\xF4\x90\x80\x80", "\xF5\x80\x80\x80", "\xFF", "\xC3", "\xE2\x82", "\xF0\x9F\x9A"}) {
+        std::string expected;
+        for (size_t i = 0; i < bad.size(); ++i) expected += replacement;
+        const std::string input(bad);
+        check(sanitize_display(input) == expected &&
+                  sanitize_display(input + ordinary) == expected + ordinary &&
+                  InputGuard::sanitize_output(input + ordinary) == expected + ordinary,
+              "malformed UTF-8 recovered one byte at a time");
+    }
+
+    for (const std::string scalar : {u8"é", u8"€", u8"🚀", u8"\U0010ffff"}) {
+        const std::string marked = std::string("\xD8\x9C") + scalar;
+        check(sanitize_display(marked, 0U).empty() &&
+                  sanitize_display(marked, scalar.size() - 1U).empty() &&
+                  sanitize_display(marked, scalar.size()) == scalar &&
+                  InputGuard::sanitize_clip(marked + "abcdef", scalar.size() + 3U, display) == scalar + "...",
+              "display clipping preserves complete UTF-8 scalars");
+    }
+    check(sanitize_display("\xFF" "Z", 2U).empty() &&
+              sanitize_display("\xFF" "Z", 3U) == replacement &&
+              sanitize_display("\xFF" "Z", 4U) == replacement + "Z",
+          "replacement character fits atomically");
+
+    const std::string ansi = "a\x1B[31m\x9B" "32m\xC2\x9B" "1m\x1B]0;title\x07\x1BPdata\x1B\\b";
+    const std::string osc_alm = "a\x1B]0;\xD8\x9C" "hidden\x07" "b";
+    check(sanitize_display(ansi) == "ab" && InputGuard::sanitize_output(ansi) == "ab" &&
+              sanitize_display(osc_alm) == "ab" && InputGuard::sanitize_output(osc_alm) == "ahiddenb",
+          "CSI and OSC removal, including UTF-8 within an OSC payload");
+    const std::string controls = std::string("a\0\x01\x7F", 4U) + "\xC2\x80\xC2\x85"
+        "\r\n\t\v\f\xE2\x80\xA8\xE2\x80\xA9" "b";
+    check(sanitize_display(controls) == "a       b" &&
+              sanitize_display("a\rX\nb") == "a X b" &&
+              InputGuard::sanitize_output(controls) == "a       b",
+          "single-line control handling");
+    return passed;
+}
+
+// Pure classification only: no traffic is sent to any address below. "Public"
+// cases are range-boundary values adjacent to the reserved blocks.
+static bool test_public_ip_classifier() {
+    bool ok = true;
+    const auto expect = [&](const char* ip, bool want) {
+        if (InputGuard::is_public_ip(ip) != want) {
+            std::cerr << "is_public_ip(" << ip << ") expected " << (want ? "true" : "false") << '\n';
+            ok = false;
+        }
+    };
+    for (const char* ip : {"127.0.0.1", "127.255.255.255", "0.0.0.0", "10.0.0.1", "172.16.0.1",
+                           "172.31.255.255", "192.168.1.1", "100.64.0.1", "100.127.255.255",
+                           "169.254.1.1", "192.0.0.8", "192.0.2.10", "198.18.0.1", "198.19.255.255",
+                           "198.51.100.7", "203.0.113.9", "224.0.0.1", "239.255.255.250",
+                           "240.0.0.1", "255.255.255.255",
+                           "::", "::1", "fc00::1", "fd12:3456::1", "fe80::1", "febf::1", "fec0::1",
+                           "ff02::1", "2001:db8::1", "100::1", "::ffff:127.0.0.1", "::ffff:192.168.0.1",
+                           "::ffff:192.0.2.1", "::127.0.0.1",
+                           "", "example.com", "localhost", "256.1.1.1", "1.2.3", "::g"}) {
+        expect(ip, false);
+    }
+    for (const char* ip : {"100.63.255.255", "100.128.0.0", "172.15.255.255", "172.32.0.0",
+                           "198.17.255.255", "198.20.0.0", "223.255.255.255",
+                           "2001:db9::1", "2000::1", "::ffff:100.128.0.0"}) {
+        expect(ip, true);
+    }
+    return ok;
+}
+
 int main() {
+    if (!test_public_ip_classifier()) return 1;
+    if (!test_unicode_display()) return 1;
+    if (!test_port_scan_reports()) {
+        std::cerr << "Port Scan report serialization or compatibility check failed\n";
+        return 1;
+    }
+    if (!test_port_scan_completion_status()) return 1;
     ScanResult result;
     result.target = "example.test";
     result.scan_type = "fixture";
@@ -629,6 +1002,112 @@ int main() {
         std::getline(sentinel_file, sentinel_contents);
         if (sentinel_contents != "existing sentinel contents") return 1;
         std::filesystem::current_path(temp.path);
+    }
+
+    // Item 22: OutputWriter::write / write_json / write_csv propagate error_out from guards and write_atomic_file.
+    {
+        ScanResult sample;
+        sample.scan_type = "port_scan";
+        sample.target = "127.0.0.1";
+        sample.status = "complete";
+
+        std::string err;
+        if (OutputWriter::write(sample, "", "json", &err) || err != "invalid output filename") return 1;
+
+        err.clear();
+        if (OutputWriter::write_json(sample, ".example.test_subdomains.lock", &err) ||
+            err.find("reserved for subdomain report locks") == std::string::npos) return 1;
+
+        err.clear();
+        if (OutputWriter::write_csv(sample, "example.test_subdomains.csv", &err) ||
+            err.find("reserved automatic subdomain report path") == std::string::npos) return 1;
+
+        ScanResult protected_res = sample;
+        const auto guarded_file = temp.path / "guarded_log.jsonl";
+        OutputWriter::register_protected_input(protected_res, guarded_file.string(), "log file");
+        err.clear();
+        if (OutputWriter::write(protected_res, guarded_file.string(), "json", &err) ||
+            err.find("conflicts with log file") == std::string::npos) return 1;
+
+        // Existing directory destination fails inside write_atomic_file and propagates the OS reason.
+        const auto existing_dir = temp.path / "dir_as_output";
+        std::filesystem::create_directory(existing_dir);
+        err.clear();
+        if (OutputWriter::write(sample, existing_dir.string(), "json", &err) ||
+            err.find("cannot write") == std::string::npos) return 1;
+
+        // Read-only parent directory fails inside write_atomic_file (skip assertion only if running as root).
+        if (::geteuid() != 0) {
+            const auto ro_dir = temp.path / "readonly_dir";
+            std::filesystem::create_directory(ro_dir);
+            struct ChmodGuard {
+                std::filesystem::path p;
+                ~ChmodGuard() { (void)::chmod(p.c_str(), 0700); }
+            } ro_guard{ro_dir};
+            if (::chmod(ro_dir.c_str(), 0500) != 0) return 1;
+            err.clear();
+            if (OutputWriter::write_json(sample, (ro_dir / "out.json").string(), &err) ||
+                err.find("cannot create output") == std::string::npos) return 1;
+        }
+
+        // Successful write clears any stale error_out string.
+        err = "stale error";
+        const auto ok_path = temp.path / "clean_out.json";
+        if (!OutputWriter::write(sample, ok_path.string(), "json", &err) || !err.empty()) return 1;
+    }
+
+    // Item 23: Text reports enforce single-line, ANSI/OSC-free, valid UTF-8 output.
+    {
+        ScanResult hostile;
+        hostile.scan_type = "port_scan";
+        hostile.target = "127.0.0.1";
+        hostile.resolved_ip = "127.0.0.1";
+        hostile.status = "complete";
+        hostile.os_guess = "Linux\x1b[31m\x1b]0;title\x07\r\nForgedOS";
+        hostile.warnings = {"warn\x1b[?25l\nforged_warn\xE2\x80\xA8Москва"};
+        hostile.errors = {"err\x9b" "31m\xff\xfe" "café"};
+        PortEntry hp;
+        hp.port = 80;
+        hp.protocol = "tcp";
+        hp.service = "http";
+        hp.banner = "Banner\x1b[31m\r\nForgedBanner\xff";
+        hp.http = true;
+        hp.http_status_code = 200;
+        hp.http_title = "Title\x1b]52;c;abc\x1b\\\nМосква";
+        hp.tls = true;
+        hp.tls_cn = "cn\xE2\x80\xAE.example.test\nforged";
+        hp.vulns = {"CVE-0000:HIGH:desc\x1b[31m\nforged_vuln"};
+        hostile.ports.push_back(hp);
+
+        SubEntry sub;
+        sub.sub = "utf8.example.test";
+        SubdomainHttpObservation obs;
+        obs.http_code = 0;
+        // 39 * 2-byte 'é' (78 bytes) + 3-byte '€' (bytes 78..80) -> must clip cleanly at 78 bytes, not tear '€'.
+        for (int k = 0; k < 39; ++k) obs.error += "\xC3\xA9";
+        obs.error += "\xE2\x82\xAC";
+        sub.http_observations.push_back(obs);
+        hostile.subdomains.push_back(sub);
+
+        std::ostringstream txt_out;
+        if (!OutputWriter::write_stream(hostile, txt_out, "txt")) return 1;
+        const std::string text = txt_out.str();
+        if (text.find('\x1b') != std::string::npos || text.find('\xff') != std::string::npos ||
+            text.find("\xE2\x80\xA8") != std::string::npos || text.find("\xE2\x80\xAE") != std::string::npos) {
+            return 1;
+        }
+        if (text.find("OS: Linux ForgedOS\n") == std::string::npos ||
+            text.find("Warning: warn forged_warn Москва\n") == std::string::npos ||
+            text.find("Error: err\xEF\xBF\xBD\xEF\xBF\xBD" "caf\xC3\xA9\n") == std::string::npos ||
+            text.find("HTTP title: Title Москва\n") == std::string::npos ||
+            text.find("TLS CN: cn.example.test forged\n") == std::string::npos ||
+            text.find("Vulnerability hint: CVE-0000:HIGH:desc forged_vuln\n") == std::string::npos) {
+            return 1;
+        }
+        const auto summary = OutputWriter::summarize_subdomain_http(sub.http_observations, "");
+        std::string expected_78;
+        for (int k = 0; k < 39; ++k) expected_78 += "\xC3\xA9";
+        if (summary.note != "[HTTP " + expected_78 + "]") return 1;
     }
 
     std::cout << "report serialization, escaping and errors passed\n";

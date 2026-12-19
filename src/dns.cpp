@@ -66,6 +66,7 @@ bool whois_refusal(const std::string& message) {
 }
 
 void diagnostic(const std::string& message, bool optional) {
+    std::lock_guard<std::mutex> lk(g_result_mtx);
     (optional ? g_result.warnings : g_result.errors).push_back(clean(message));
 }
 
@@ -152,7 +153,10 @@ public:
             std::cout << "  transfer completed at " << clean(server) << " (" << reply.records.size() << " records)\n";
             for (const auto& record : reply.records) save(record);
         } else if (!result.timed_out && !result.truncated && result.code == 0 && !reply.malformed && reply.status == "REFUSED") {
-            g_result.warnings.push_back(label + "server refused the transfer; this does not establish overall zone security");
+            {
+                std::lock_guard<std::mutex> lk(g_result_mtx);
+                g_result.warnings.push_back(label + "server refused the transfer; this does not establish overall zone security");
+            }
             std::cout << "  " << clean(server) << ": transfer refused\n";
         } else {
             diagnostic(label + (failure.empty() ? "transfer not confirmed; missing or invalid complete SOA framing" : failure), true);
@@ -186,7 +190,10 @@ private:
 
     void save(const dns_query::Record& record) {
         const auto text = record.text();
-        if (saved_.insert(text).second) g_result.dns_records.push_back(text);
+        if (saved_.insert(text).second) {
+            std::lock_guard<std::mutex> lk(g_result_mtx);
+            g_result.dns_records.push_back(text);
+        }
     }
 };
 
@@ -325,7 +332,11 @@ void whois_lookup(const std::string& target, int timeout_ms) {
         query_target.pop_back();
     const auto limit = std::clamp(timeout_ms, 1, 60000);
     const auto result = run_process({"whois", query_target}, limit, &g_cancel_token.cancelled, 1024 * 1024);
-    const auto previous_records = g_result.whois_records.size();
+    size_t previous_records = 0U;
+    {
+        std::lock_guard<std::mutex> lk(g_result_mtx);
+        previous_records = g_result.whois_records.size();
+    }
     std::istringstream lines(result.out);
     std::string line;
     bool semantic_failure = false;
@@ -340,7 +351,10 @@ void whois_lookup(const std::string& target, int timeout_ms) {
             continue;
         }
         if (!negative && (line.front() == '%' || line.front() == '#')) continue;
-        g_result.whois_records.push_back(line);
+        {
+            std::lock_guard<std::mutex> lk(g_result_mtx);
+            g_result.whois_records.push_back(line);
+        }
         const auto colon = line.find(':');
         if (colon == std::string::npos) std::cout << "  " << line << '\n';
         else std::cout << "  [" << line.substr(0, colon) << "] " << trim(line.substr(colon + 1)) << '\n';
@@ -355,9 +369,14 @@ void whois_lookup(const std::string& target, int timeout_ms) {
             diagnostic("WHOIS " + target + ": server refused the query: " + line, false);
         }
     }
+    size_t current_records = 0U;
+    {
+        std::lock_guard<std::mutex> lk(g_result_mtx);
+        current_records = g_result.whois_records.size();
+    }
     const auto failure = process_error(result, limit);
     if (!failure.empty()) diagnostic("WHOIS " + target + ": " + failure, false);
-    else if (!semantic_failure && g_result.whois_records.size() == previous_records)
+    else if (!semantic_failure && current_records == previous_records)
         diagnostic("WHOIS returned no usable data; the response was empty or contained only comments", false);
 }
 
@@ -383,7 +402,10 @@ void site_lookup(const std::string& raw) {
     const std::string ip = resolve(host);
     if (ip.empty()) throw std::runtime_error("could not resolve site hostname: " + host);
     if (!InputGuard::is_valid_ipv4(ip)) throw std::runtime_error("site intelligence currently requires IPv4");
-    g_result.resolved_ip = ip;
+    {
+        std::lock_guard<std::mutex> lk(g_result_mtx);
+        g_result.resolved_ip = ip;
+    }
     std::cout << BLOOD_RED << "  " << WHITE << host << BLOOD_RED << " -> " << WHITE << ip << "\n" << RESET;
     ip_intel(ip);
 }

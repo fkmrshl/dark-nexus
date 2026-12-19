@@ -1,261 +1,132 @@
-# Port scan engine — audit notes and what we shipped
-
-This document records the port scanner audit (TASK 1–6 and follow-up work from the same pass), what was wrong, what we changed, and what we deliberately left alone.
-
-**Main code:** `src/port_scan.cpp` (~2160 lines)
-
-**Also touched:** `src/utils.cpp`, `src/main.cpp`, `include/dark_nexus.hpp`
-
-**Left alone on purpose:** `include/port_scan_engine.hpp` — no struct or `PortScanEngine` API changes.
-
-For the longer TLS/HTTP/banner design write-up, see `port_scan_improvement_plan.md`. This file is the audit + implementation log for everything that actually landed in the tree.
-
----
-
-## The timing hang (BUG-01)
-
-The worst bug was config assembly order in `port_scan()`.
-
-Calibration ran first and set sensible values for a big scan (e.g. `pool_size` 150+, `connect_ms` tied to RTT). Then large-range caps applied. Then the timing `switch` ran **again** and wiped that work — T2 on a full 1–65535 scan fell back to `pool_size=30` and `connect_ms=1500`, which matched multi-hour runtimes on a LAN.
-
-**Fix:** split timing into two passes.
-
-Early pass (before `calibrate_target`): apply T0/T1/T2 base values; T3 is a no-op.
-
-Calibration merge:
-
-- **T3, T4, T5:** take `connect_ms`, `banner_ms`, `retry_count`, `pool_size` from calibration (same as before for T3).
-- **T0–T2:** merge timeouts from calibration with `std::max` so stealth floors stay (T2 keeps its 1500ms connect intent), but **do not** let calibration raise `pool_size` or `retry_count` — those stay on the timing profile values.
-
-Then FD limit clamp, large-range floors, UDP caps, and finally a **late** pass that only applies T4/T5 speed modifiers. Pool is capped at 600 so T5 on a fast LAN does not spawn 1000+ threads.
-
-Large-range floors (after calibration merge, before T4/T5):
-
-- More than 5000 ports: `retry_count` capped at 1, `pool_size` floor 150, `connect_ms` capped at 800 (with a 150ms minimum), rate limiter disabled.
-- More than 1000 ports: `retry_count` capped at 1, `pool_size` floor 80.
-- T0/T1 only, more than 100 ports: `pool_size` floor 20.
-
-T4/T5 got RTT-aware connect floors so aggressive profiles do not outrun the target on WAN links: T4 uses `max(halved_timeout, min(1500, median_rtt * 5))` with a 100ms floor; T5 uses `max(50, min(800, median_rtt * 3))`. T4 also keeps at least one retry.
-
-**Status:** done.
-
----
-
-## Security hints (TASK 2–6)
-
-### Port exposure layer (TASK 2)
-
-Added `check_port_exposure_hints()` and call it first inside `check_vulns()`. It fires on any open port without needing a banner — RDP 3389, Postgres 5432, MSSQL 1433, Mongo 27017, Elasticsearch 9200/9300, etcd 2379, CouchDB 5984, Memcached 11211, VNC 5900/5901, Metasploit-ish 4444, X11 6000, Hadoop 50070, and similar. Fixes BUG-04 for ports like 9200 where banner-based checks never ran.
-
-### Redis and Mongo probes (TASK 3)
-
-When Phase 2 has no banner on 6379 or 27017:
-
-- **Redis:** `PING\r\n` over TCP; keep raw RESP (`+PONG`, `-NOAUTH`, etc.).
-- **Mongo:** 58-byte `isMaster` OP_QUERY; validate message length; return response if `ismaster` appears, else sentinel `mongodb-open`.
-
-Existing `check_vulns` Redis/Mongo rules then have something to chew on.
-
-### PHP EOL false positive (TASK 4, BUG-03)
-
-`X-Powered-By: PHP/8.1+` was flagged as EOL because the check treated all PHP 8 as end-of-life. Now only PHP &lt; 7, 7.x &lt; 7.4, and **8.0** are flagged.
-
-### Web CVEs on all HTTP ports (TASK 5, BUG-05)
-
-`check_web_version_cves()` runs for any port in `HTTP_PORTS`, not just 80/443/8080/8443. Apache 2.4.49 on 8000 or 3000 gets CVE-2021-41773.
-
-### Banner-based service checks (TASK 6)
-
-Extra rules when a banner exists:
-
-- **9200:** `cluster_name` or `you know, for search` → Elasticsearch without auth (CRIT). May duplicate the exposure hint — different keys, dedupe keeps both.
-- **27017:** `mongodb-open` or `ismaster` → Mongo without auth challenge.
-- **11211:** `version` or `stat` in response → Memcached stats without auth.
-
-Dynamic text in hints goes through `InputGuard::sanitize_output()` where it embeds probe output.
-
-**Status:** TASK 2–6 done in code.
-
----
-
-## TLS and HTTP (from the improvement plan, same pass)
-
-A lot of the improvement plan landed in the same edits:
-
-- `tcp_connect_wait()` — wait for TCP before TLS.
-- `cfg.sni_host` from `g_result.target` (domain), else PTR, else IP.
-- `probe_tls_http()` — one connection for TLS + HTTP on shared ports (443, 8443, …).
-- Cleartext `probe_http()` only on non-TLS HTTP ports.
-- `inspect_tls()` fills cipher, expiry, SANs, proper self-signed check.
-- `print_tls_enrichment()` / `print_http_enrichment()` under each port row.
-- HTTP cleartext ports populate `banner_raw` / `version` from status + Server when Phase 2 uses `probe_http()`.
-
-**Status:** done for the core path. STARTTLS on 993/995/465 is still optional future work.
-
----
-
-## Banners and protocol probes (Phase 2)
-
-**`banner_usable()`** rejects garbage: shorter than 5 chars, all whitespace, or mostly non-printable. Applied after `smart_banner` and after Redis/Mongo probes.
-
-When `smart_banner` is empty on common service ports, dedicated probes run:
-
-- 22 SSH (read initial line)
-- 21 FTP, 25/587/465 SMTP (EHLO/read)
-- 3306 MySQL (handshake bytes)
-- 5432 Postgres (SSL request / startup)
-
-**OpenSSH CVE matching** searches the full fingerprint haystack (`banner` + `version` + HTTP Server/Powered-By), not just the truncated version field — so `SSH-2.0-OpenSSH_8.9` in the banner still matches regreSSHion rules.
-
-**Status:** done.
-
----
-
-## IPv6 and address family
-
-New `ScanAddrFamily` enum: `Auto`, `IPv4`, `IPv6`.
-
-`resolve_for_scan()` in `utils.cpp`:
-
-- Literal v4/v6 returned as-is when family allows.
-- **Auto:** A record first via `DnsEngine::resolve()`, then AAAA via `resolve_aaaa()`, then fallback to first A answer.
-- **IPv4 / IPv6:** forced family; empty if DNS has no matching record.
-
-CLI: `--ipv4`, `--ipv6`. Interactive port scan menu asks `4` / `6` / empty for auto.
-
-`port_scan()` takes optional `addr_family`, resolves to `scan_ip`, prints which mode is active.
-
-**IPv6 scanning:** no SYN (raw IPv4 only). `cfg.syn_scan = false`; message `IPv6 target (TCP connect scan)`. All probes use `sockaddr_storage` helpers: `scan_fill_endpoint`, `scan_tcp_socket`, dual-stack `probe_connect`, `tcp_connect_to`, `calibrate_target`.
-
-`utils.cpp`: `tcp_probe`, `banner`, `smart_banner` also work on v6 sockets.
-
-**Status:** done. JSON export still stores whatever IP was scanned; no separate `addr_family` field yet.
-
----
-
-## SYN scan reliability (IPv4)
-
-- No `cap_net_raw` → connect scan (unchanged idea, still in `probe_syn`).
-- IPv6 target → connect scan.
-- Source port formula: `32768 + ((port * 31337 + attempt * 7919) % 30000)` to reduce collisions on parallel scans.
-- On final SYN timeout: **connect recheck** with at least 400ms before marking filtered — cuts false filtered on `-T4`/`-T5` when SYN reply is lost.
-
-**Status:** done. Still requires `setcap cap_net_raw=eip` on the binary (see `install.sh`) for SYN on IPv4 without sudo.
-
----
-
-## Terminal output
-
-Under each open port in Phase 3:
-
-- TLS and HTTP enrichment blocks (when data exists).
-- `Stack:` line for `X-Powered-By` on that port (not duplicated in the main HTTP line).
-- Up to **3** vulnerability hints inline (`hint [SEVERITY] CVE desc`).
-- VERSION column truncated at 24 chars in the table; banner at 45.
-
-After scan stats, **STACK DISCLOSURES** section lists port → `X-Powered-By` for all HTTP ports that disclosed it.
-
-Global **SECURITY HINTS** section unchanged in spirit — deduped, sorted by severity.
-
-**Status:** done.
-
----
-
-## Config assembly order (reference)
-
-Target pipeline in `port_scan()` Phase 0:
-
-1. Early timing switch (T0–T2 bases, T3 noop)
-2. `calibrate_target()` + selective merge
-3. `RLIMIT_NOFILE` clamp on `pool_size`
-4. Large-range floors
-5. UDP caps
-6. Late timing switch (T4/T5 only)
-7. `pool_size = min(pool_size, 600)`
-8. Engine run
-
----
-
-## Files to push for this work
-
-Required (build breaks if any missing):
-
-- `src/port_scan.cpp`
-- `src/utils.cpp`
-- `src/main.cpp`
-- `include/dark_nexus.hpp`
-
-Docs (optional but recommended):
-
-- `docs/port_scan_audit_plan.md` (this file)
-- `docs/port_scan_improvement_plan.md`
-
-No changes needed to `install.sh` or `CMakeLists.txt` for this pass.
-
----
-
-## Verification (manual)
-
-Build:
+# Port Scan Engine — Architecture, Hardening Status, and Verification Plan
+
+This document describes the current modular Port Scan architecture, the hardening work completed across Audit Items 1–24, and the local loopback/fixture verification matrix.
+
+## Architecture
+
+The Port Scan subsystem is split into focused units with explicit boundaries:
+
+- **`include/port_presets.hpp`** — Single source of truth for sorted, duplicate-free `TOP100` (46 ports) ⊂ `TOP1000` (268 ports), plus canonical `HTTP_PORTS` (29 ports, including `8000` and deduplicated `8888`) and `TLS_PORTS` (14 ports) with `is_http_port()`, `is_tls_port()`, and `is_tls_http_port()`.
+- **`include/port_probe.hpp`, `src/port_probe.cpp`** — Low-level dual-stack IPv4/IPv6 TCP connect, shared raw IPv4 SYN session (with `poll()`, `EINTR`/`EAGAIN` handling, explicit wire parsing without struct casts, and single-warning `EPERM`/`EACCES` fallback to TCP connect), UDP protocol-aware probes (`53`, `123`, `161`, `1900`, `11211`, etc.) on non-blocking sockets with `port_udp_send_until()` (one deadline for the send, its `EAGAIN`/`EINTR` retries and the reply), `calibrate_port_target()`, and cooperative cancellation checks.
+- **`include/port_enrich.hpp`, `src/port_enrich.cpp`** — Phase 2 TCP enrichment: unified `port_probe_tls_http()` (same-origin/same-port redirect guard), standalone `port_inspect_tls()` (OpenSSL 1.1.1 / 3.x / 4.x RAII wrappers, RFC 6066 SNI excluding IP literals, X.509 limits and escaping), HTTP/1.1 with `[ipv6]` `Host:` formatting, regex-free `port_extract_version()`, and protocol wire probes for SSH, FTP, SMTP/SMTPS (`465`), MySQL/MariaDB, PostgreSQL, Redis (`PING`+`INFO`), and MongoDB (`OP_MSG`/`OP_REPLY`).
+- **`include/port_vuln.hpp`, `src/port_vuln.cpp`** — Regex-free version/CVE matching (`check_port_vulns`, `check_udp_port_vulns`, `dedupe_port_vulns`), port exposure heuristics, TLS/HTTP security header checks, and unified `port_presets` HTTP/TLS classification.
+- **`include/port_scan_engine.hpp`, `src/port_scan.cpp`** — Orchestration (`PortScanEngine` and `port_scan()`): bounds-checked port selection and exclusion, timing profile assembly (`-T0`..`-T5`), per-scan cancellable `RateLimiter` (`include/security.hpp`), bounded `ThreadPool` worker queues, atomic-index Phase 1/Phase 2 work distribution, linear `O(N log N)` result publication under `g_result_mtx`, UDP `open|filtered` reporting, and sanitized terminal output.
+
+## Key Hardening Milestones (Audit Items 1–24)
+
+- **Probes, Cancellation & Privileges (Items 1–8, 17, 19–21):**
+  - Shared single raw SYN session per scan with RAII FD cleanup, one-time fallback warning on `EPERM`/`EACCES`, and error reporting on `EMFILE`/`ENFILE`.
+  - Cooperative `CancellationToken` propagation across calibration, TCP/UDP/SYN probes, TLS/HTTP enrichment, `RateLimiter`, `os_detect`, and `ip_intel` (closes legacy BUG-07).
+  - Strict same-host/same-port TLS HTTP redirect validation (closes legacy BUG-06).
+  - Timing assembly preserves `-T0`/`-T1` quiet profiles across all range sizes; `RLIMIT_NOFILE` clamping runs after overrides; `ports_per_sec` reflects actual `scanned_count`; `SCAN STATS` and `LOG_INFO("port_scan", ...)` run even when zero ports are open.
+- **DNS, Enrichment, Security Hints & Recon (Items 9–15):**
+  - Dual-stack `resolve_for_scan()` (`--ipv4` / `--ipv6` / `Auto`) and non-blocking `c-ares` IPv4/IPv6 PTR resolution.
+  - Safe `unsigned char` character classification, regex-free parsers (zero `std::regex` in `include/` and `src/`), and full OpenSSL 3/4 compatibility without deprecated APIs.
+  - `--recon` preserves domain SNI/`Host`, upserts `(port, protocol)` entries without duplicates, and preserves stronger `os_detect` verdicts.
+- **Logging, Reporting, Concurrency & Hygiene (Items 16, 18, 22–24):**
+  - Thread-safe `Logger` (`localtime_r`, RFC 8259 JSONL escaping, partial/EINTR/EAGAIN write handling, runtime write-failure diagnostics to stderr and report `warnings`).
+  - Schema `3.0` reports (`json`, `csv`, `txt`) with backward-compatible deserialization of schema `2.0`/`3.0`, omission of irrelevant `subdomain_*` blocks on non-subdomain reports, and `Open|filtered` / `open|filtered` wording for UDP in text/console output.
+  - Per-scan `RateLimiter`, worker-bounded Phase 1/Phase 2 pools (avoiding 65,535 queued futures), RAII file descriptors, explicit worker exception reporting in `os_detect`, and UTF-8-aware ANSI/control sanitization.
+  - Strict `-Wall -Wextra -Wconversion -Wsign-conversion` builds warning-free under both GCC and Clang; dead code (`PortScanEngine::probe_udp_smart`, `export_json`, `ScanMode`) removed; `terminal::interactive()` decoupled from `terminal::color_enabled()` so `--no-color`/`NO_COLOR` keep live TTY progress while stripping SGR color sequences.
+- **Bounded Blocking I/O (Remediation C8):**
+  - UDP probes send on non-blocking sockets through `port_udp_send_until()`: the send, its `EAGAIN`/`EINTR` retries and the reply share the probe deadline, cancellation is checked at least every 25 ms, and a datagram not sent by the deadline is a probe error (`ETIMEDOUT`), not `open|filtered`.
+  - The system resolver fallback (`getaddrinfo()` and NSS) runs on at most `kMaxSlots = 4` reusable worker slots (`NssLimiter` in `src/dns_engine.cpp`). The caller waits at most 2,000 ms and checks `g_cancel_token` and its `ScopedCancelToken` at least every 25 ms. A completed lookup is joined before the call returns. A timed-out or cancelled lookup is abandoned, and its worker is joined and its slot reused by a later lookup once `getaddrinfo()` returns. With four lookups stuck, further fallbacks fail at once without new threads. A failed worker start frees its slot, and the `addrinfo` list is always released with `freeaddrinfo()`.
+  - `resolve()` / `resolve_for_scan()` start no DNS query once the run is cancelled, `port_scan()` reports a cancellation during resolution or PTR/SNI preparation as an interrupted scan before `PHASE 0` or `PHASE 1`, and the CLI keeps status `cancelled` and exit `130` without a `cannot resolve target` error.
+  - Residual limit: a lookup blocked in the kernel or in a third-party NSS module cannot be interrupted. It holds one slot until it returns, and at CLI exit `exit_group()` ends its thread. Live hung-NSS behavior remains `DV-11` (below).
+
+## Local Verification (Loopback & Fixtures Only)
+
+All automated tests run strictly against loopback (`127.0.0.1` / `::1`), RFC 5737 / RFC 3849 documentation ranges, or local in-process fixtures — never against third-party internet hosts.
+
+### Standard Build and CTest
+
+Run these commands from the repository root on Linux with a C++17 compiler, CMake/CTest 3.20 or newer and Python 3 for the Python and CLI integration tests. Install the [application build dependencies](../README.md#build-locally) before configuring with the application enabled. CMake fetches the pinned c-ares sources and uses installed curl and nlohmann/json when available. The application integration tests use loopback and local fixtures. The test runner needs access to loopback sockets, `/proc`, and POSIX PTYs.
+
+Check available memory and swap before each build or test run. Start with at least 4 GiB of available memory, run one operation at a time, and monitor memory and swap while it runs.
 
 ```bash
-cd build && cmake -B . -G Ninja && cmake --build . -j$(nproc)
+export CMAKE_BUILD_PARALLEL_LEVEL=1 CTEST_PARALLEL_LEVEL=1
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+cmake --build build --parallel 1
+ctest --test-dir build -N
+ctest --test-dir build -j1 --output-on-failure
 ```
 
-Smoke checks that matter:
+Key Port Scan and infrastructure CTest targets:
 
-- **T2, ports 1–65535 on LAN** — finishes in minutes, not hours; pool should stay ≥150 on large range.
-- **T0/T1, &gt;100 ports** — pool floor 20, no hang.
-- **T3/T4/T5** on top-100, top-1000, single port — spot-check no regression vs old behavior on small scans.
-- **Open 3389** — RDP exposure hint without banner.
-- **Open 9200** — CRIT Elasticsearch exposure even with no banner.
-- **Open 6379 without auth** — Redis hint after PING probe.
-- **PHP 8.2 in X-Powered-By** — no EOL hint.
-- **Apache 2.4.49 on port 8000** — CVE-2021-41773.
-- **SSH banner with OpenSSH version** — CVE hints match full banner text.
-- **`scanme.nmap.org` or similar** — `-T2` more reliable than `-T4` on SYN-heavy paths; connect recheck should recover some SYN false filtered.
-- **IPv6 host with `--ipv6`** — connect scan message, ports still discovered.
-- **`--ipv4` on dual-stack name** — A record only.
+- `port_flag_behavior` (`port_flags_tests`) — timing profiles, overrides, exclusions, `RateLimiter`, cancellation (including cancellation during target resolution and PTR lookup before `PHASE 0`/`PHASE 1`), 65,535-port worker-bounded load/FD/RSS checks, presets (`TOP100` ⊂ `TOP1000`), UDP `open|filtered`, sanitization.
+- `port_probe` (`port_probe_tests`) — TCP connect, raw SYN wire parsing, IPv4/IPv6 UDP probes (including the shared send/reply deadline with injected `EAGAIN`), calibration, `EMFILE` handling, cancellation.
+- `dns_engine` (`dns_engine_tests`, application builds) — loopback DNS fixtures plus offline system resolver regressions with an injected blocking `getaddrinfo()`: the 2,000 ms budget, cancellation through `g_cancel_token` and `ScopedCancelToken`, the four-slot bound with fail-fast refusal, slot reuse after release, worker start failure and an eight-thread stress run.
+- `port_enrich` (`port_enrich_tests`) — TLS/X.509, SNI, redirects, HTTP/1.1, SSH/FTP/SMTP/MySQL/PostgreSQL/Redis/MongoDB wire parsers, IPv6 TLS summary.
+- `port_vuln` (`port_vuln_tests`) — CVE/version boundaries, exposure hints, unified `HTTP_PORTS` (including port `8000`), 24-thread concurrency.
+- `os_detect_safety` (`os_detect_tests`) — OS fingerprinting, cancellation, worker exception diagnostics and partial verdicts.
+- `logger_safety` (`logger_tests`) — JSONL escaping, write-error diagnostics (`RLIMIT_FSIZE`), FD hygiene, 16-thread stress.
+- `report_output` (`output_tests`) — JSON/CSV/TXT serialization, schema 2.0/3.0 compatibility, conditional `subdomain_*` fields, UDP `Open|filtered`, atomic writes.
+- `terminal_output` (`terminal_tests`) — pipe and POSIX PTY matrix for `tty` vs `color`, `--no-color`, `NO_COLOR`, `TERM=dumb`, concurrent writes.
+- `thread_pool` (`thread_pool_tests`) — task completion, exception propagation and destruction of task captures.
+- `thread_pool_resource` (`thread_pool_tests --resource-failure`) — starts a small control pool under a child-only address-space limit and requires the expected thread-creation error for a subsequent larger pool. A missing positive control, setup error, unexpected exception, signal or timeout fails this test.
+- `thread_pool_partial_creation` (`thread_pool_partial_tests`) — in a separate executable, observes one successful `pthread_create`, injects `EAGAIN` on the second attempt, and requires a successful `pthread_join` of the same worker before the exception reaches the caller.
+- `loopback_smoke` (`tests/loopback_smoke.py`) — end-to-end CLI loopback TCP/UDP/IPv6/HTTP/TLS/`--recon`/`--ip-intel`/`SIGINT`/PTY `--no-color` checks.
 
-Install path still applies caps after build:
+### Offline Core-Only Build (`DARK_NEXUS_BUILD_APP=OFF`)
 
 ```bash
-curl -sL https://raw.githubusercontent.com/fkmrshl/dark-nexus/main/install.sh | sudo bash
+cmake -S . -B build-core -DDARK_NEXUS_BUILD_APP=OFF -DBUILD_TESTING=ON
+cmake --build build-core --parallel 1
+ctest --test-dir build-core -N
+ctest --test-dir build-core -j1 --output-on-failure
 ```
 
----
+### Clang Build and Optional Offline Dependency Reuse
 
-## Known limitations (deferred)
+```bash
+cmake -S . -B build-clang -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+  -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+cmake --build build-clang --parallel 1
+ctest --test-dir build-clang -j1 --output-on-failure
+```
 
-Not fixed in this pass; fine to tackle later:
+For an offline application build with system curl and nlohmann/json development packages, add `-DFETCHCONTENT_SOURCE_DIR_C-ARES=/path/to/cares-1_28_1` to the configure command. Supply the pinned source tree locally. A prior build's `build/_deps/c-ares-src` is one possible source.
 
-- **BUG-06:** TLS HTTP redirect to another host still connects to the original scan IP.
-- **BUG-07:** `PortScanEngine` uses `token_` but much of the code still checks `g_cancel_token`.
-- UDP dual timeout, global `port_rl` interaction, `getnameinfo` blocking in `net_scan`, SYN-only calibration on mixed stacks.
-- Redis RESP may fail `banner_usable()` for odd binary-ish replies — exposure hint on open 6379 still applies.
-- Aggressive `-T4`/`-T5` + SYN against filtered targets can still show mostly filtered; use `-T2` for accuracy.
-- STARTTLS probes for 993/995/465 not implemented.
-- OpenSSH CVE-2023-51385 extension was discussed but not added.
+### Sanitizers
 
----
+The following builds check the ordinary ThreadPool scenario in isolation. Run them sequentially. Configure with `DARK_NEXUS_BUILD_APP=ON` and build additional targets for application coverage.
 
-## Implementation checklist
+```bash
+cmake -S . -B build-asan -DDARK_NEXUS_BUILD_APP=OFF -DBUILD_TESTING=ON \
+  -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ \
+  '-DCMAKE_CXX_FLAGS=-g -fsanitize=address,undefined,float-cast-overflow -fno-omit-frame-pointer'
+cmake --build build-asan --parallel 1 --target thread_pool_tests
+ctest --test-dir build-asan -N -R '^thread_pool'
+ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
+  ctest --test-dir build-asan -j1 --output-on-failure -R '^thread_pool$'
 
-- [x] Reorder `port_scan()` config (early/late timing, pool ceiling 600)
-- [x] `check_port_exposure_hints()` + call first in `check_vulns()`
-- [x] `probe_redis_ping` / `probe_mongo_ping` in Phase 2
-- [x] PHP EOL fix (8.0 only, not all of 8.x)
-- [x] `HTTP_PORTS.count(port)` for web CVE checks
-- [x] Elasticsearch / MongoDB / Memcached banner checks
-- [x] TLS+HTTP unified probe, SNI from target, TCP wait before SSL
-- [x] Protocol banner probes (SSH, FTP, SMTP, MySQL, Postgres)
-- [x] `banner_usable()` filter
-- [x] IPv6 + `--ipv4` / `--ipv6` + dual-stack sockets
-- [x] SYN source port + connect recheck on timeout
-- [x] T4/T5 RTT-based connect floors
-- [x] Per-port hints, STACK DISCLOSURES, version/banner truncation
-- [ ] Full manual validation on your targets (runtime)
+cmake -S . -B build-tsan -DDARK_NEXUS_BUILD_APP=OFF -DBUILD_TESTING=ON \
+  -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+  '-DCMAKE_CXX_FLAGS=-g -fsanitize=thread -fno-omit-frame-pointer'
+cmake --build build-tsan --parallel 1 --target thread_pool_tests
+ctest --test-dir build-tsan -N -R '^thread_pool'
+TSAN_OPTIONS=halt_on_error=1 ctest --test-dir build-tsan -j1 --output-on-failure -R '^thread_pool$'
+```
 
----
+CTest keeps `thread_pool` in every test profile. Only unsanitized builds register `thread_pool_resource` and compile its child-only `RLIMIT_AS` path. Other builds reject a direct `--resource-failure` request before forking. Any `-fsanitize=...` in the C++ or executable linker flags (including configuration-specific flags) disables this path, even if a later flag disables instrumentation.
 
-*Document version 2.0 — 2026-06-06*
+With `DARK_NEXUS_TEST_MEMORY_RUNTIME=OFF` (the default), ordinary builds and standalone UBSan detected through the flags above keep `thread_pool_partial_creation`. Address-, hardware-address-, leak-, memory- and thread-sanitized profiles omit this fixture because its executable-level pthread interception can override sanitizer runtime interceptors.
+
+Set `-DDARK_NEXUS_TEST_MEMORY_RUNTIME=ON` for any sanitizer supplied outside the inspected flags, including UBSan hidden by a compiler wrapper. This option does not enable instrumentation. It defines `DARK_NEXUS_TEST_HAS_MEMORY_RUNTIME` for the affected tests in every configuration. CTest keeps `thread_pool`, omits both `thread_pool_resource` and `thread_pool_partial_creation`, and the test executable rejects `--resource-failure` before forking. When application tests are enabled, `port_flag_behavior` also skips the 64 MiB RSS threshold while retaining the load, worker count and file descriptor checks.
+
+With the option off, `port_flag_behavior` enforces the 64 MiB RSS growth threshold in ordinary builds and skips it when a detected memory runtime changes RSS accounting.
+
+The system resolver fallback regressions in `dns_engine_tests` require `DARK_NEXUS_BUILD_APP=ON`. Run them under Clang ASan+UBSan (`ASAN_OPTIONS=detect_leaks=0:halt_on_error=1` where LeakSanitizer is blocked, `UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1`) and TSan (`TSAN_OPTIONS=halt_on_error=1`) in separate sequential builds, without `RLIMIT_AS`.
+
+Record **PASS** for completed checks meeting their criteria and **FAIL** for observed test failures. Record **BLOCKED** when an environment restriction prevents a run and **OPEN** for remaining validation. If the environment prevents LeakSanitizer from running, record LSan as BLOCKED. ASan and UBSan can then be run separately with `ASAN_OPTIONS=detect_leaks=0:halt_on_error=1`.
+
+## Remaining Lab / External Validation
+
+| Validation | Status and prerequisites |
+| --- | --- |
+| Raw sockets and packet capture | OPEN for live cases beyond the local fixtures. They require an authorized lab, raw-socket capability and independent captures. |
+| Multi-host routing and packet loss | OPEN. Controlled endpoints, routing and known packet counts are required. |
+| External DNS, WHOIS and DoH and real service daemons | OPEN for unverified configurations. Local fixture results cover the configured responses. |
+| Historical TSan report (`DV-22`) | OPEN. The cause of the historical report remains unresolved. |
+| Hung system NSS modules (`DV-11`) | OPEN. Local regressions inject a blocking `getaddrinfo()`. A live multi-interface stand with mDNS, systemd-resolved or mymachines NSS modules and a measured hung lookup is still required. |

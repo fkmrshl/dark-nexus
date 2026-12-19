@@ -4,8 +4,7 @@
 #include <vector>
 #include <set>
 #include "dark_nexus.hpp"
-
-struct ScanMode { enum Type { SYN, CONNECT, UDP, ALL } type; };
+#include "port_probe.hpp"
 
 struct PortScanConfig {
     std::string ip;
@@ -25,6 +24,8 @@ struct PortScanConfig {
     enum class TimingProfile { T0=0, T1=1, T2=2, T3=3, T4=4, T5=5 };
     TimingProfile timing = TimingProfile::T3;
     std::set<int> exclude_ports;
+    double rate_limit_rps = 0.0;
+    double rate_limit_burst = 0.0;
 };
 
 struct VulnHint {
@@ -64,8 +65,8 @@ struct TlsHttpResult {
 };
 
 struct PortResult {
-    int port;
-    int latency_ms;
+    int port = 0;
+    int latency_ms = 0;
     std::string service;
     std::string banner_raw;
     std::string version;
@@ -73,29 +74,34 @@ struct PortResult {
     std::vector<VulnHint> vulns;
     TLSInfo tls;
     HttpInfo http;
-    bool tls_port;
-    bool http_port;
+    bool tls_port = false;
+    bool http_port = false;
+    bool vulns_checked = false;
 };
 
 struct ScanResults {
     std::vector<PortResult> open_ports;
     std::vector<int> filtered_ports;
+    std::vector<int> error_ports;
+    std::vector<std::string> errors;
+    std::vector<std::string> warnings;
     std::string os_hint;
-    double total_time_s;
-    int ports_per_sec;
+    double total_time_s = 0.0;
+    int ports_per_sec = 0;
+    std::size_t scanned_count = 0;
 };
 
 class PortScanEngine {
 public:
     explicit PortScanEngine(PortScanConfig cfg, CancellationToken& token);
     ScanResults run();
-    void print_results(const ScanResults& r);
+    std::string publish_results(const ScanResults& r) const;
+    void print_results(const ScanResults& r, const std::string& effective_os) const;
 private:
     PortScanConfig cfg_;
     CancellationToken& token_;
-    std::pair<int,bool> probe_connect(int port);
-    std::pair<int,bool> probe_syn(int port);
-    bool               probe_udp_smart(int port);
+    PortProbeOutcome   probe_connect(int port);
+    PortProbeOutcome   probe_syn(int port);
     TLSInfo            inspect_tls(int port);
     TlsHttpResult      probe_tls_http(int port);
     HttpInfo           probe_http(int port);

@@ -1,6 +1,7 @@
 #include "../include/dns_engine.hpp"
 #include "../include/dark_nexus.hpp"
 #include "../include/security.hpp"
+#include "../include/port_probe.hpp"
 #include <ares.h>
 #include <curl/curl.h>
 #include <poll.h>
@@ -26,6 +27,15 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <cerrno>
+#include <array>
+#include <chrono>
+#include <condition_variable>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <system_error>
+#include <thread>
+#include <utility>
 
 #include "dns_response.hpp"
 
@@ -267,6 +277,145 @@ static void ares_cname_cb(void* arg, int status, int, unsigned char* abuf, int a
     ctx->pending->fetch_sub(1, std::memory_order_release);
 }
 
+static std::string normalize_valid_ptr_target(const std::string& raw) {
+    if (raw.empty() || raw.find('\0') != std::string::npos) return {};
+    const std::string key = dns_name_key(raw);
+    if (!InputGuard::is_valid_dns_hostname(key, false) || !dns_response::valid_name(key)) {
+        return {};
+    }
+    return key;
+}
+
+static bool is_ipv4_mapped_v6(const in6_addr& v6, in_addr& mapped_v4_out) {
+    uint8_t bytes[16]{};
+    std::memcpy(bytes, &v6, sizeof(bytes));
+    for (size_t i = 0U; i < 10U; ++i) {
+        if (bytes[i] != 0U) return false;
+    }
+    if (bytes[10U] != 0xffU || bytes[11U] != 0xffU) return false;
+    std::memcpy(&mapped_v4_out, bytes + 12U, sizeof(in_addr));
+    return true;
+}
+
+static std::string build_ipv4_ptr_qname(const in_addr& v4) {
+    uint8_t b[4]{};
+    std::memcpy(b, &v4, sizeof(b));
+    return std::to_string(b[3]) + "." + std::to_string(b[2]) + "." +
+           std::to_string(b[1]) + "." + std::to_string(b[0]) + ".in-addr.arpa";
+}
+
+static std::string build_ipv6_ptr_qname(const in6_addr& v6) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    uint8_t bytes[16]{};
+    std::memcpy(bytes, &v6, sizeof(bytes));
+    std::string out;
+    out.reserve(72U);
+    for (size_t idx = 16U; idx > 0U; --idx) {
+        const uint8_t byte = bytes[idx - 1U];
+        out.push_back(kHex[byte & 0x0fU]);
+        out.push_back('.');
+        out.push_back(kHex[(byte >> 4U) & 0x0fU]);
+        out.push_back('.');
+    }
+    out.append("ip6.arpa");
+    return out;
+}
+
+struct PtrCtx {
+    std::string*      out;
+    int*              status_out;
+    std::atomic<int>* pending;
+    const std::string* qname;
+};
+
+static std::string parse_first_ptr_reply(const unsigned char* abuf, int alen, const std::string& qname) {
+    if (!abuf || alen <= 0) return {};
+
+    ares_dns_record_t* raw_record = nullptr;
+    if (ares_dns_parse(abuf, static_cast<std::size_t>(alen), 0, &raw_record) != ARES_SUCCESS || !raw_record) {
+        if (raw_record) ares_dns_record_destroy(raw_record);
+        return {};
+    }
+    std::unique_ptr<ares_dns_record_t, decltype(&ares_dns_record_destroy)>
+        record(raw_record, ares_dns_record_destroy);
+
+    const auto flags = ares_dns_record_get_flags(record.get());
+    const char* question = nullptr;
+    ares_dns_rec_type_t question_type{};
+    ares_dns_class_t question_class{};
+    if (!(flags & ARES_FLAG_QR) || (flags & ARES_FLAG_TC) ||
+        ares_dns_record_get_opcode(record.get()) != ARES_OPCODE_QUERY ||
+        ares_dns_record_get_rcode(record.get()) != ARES_RCODE_NOERROR ||
+        ares_dns_record_query_cnt(record.get()) != 1 ||
+        ares_dns_record_query_get(record.get(), 0, &question, &question_type, &question_class) != ARES_SUCCESS ||
+        !question || dns_name_key(question) != dns_name_key(qname) ||
+        question_type != ARES_REC_TYPE_PTR || question_class != ARES_CLASS_IN) {
+        return {};
+    }
+
+    const std::size_t answer_count = ares_dns_record_rr_cnt(record.get(), ARES_SECTION_ANSWER);
+    if (answer_count > 4096U) return {};
+
+    std::map<std::string, std::string> aliases;
+    for (std::size_t i = 0U; i < answer_count; ++i) {
+        const ares_dns_rr_t* rr = ares_dns_record_rr_get_const(record.get(), ARES_SECTION_ANSWER, i);
+        if (!rr || ares_dns_rr_get_type(rr) != ARES_REC_TYPE_CNAME) continue;
+        const char* owner = ares_dns_rr_get_name(rr);
+        const char* target = ares_dns_rr_get_str(rr, ARES_RR_CNAME_CNAME);
+        if (ares_dns_rr_get_class(rr) != ARES_CLASS_IN || !owner || !target || !*owner || !*target) {
+            return {};
+        }
+        const std::string key = dns_name_key(owner);
+        const std::string value = dns_name_key(target);
+        const auto prev = aliases.find(key);
+        if (prev != aliases.end() && prev->second != value) return {};
+        aliases[key] = value;
+    }
+
+    std::set<std::string> reachable;
+    std::string cursor = dns_name_key(qname);
+    for (std::size_t hops = 0U;; ++hops) {
+        if (!reachable.insert(cursor).second) return {};
+        const auto alias = aliases.find(cursor);
+        if (alias == aliases.end()) break;
+        if (hops >= 16U) return {};
+        cursor = alias->second;
+    }
+
+    std::string first_ptr;
+    for (std::size_t i = 0U; i < answer_count; ++i) {
+        const ares_dns_rr_t* rr = ares_dns_record_rr_get_const(record.get(), ARES_SECTION_ANSWER, i);
+        if (!rr) return {};
+        const auto rtype = ares_dns_rr_get_type(rr);
+        if (rtype != ARES_REC_TYPE_PTR && rtype != ARES_REC_TYPE_CNAME) continue;
+        const char* owner = ares_dns_rr_get_name(rr);
+        if (!owner || ares_dns_rr_get_class(rr) != ARES_CLASS_IN) return {};
+        const std::string owner_key = dns_name_key(owner);
+        if (!reachable.count(owner_key)) return {};
+        if (rtype == ARES_REC_TYPE_CNAME) continue;
+        if (aliases.count(owner_key)) return {};
+
+        const char* dname = ares_dns_rr_get_str(rr, ARES_RR_PTR_DNAME);
+        if (!dname) return {};
+        std::string normalized = normalize_valid_ptr_target(dname);
+        if (normalized.empty()) return {};
+        if (first_ptr.empty()) first_ptr = std::move(normalized);
+    }
+    return first_ptr;
+}
+
+static void ares_ptr_cb(void* arg, int status, int, unsigned char* abuf, int alen) noexcept {
+    std::unique_ptr<PtrCtx> ctx(static_cast<PtrCtx*>(arg));
+    try {
+        *ctx->status_out = status;
+        if (status == ARES_SUCCESS && abuf && alen > 0) {
+            std::string ptr = parse_first_ptr_reply(abuf, alen, *ctx->qname);
+            if (!ptr.empty()) *ctx->out = std::move(ptr);
+        }
+    } catch (...) {}
+    ctx->pending->fetch_sub(1, std::memory_order_release);
+}
+
 static void poll_loop_step(ares_channel ch) {
     ares_socket_t socks[ARES_GETSOCK_MAXNUM]{};
 #pragma GCC diagnostic push
@@ -284,9 +433,8 @@ static void poll_loop_step(ares_channel ch) {
     struct timeval* tvp = ares_timeout(ch, nullptr, &tvbuf);
     int tms = 5;
     if (tvp) {
-        tms = tvp->tv_sec * 1000 + tvp->tv_usec / 1000;
-        if (tms < 1)   { tms = 1; }
-        if (tms > 10)  { tms = 10; }
+        const long raw_ms = tvp->tv_sec * 1000L + tvp->tv_usec / 1000L;
+        tms = static_cast<int>(std::clamp(raw_ms, 1L, 10L));
     }
 
     int nfds = 0;
@@ -304,7 +452,7 @@ static void poll_loop_step(ares_channel ch) {
         ares_process_fd(ch, ARES_SOCKET_BAD, ARES_SOCKET_BAD);
         return;
     }
-    int poll_res = poll(pfds, nfds, tms);
+    int poll_res = poll(pfds, static_cast<nfds_t>(nfds), tms);
     if (poll_res == 0) {
         ares_process_fd(ch, ARES_SOCKET_BAD, ARES_SOCKET_BAD);
         return;
@@ -374,7 +522,7 @@ static void health_poll_loop_step(ares_channel ch,
         ares_process_fd(ch, ARES_SOCKET_BAD, ARES_SOCKET_BAD);
         return;
     }
-    int poll_res = poll(pfds, nfds, tms);
+    int poll_res = poll(pfds, static_cast<nfds_t>(nfds), tms);
     if (poll_res == 0) {
         ares_process_fd(ch, ARES_SOCKET_BAD, ARES_SOCKET_BAD);
         return;
@@ -706,7 +854,7 @@ const std::vector<std::string>& DnsEngine::default_resolver_pool() const {
         struct io_uring_sqe* sqe = io_uring_get_sqe(ring);
         if (!sqe) { break; }
         io_uring_prep_poll_add(sqe, poll_fds[i], poll_masks[i]);
-        io_uring_sqe_set_data64(sqe, (uint64_t)i);
+        io_uring_sqe_set_data64(sqe, static_cast<__u64>(i));
     }
     io_uring_submit(ring);
 
@@ -714,9 +862,8 @@ const std::vector<std::string>& DnsEngine::default_resolver_pool() const {
     struct timeval* tvp = ares_timeout(ch, nullptr, &tvbuf);
     int tms = 5;
     if (tvp) {
-        tms = tvp->tv_sec * 1000 + tvp->tv_usec / 1000;
-        if (tms < 1) { tms = 1; }
-        if (tms > 10)  { tms = 10; }
+        const long raw_ms = tvp->tv_sec * 1000L + tvp->tv_usec / 1000L;
+        tms = static_cast<int>(std::clamp(raw_ms, 1L, 10L));
     }
 
     struct io_uring_cqe* cqe = nullptr;
@@ -746,7 +893,7 @@ DnsEngine& DnsEngine::get() {
 DnsEngine::DnsEngine() {
     static const AresLibrary library;
     io_uring_ok_ = detect_io_uring();
-    for (int i = 0; i < N_SHARDS; i++) {
+    for (size_t i = 0; i < static_cast<size_t>(N_SHARDS); i++) {
         shards_[i] = std::make_unique<CacheShard>();
     }
 }
@@ -816,7 +963,7 @@ void DnsEngine::cache_put(const std::string& host, const std::vector<std::string
 
 size_t DnsEngine::cache_size() const {
     size_t total = 0;
-    for (int i = 0; i < N_SHARDS; ++i) {
+    for (size_t i = 0; i < static_cast<size_t>(N_SHARDS); ++i) {
         std::lock_guard<std::mutex> lk(shards_[i]->mtx);
         total += shards_[i]->map.size();
     }
@@ -841,6 +988,11 @@ std::vector<std::string> DnsEngine::active_resolvers() const {
     return default_resolver_pool();
 }
 
+bool DnsEngine::has_custom_resolvers() const {
+    std::lock_guard<std::mutex> lk(custom_resolvers_mtx_);
+    return !custom_resolvers_.empty();
+}
+
 bool DnsEngine::using_system_resolvers() const {
     {
         std::lock_guard<std::mutex> lk(custom_resolvers_mtx_);
@@ -850,7 +1002,7 @@ bool DnsEngine::using_system_resolvers() const {
 }
 
 void DnsEngine::clear_cache() {
-    for (int i = 0; i < N_SHARDS; i++) {
+    for (size_t i = 0; i < static_cast<size_t>(N_SHARDS); i++) {
         std::lock_guard<std::mutex> lk(shards_[i]->mtx);
         shards_[i]->map.clear();
     }
@@ -1086,7 +1238,7 @@ DnsEngine::resolve_batch_checked_impl(const std::vector<std::string>& hosts, int
         } catch (...) { worker_failure = true; }
     };
     std::vector<std::thread> threads;
-    threads.reserve(channels);
+    if (channels > 0) threads.reserve(static_cast<size_t>(channels));
     if (!g_cancel_token.cancelled && !worker_failure) {
         try {
             for (int i = 0; i < channels; ++i) threads.emplace_back(worker, i);
@@ -1220,11 +1372,12 @@ doh_batch(const std::vector<std::string>& hosts, int max_slots)
         while (!failed) {
             if (g_cancel_token.cancelled) { break; }
             int idx = next.fetch_add(1, std::memory_order_relaxed);
-            if (idx >= total) { break; }
-            auto ips = doh_resolve_single(hosts[idx]);
+            if (idx < 0 || idx >= total) { break; }
+            const size_t uidx = static_cast<size_t>(idx);
+            auto ips = doh_resolve_single(hosts[uidx]);
             if (!ips.empty()) {
                 std::lock_guard<std::mutex> lk(out_mtx);
-                out[hosts[idx]] = std::move(ips);
+                out[hosts[uidx]] = std::move(ips);
             }
         }
         } catch (...) { failed = true; }
@@ -1232,7 +1385,7 @@ doh_batch(const std::vector<std::string>& hosts, int max_slots)
 
     int nw = std::min(max_slots, std::min(total, 64));
     std::vector<std::thread> threads;
-    threads.reserve(nw);
+    if (nw > 0) threads.reserve(static_cast<size_t>(nw));
     try {
         for (int i = 0; i < nw; i++) { threads.emplace_back(worker); }
     } catch (...) { failed = true; }
@@ -1241,45 +1394,636 @@ doh_batch(const std::vector<std::string>& hosts, int max_slots)
     return out;
 }
 
+static std::vector<std::string> filter_family_ips(const std::vector<std::string>& raw, bool want_v6) {
+    std::vector<std::string> out;
+    std::unordered_set<std::string> seen;
+    out.reserve(raw.size());
+    for (const auto& ip : raw) {
+        const bool ok = want_v6 ? InputGuard::is_valid_ipv6(ip) : InputGuard::is_valid_ipv4(ip);
+        if (ok && seen.insert(ip).second) {
+            out.push_back(ip);
+        }
+    }
+    return out;
+}
+
+static bool is_localhost_domain(const std::string& host) {
+    const std::string key = dns_name_key(host);
+    if (key == "localhost") return true;
+    constexpr const char* kSuffix = ".localhost";
+    constexpr size_t kSuffixLen = 10;
+    return key.size() > kSuffixLen &&
+           key.compare(key.size() - kSuffixLen, kSuffixLen, kSuffix) == 0;
+}
+
+static std::vector<std::string> lookup_hosts_file(const std::string& host,
+                                                  int af,
+                                                  const std::string& path = "/etc/hosts") {
+    if (host.empty() || host.find('\0') != std::string::npos) return {};
+    if (af != AF_INET && af != AF_INET6) return {};
+    const std::string target_key = dns_name_key(host);
+    if (target_key.empty()) return {};
+
+    FdGuard file(open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC));
+    if (file.get() < 0) return {};
+    constexpr std::size_t maximum_bytes = 2 * 1024 * 1024;
+    struct stat metadata{};
+    if (fstat(file.get(), &metadata) != 0 || !S_ISREG(metadata.st_mode) ||
+        metadata.st_size < 0 || static_cast<std::uintmax_t>(metadata.st_size) > maximum_bytes) {
+        return {};
+    }
+    std::string content;
+    char buffer[4096];
+    while (!g_cancel_token.cancelled) {
+        const auto count = read(file.get(), buffer, sizeof(buffer));
+        if (count == 0) break;
+        if (count < 0) {
+            if (errno == EINTR) continue;
+            return {};
+        }
+        if (content.size() + static_cast<std::size_t>(count) > maximum_bytes) return {};
+        content.append(buffer, static_cast<std::size_t>(count));
+    }
+    if (g_cancel_token.cancelled) return {};
+
+    std::istringstream lines(content);
+    std::string line;
+    std::vector<std::string> results;
+    std::unordered_set<std::string> seen;
+    std::size_t line_number = 0;
+    while (std::getline(lines, line)) {
+        if (++line_number > 4096) break;
+        const auto comment = line.find('#');
+        if (comment != std::string::npos) line.resize(comment);
+        std::istringstream tokens(line);
+        std::string ip_token;
+        if (!(tokens >> ip_token)) continue;
+
+        bool matched = false;
+        std::string alias;
+        while (tokens >> alias) {
+            if (dns_name_key(alias) == target_key) {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) continue;
+
+        char formatted[INET6_ADDRSTRLEN]{};
+        if (af == AF_INET) {
+            in_addr v4{};
+            if (inet_pton(AF_INET, ip_token.c_str(), &v4) != 1 ||
+                !inet_ntop(AF_INET, &v4, formatted, sizeof(formatted))) {
+                continue;
+            }
+        } else {
+            in6_addr v6{};
+            if (inet_pton(AF_INET6, ip_token.c_str(), &v6) != 1 ||
+                IN6_IS_ADDR_LINKLOCAL(&v6) ||
+                !inet_ntop(AF_INET6, &v6, formatted, sizeof(formatted))) {
+                continue;
+            }
+        }
+        std::string normalized(formatted);
+        if (seen.insert(normalized).second) {
+            results.push_back(std::move(normalized));
+        }
+    }
+    return results;
+}
+
+static std::vector<std::string> lookup_local_hosts(const std::string& host,
+                                                   int af,
+                                                   const std::string& path = "/etc/hosts") {
+    auto found = lookup_hosts_file(host, af, path);
+    if (!found.empty()) return found;
+    if (is_localhost_domain(host)) {
+        if (af == AF_INET) return {"127.0.0.1"};
+        if (af == AF_INET6) return {"::1"};
+    }
+    return {};
+}
+
+static std::string lookup_reverse_hosts_file(int af,
+                                             const void* addr_bytes,
+                                             const std::string& path = "/etc/hosts") {
+    if (!addr_bytes || (af != AF_INET && af != AF_INET6)) return {};
+    FdGuard file(open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC));
+    if (file.get() < 0) return {};
+    constexpr std::size_t maximum_bytes = 2U * 1024U * 1024U;
+    struct stat metadata{};
+    if (fstat(file.get(), &metadata) != 0 || !S_ISREG(metadata.st_mode) ||
+        metadata.st_size < 0 || static_cast<std::uintmax_t>(metadata.st_size) > maximum_bytes) {
+        return {};
+    }
+    std::string content;
+    char buffer[4096];
+    while (!g_cancel_token.cancelled) {
+        const auto count = read(file.get(), buffer, sizeof(buffer));
+        if (count == 0) break;
+        if (count < 0) {
+            if (errno == EINTR) continue;
+            return {};
+        }
+        if (content.size() + static_cast<std::size_t>(count) > maximum_bytes) return {};
+        content.append(buffer, static_cast<std::size_t>(count));
+    }
+    if (g_cancel_token.cancelled) return {};
+
+    std::istringstream lines(content);
+    std::string line;
+    std::size_t line_number = 0U;
+    while (std::getline(lines, line)) {
+        if (++line_number > 4096U) break;
+        const auto comment = line.find('#');
+        if (comment != std::string::npos) line.resize(comment);
+        std::istringstream tokens(line);
+        std::string ip_token;
+        if (!(tokens >> ip_token)) continue;
+
+        bool matched = false;
+        if (af == AF_INET) {
+            in_addr parsed{};
+            if (inet_pton(AF_INET, ip_token.c_str(), &parsed) == 1 &&
+                std::memcmp(&parsed, addr_bytes, sizeof(in_addr)) == 0) {
+                matched = true;
+            }
+        } else {
+            in6_addr parsed{};
+            if (inet_pton(AF_INET6, ip_token.c_str(), &parsed) == 1 &&
+                std::memcmp(&parsed, addr_bytes, sizeof(in6_addr)) == 0) {
+                matched = true;
+            }
+        }
+        if (!matched) continue;
+
+        std::string alias;
+        while (tokens >> alias) {
+            std::string normalized = normalize_valid_ptr_target(alias);
+            if (!normalized.empty()) return normalized;
+        }
+    }
+    return {};
+}
+
+static std::string lookup_reverse_local_hosts(int af,
+                                              const void* addr_bytes,
+                                              const std::string& path = "/etc/hosts") {
+    if (!addr_bytes || (af != AF_INET && af != AF_INET6)) return {};
+    std::string found = lookup_reverse_hosts_file(af, addr_bytes, path);
+    if (!found.empty()) return found;
+
+    if (af == AF_INET) {
+        uint8_t b[4]{};
+        std::memcpy(b, addr_bytes, sizeof(b));
+        if (b[0] == 127U) return "localhost";
+        return {};
+    }
+
+    in6_addr v6{};
+    std::memcpy(&v6, addr_bytes, sizeof(v6));
+    in_addr mapped_v4{};
+    if (is_ipv4_mapped_v6(v6, mapped_v4)) {
+        found = lookup_reverse_hosts_file(AF_INET, &mapped_v4, path);
+        if (!found.empty()) return found;
+        uint8_t b4[4]{};
+        std::memcpy(b4, &mapped_v4, sizeof(b4));
+        if (b4[0] == 127U) return "localhost";
+        return {};
+    }
+    if (IN6_IS_ADDR_LOOPBACK(&v6)) return "localhost";
+    return {};
+}
+
+// ---------------------------------------------------------------------------
+// Bounded system resolver (NSS) fallback.
+//
+// getaddrinfo() cannot be interrupted safely once it blocks in the kernel or in a
+// third-party NSS module (mDNS, systemd-resolved, LDAP, NIS). Each lookup therefore
+// runs on a worker thread taken from a fixed table of NssLimiter::kMaxSlots slots,
+// while the caller waits in <= 25 ms slices for completion, the 2000 ms budget or
+// cancellation (g_cancel_token or the calling thread's ScopedCancelToken):
+//  * completed: the caller joins the worker, so no thread outlives the call;
+//  * timeout or cancellation: the slot is marked abandoned and the caller returns {}
+//    at once; the worker frees its addrinfo list, drops its job and marks the slot
+//    finished; the next lookup joins that worker and recycles the slot;
+//  * every slot held by a stuck lookup: the lookup fails at once, no new thread.
+// The limiter is never destroyed, so exit() cannot run ~thread() on a joinable worker
+// (std::terminate) and a late worker never touches destroyed state. NssLimiter::mtx_
+// and NssLookupJob::mtx are never held together; getaddrinfo(), freeaddrinfo() and
+// join() run without either of them.
+// ---------------------------------------------------------------------------
+namespace {
+
+constexpr std::chrono::milliseconds kNssLookupBudget{2000};
+constexpr std::chrono::milliseconds kNssWaitSlice{25};
+
+// Test seam for the system resolver: empty functions select ::getaddrinfo and
+// ::freeaddrinfo. Production code never installs hooks.
+struct SystemResolveHooks {
+    std::function<int(const char*, const char*, const addrinfo*, addrinfo**)> getaddrinfo_fn;
+    std::function<void(addrinfo*)> freeaddrinfo_fn;
+    int timeout_ms_override = 0;                // > 0 replaces kNssLookupBudget
+    bool simulate_thread_start_failure = false; // worker start throws std::system_error
+};
+
+struct SystemResolveHookRegistry {
+    std::mutex mtx;
+    SystemResolveHooks hooks;
+};
+
+SystemResolveHookRegistry& system_resolve_hook_registry() {
+    static SystemResolveHookRegistry* const registry = new SystemResolveHookRegistry(); // never destroyed
+    return *registry;
+}
+
+SystemResolveHooks current_system_resolve_hooks() {
+    auto& registry = system_resolve_hook_registry();
+    std::lock_guard<std::mutex> lock(registry.mtx);
+    return registry.hooks;
+}
+
+class ScopedSystemResolveHooks {
+public:
+    explicit ScopedSystemResolveHooks(SystemResolveHooks hooks) {
+        auto& registry = system_resolve_hook_registry();
+        std::lock_guard<std::mutex> lock(registry.mtx);
+        previous_ = std::exchange(registry.hooks, std::move(hooks));
+    }
+    ~ScopedSystemResolveHooks() {
+        auto& registry = system_resolve_hook_registry();
+        std::lock_guard<std::mutex> lock(registry.mtx);
+        registry.hooks = std::move(previous_);
+    }
+    ScopedSystemResolveHooks(const ScopedSystemResolveHooks&) = delete;
+    ScopedSystemResolveHooks& operator=(const ScopedSystemResolveHooks&) = delete;
+
+private:
+    SystemResolveHooks previous_;
+};
+
+// Owns a getaddrinfo() result and releases it with the matching free function on
+// every path, including exceptions thrown while the addresses are copied.
+class AddrInfoList {
+public:
+    AddrInfoList(addrinfo* list, const SystemResolveHooks& ops) noexcept : list_(list), ops_(ops) {}
+    ~AddrInfoList() {
+        if (!list_) return;
+        if (ops_.freeaddrinfo_fn) ops_.freeaddrinfo_fn(list_);
+        else ::freeaddrinfo(list_);
+    }
+    AddrInfoList(const AddrInfoList&) = delete;
+    AddrInfoList& operator=(const AddrInfoList&) = delete;
+    const addrinfo* get() const noexcept { return list_; }
+
+private:
+    addrinfo* list_;
+    const SystemResolveHooks& ops_;
+};
+
+// Runs getaddrinfo() and keeps the unique addresses of family `af` (IPv6 link-local
+// excluded). Executes on an NSS worker thread without any lock held.
+std::vector<std::string> nss_lookup_addresses(const std::string& host, int af,
+                                              const SystemResolveHooks& ops) {
+    addrinfo hints{};
+    hints.ai_family = af;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = 0; // Deliberately omit AI_ADDRCONFIG so loopback/offline resolution works.
+    addrinfo* raw = nullptr;
+    const int rc = ops.getaddrinfo_fn ? ops.getaddrinfo_fn(host.c_str(), nullptr, &hints, &raw)
+                                      : ::getaddrinfo(host.c_str(), nullptr, &hints, &raw);
+    const AddrInfoList guard(raw, ops);
+    if (rc != 0 || !raw) return {};
+
+    std::vector<std::string> results;
+    std::unordered_set<std::string> seen;
+    for (const addrinfo* cur = guard.get(); cur != nullptr; cur = cur->ai_next) {
+        if (!cur->ai_addr || cur->ai_family != af) continue;
+        char formatted[INET6_ADDRSTRLEN]{};
+        if (af == AF_INET) {
+            if (cur->ai_addrlen < static_cast<socklen_t>(sizeof(sockaddr_in))) continue;
+            const auto* sa4 = reinterpret_cast<const sockaddr_in*>(cur->ai_addr);
+            if (!inet_ntop(AF_INET, &sa4->sin_addr, formatted, sizeof(formatted))) continue;
+        } else {
+            if (cur->ai_addrlen < static_cast<socklen_t>(sizeof(sockaddr_in6))) continue;
+            const auto* sa6 = reinterpret_cast<const sockaddr_in6*>(cur->ai_addr);
+            if (IN6_IS_ADDR_LINKLOCAL(&sa6->sin6_addr)) continue;
+            if (!inet_ntop(AF_INET6, &sa6->sin6_addr, formatted, sizeof(formatted))) continue;
+        }
+        std::string normalized(formatted);
+        if (seen.insert(normalized).second) {
+            results.push_back(std::move(normalized));
+        }
+    }
+    return results;
+}
+
+// One lookup shared by the waiting caller and its worker; whichever drops the last
+// reference frees it. Only `done` and `results` change after construction.
+struct NssLookupJob {
+    NssLookupJob(std::string host_in, int af_in, SystemResolveHooks ops_in)
+        : host(std::move(host_in)), af(af_in), ops(std::move(ops_in)) {}
+
+    const std::string host;
+    const int af;
+    const SystemResolveHooks ops;
+    std::mutex mtx;
+    std::condition_variable cv;
+    bool done = false;                // guarded by mtx
+    std::vector<std::string> results; // guarded by mtx
+};
+
+class NssLimiter {
+public:
+    static constexpr std::size_t kMaxSlots = 4;
+
+    static NssLimiter& get() {
+        static NssLimiter* const instance = new NssLimiter(); // immortal: never destroyed
+        return *instance;
+    }
+
+    std::vector<std::string> resolve(const std::string& host, int af, SystemResolveHooks ops);
+    bool wait_for_workers(std::chrono::milliseconds max_wait);
+    std::size_t count_slots(bool parked_only) const;
+
+    NssLimiter(const NssLimiter&) = delete;
+    NssLimiter& operator=(const NssLimiter&) = delete;
+
+private:
+    struct Slot {
+        std::thread worker;
+        bool in_use = false;    // owns a worker that is running or not yet joined
+        bool abandoned = false; // the caller gave up (timeout or cancellation)
+        bool finished = false;  // the worker published its result and dropped its job
+    };
+
+    NssLimiter() = default;
+
+    static void release(Slot& slot) noexcept {
+        slot.in_use = false;
+        slot.abandoned = false;
+        slot.finished = false;
+    }
+
+    void reap_finished();
+    void run_worker(std::shared_ptr<NssLookupJob> job, std::size_t index) noexcept;
+
+    mutable std::mutex mtx_; // guards slots_; never held together with NssLookupJob::mtx
+    std::condition_variable finished_cv_;
+    std::array<Slot, kMaxSlots> slots_{};
+};
+
+// Joins the workers of abandoned lookups that have finished and recycles their slots.
+// A worker taken out of its slot leaves the slot in use until it is joined, so no
+// other caller can reuse the slot or reap the same worker twice.
+void NssLimiter::reap_finished() {
+    std::array<std::thread, kMaxSlots> workers;
+    std::array<bool, kMaxSlots> reaped{};
+    bool any = false;
+    {
+        std::lock_guard<std::mutex> lock(mtx_);
+        for (std::size_t i = 0; i < kMaxSlots; ++i) {
+            Slot& slot = slots_[i];
+            if (slot.in_use && slot.abandoned && slot.finished && slot.worker.joinable()) {
+                workers[i] = std::move(slot.worker);
+                reaped[i] = true;
+                any = true;
+            }
+        }
+    }
+    if (!any) return;
+    for (std::size_t i = 0; i < kMaxSlots; ++i) {
+        if (reaped[i]) workers[i].join(); // outside mtx_: the worker has already left it
+    }
+    {
+        std::lock_guard<std::mutex> lock(mtx_);
+        for (std::size_t i = 0; i < kMaxSlots; ++i) {
+            if (reaped[i]) release(slots_[i]);
+        }
+    }
+    finished_cv_.notify_all();
+}
+
+void NssLimiter::run_worker(std::shared_ptr<NssLookupJob> job, std::size_t index) noexcept {
+    std::vector<std::string> results;
+    try {
+        results = nss_lookup_addresses(job->host, job->af, job->ops);
+    } catch (...) {
+        results.clear(); // a failed copy still released the addrinfo list (AddrInfoList)
+    }
+    {
+        std::lock_guard<std::mutex> lock(job->mtx);
+        job->results = std::move(results);
+        job->done = true;
+    }
+    job->cv.notify_all();
+    job.reset(); // frees the job (hooks included) if the caller has already gone
+    {
+        std::lock_guard<std::mutex> lock(mtx_);
+        slots_[index].finished = true;
+    }
+    finished_cv_.notify_all();
+}
+
+std::vector<std::string> NssLimiter::resolve(const std::string& host, int af, SystemResolveHooks ops) {
+    reap_finished();
+    const std::chrono::milliseconds budget = ops.timeout_ms_override > 0
+        ? std::chrono::milliseconds(ops.timeout_ms_override)
+        : kNssLookupBudget;
+    const bool fail_thread_start = ops.simulate_thread_start_failure;
+    auto job = std::make_shared<NssLookupJob>(host, af, std::move(ops));
+
+    std::size_t index = kMaxSlots;
+    {
+        std::lock_guard<std::mutex> lock(mtx_);
+        for (std::size_t i = 0; i < kMaxSlots; ++i) {
+            if (!slots_[i].in_use) {
+                index = i;
+                break;
+            }
+        }
+        // Every slot belongs to a lookup that is still stuck: refuse without a new thread.
+        if (index == kMaxSlots) return {};
+        Slot& slot = slots_[index];
+        slot.in_use = true;
+        try {
+            if (fail_thread_start) {
+                throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again),
+                                        "simulated NSS worker start failure");
+            }
+            slot.worker = std::thread(&NssLimiter::run_worker, this, job, index);
+        } catch (const std::system_error&) {
+            release(slot); // no worker exists, so the slot is free again at once
+            return {};
+        } catch (const std::bad_alloc&) {
+            release(slot);
+            return {};
+        }
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + budget;
+    bool completed = false;
+    std::vector<std::string> results;
+    {
+        std::unique_lock<std::mutex> lock(job->mtx);
+        for (;;) {
+            if (job->done) {
+                results = std::move(job->results);
+                completed = true;
+                break;
+            }
+            if (port_is_cancelled()) break; // g_cancel_token or this thread's ScopedCancelToken
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) break;
+            const std::chrono::steady_clock::duration remaining = deadline - now;
+            job->cv.wait_for(lock, std::min<std::chrono::steady_clock::duration>(remaining, kNssWaitSlice));
+        }
+    }
+
+    std::thread worker;
+    {
+        std::lock_guard<std::mutex> lock(mtx_);
+        Slot& slot = slots_[index];
+        if (completed || slot.finished) {
+            worker = std::move(slot.worker);
+        } else {
+            slot.abandoned = true; // the worker is reaped by a later call once it finishes
+        }
+    }
+    job.reset();
+    if (worker.joinable()) {
+        worker.join(); // outside mtx_; the worker only has to mark its slot finished
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            release(slots_[index]);
+        }
+        finished_cv_.notify_all();
+    }
+    if (!completed) return {};
+    return results;
+}
+
+// Waits until every slot is free, reaping workers as they finish. Test-only callers.
+bool NssLimiter::wait_for_workers(std::chrono::milliseconds max_wait) {
+    const auto deadline = std::chrono::steady_clock::now() + max_wait;
+    for (;;) {
+        reap_finished();
+        std::unique_lock<std::mutex> lock(mtx_);
+        bool busy = false;
+        for (const Slot& slot : slots_) busy = busy || slot.in_use;
+        if (!busy) return true;
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        finished_cv_.wait_for(lock, kNssWaitSlice);
+    }
+}
+
+std::size_t NssLimiter::count_slots(bool parked_only) const {
+    std::lock_guard<std::mutex> lock(mtx_);
+    std::size_t count = 0;
+    for (const Slot& slot : slots_) {
+        if (slot.in_use && (!parked_only || (slot.abandoned && slot.finished))) ++count;
+    }
+    return count;
+}
+
+} // namespace
+
+// Test-only views of the NSS limiter (tests include this translation unit).
+[[maybe_unused]] static bool wait_for_nss_workers_for_testing(
+        std::chrono::milliseconds max_wait = std::chrono::milliseconds(5000)) {
+    return NssLimiter::get().wait_for_workers(max_wait);
+}
+[[maybe_unused]] static std::size_t nss_inflight_count_for_testing() {
+    return NssLimiter::get().count_slots(false);
+}
+[[maybe_unused]] static std::size_t nss_parked_count_for_testing() {
+    return NssLimiter::get().count_slots(true);
+}
+
+static std::vector<std::string> system_resolve_addresses(const std::string& host, int af) {
+    if (port_is_cancelled() || host.empty() || host.find('\0') != std::string::npos) return {};
+    if (af != AF_INET && af != AF_INET6) return {};
+    return NssLimiter::get().resolve(host, af, current_system_resolve_hooks());
+}
+
 std::vector<std::string> DnsEngine::resolve(const std::string& host) {
+    if (g_cancel_token.cancelled || host.empty() || host.find('\0') != std::string::npos) return {};
     auto cached = cache_get(host);
     if (!cached.empty()) { return cached; }
 
-    auto res = run_ares_batch({host}, 4, 8);
-    auto& ips = res[host];
-    if (!ips.empty()) {
-        cache_put(host, ips);
-        return ips;
+    std::string query_host = host;
+    if (!query_host.empty() && query_host.back() == '.') query_host.pop_back();
+    if (query_host.empty() || query_host.back() == '.') return {};
+
+    const bool custom_pool = has_custom_resolvers();
+    if (!custom_pool) {
+        auto local = lookup_local_hosts(query_host, AF_INET);
+        if (!local.empty()) {
+            cache_put(host, local);
+            return local;
+        }
     }
 
-    auto doh = doh_resolve_single(host);
+    auto res = run_ares_batch({query_host}, 4, 8);
+    auto v4 = filter_family_ips(res[query_host], false);
+    if (!v4.empty()) {
+        cache_put(host, v4);
+        return v4;
+    }
+
+    if (g_cancel_token.cancelled || custom_pool) return {};
+
+    auto doh = filter_family_ips(doh_resolve_single(query_host), false);
     if (!doh.empty()) {
         cache_put(host, doh);
         return doh;
     }
 
-    auto sys = safe_exec({"getent","hosts",host}, 3);
+    if (g_cancel_token.cancelled) return {};
+
+    auto sys = system_resolve_addresses(query_host, AF_INET);
     if (!sys.empty()) {
-        std::istringstream ss(sys); std::string ip, nm;
-        ss >> ip;
-        if (!ip.empty()) {
-            cache_put(host, {ip});
-            return {ip};
-        }
+        cache_put(host, sys);
+        return sys;
     }
 
     return {};
 }
 
 std::vector<std::string> DnsEngine::resolve_aaaa(const std::string& host) {
-    if (g_cancel_token.cancelled) return {};
+    if (g_cancel_token.cancelled || host.empty() || host.find('\0') != std::string::npos) return {};
     const auto key = host + ":AAAA";
     const auto cached = cache_get(key);
     if (!cached.empty()) return cached;
-    auto result = resolve_batch_checked_impl({host}, 2, 5000, 500, nullptr, RESOLVERS_PER_CHANNEL);
-    auto addresses = std::move(result.at(host).ipv6);
-    if (!addresses.empty()) cache_put(key, addresses);
-    return addresses;
+
+    std::string query_host = host;
+    if (!query_host.empty() && query_host.back() == '.') query_host.pop_back();
+    if (query_host.empty() || query_host.back() == '.') return {};
+
+    const bool custom_pool = has_custom_resolvers();
+    if (!custom_pool) {
+        auto local = lookup_local_hosts(query_host, AF_INET6);
+        if (!local.empty()) {
+            cache_put(key, local);
+            return local;
+        }
+    }
+
+    auto result = resolve_batch_checked_impl({query_host}, 2, 5000, 500, nullptr, RESOLVERS_PER_CHANNEL);
+    auto addresses = filter_family_ips(result.at(query_host).ipv6, true);
+    if (!addresses.empty()) {
+        cache_put(key, addresses);
+        return addresses;
+    }
+
+    if (g_cancel_token.cancelled || custom_pool) return {};
+
+    auto sys = system_resolve_addresses(query_host, AF_INET6);
+    if (!sys.empty()) {
+        cache_put(key, sys);
+        return sys;
+    }
+    return {};
 }
 
 std::string DnsEngine::resolve_cname(const std::string& host) {
@@ -1299,7 +2043,7 @@ std::string DnsEngine::resolve_cname(const std::string& host) {
     const bool has_scoped_resolver = std::any_of(resolvers.begin(), resolvers.end(),
         [](const auto& resolver) { return resolver.find('%') != std::string::npos; });
     const int resolvers_per_request = has_scoped_resolver ? 1 : RESOLVERS_PER_CHANNEL;
-    const auto offset = resolver_rotation_.fetch_add(resolvers_per_request);
+    const auto offset = resolver_rotation_.fetch_add(static_cast<size_t>(resolvers_per_request));
     const auto servers = make_shard_csv(resolvers, offset, 0, resolvers_per_request);
     if (ares_set_servers_ports_csv(guard.channel, servers.c_str()) != ARES_SUCCESS) return "";
     auto* context = new CnameCtx{&cname, &pending, &host};
@@ -1318,22 +2062,109 @@ std::string DnsEngine::resolve_cname(const std::string& host) {
     return cname;
 }
 
-std::string DnsEngine::resolve_ptr(const std::string& ip) {
-    std::string key = ip + ":PTR";
-    auto cached = cache_get(key);
-    if (!cached.empty()) { return cached[0]; }
-
-    sockaddr_in sa{};
-    sa.sin_family = AF_INET;
-    if (inet_pton(AF_INET, ip.c_str(), &sa.sin_addr) != 1) { return ""; }
-    char host[NI_MAXHOST]{};
-    if (getnameinfo(reinterpret_cast<sockaddr*>(&sa), sizeof(sa),
-                    host, sizeof(host), nullptr, 0, 0) == 0) {
-        std::string result(host);
-        cache_put(key, {result});
-        return result;
+static std::string query_ares_ptr_once(const std::vector<std::string>& resolvers,
+                                       std::atomic<uint64_t>& rotation,
+                                       const std::string& qname,
+                                       std::chrono::steady_clock::time_point deadline,
+                                       bool& negative_completed_out) {
+    negative_completed_out = false;
+    if (resolvers.empty() || g_cancel_token.cancelled || std::chrono::steady_clock::now() >= deadline) {
+        return {};
     }
-    return "";
+    std::string ptr_out;
+    int status = ARES_ETIMEOUT;
+    std::atomic<int> pending{0};
+    AresChannelGuard guard;
+    ares_options options{};
+    options.timeout = 500;
+    options.tries = 1;
+    if (ares_init_options(&guard.channel, &options, ARES_OPT_TIMEOUTMS | ARES_OPT_TRIES) != ARES_SUCCESS) {
+        return {};
+    }
+    const bool has_scoped_resolver = std::any_of(resolvers.begin(), resolvers.end(),
+        [](const auto& resolver) { return resolver.find('%') != std::string::npos; });
+    const int resolvers_per_request = has_scoped_resolver ? 1 : RESOLVERS_PER_CHANNEL;
+    const auto offset = rotation.fetch_add(static_cast<uint64_t>(resolvers_per_request));
+    const auto servers = make_shard_csv(resolvers, offset, 0, resolvers_per_request);
+    if (ares_set_servers_ports_csv(guard.channel, servers.c_str()) != ARES_SUCCESS) return {};
+
+    auto* context = new PtrCtx{&ptr_out, &status, &pending, &qname};
+    pending.store(1, std::memory_order_release);
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+    ares_query(guard.channel, qname.c_str(), ns_c_in, ns_t_ptr, ares_ptr_cb, context);
+#pragma GCC diagnostic pop
+    while (pending.load(std::memory_order_acquire) && !g_cancel_token.cancelled &&
+           std::chrono::steady_clock::now() < deadline) {
+        poll_loop_step(guard.channel);
+    }
+    const bool completed = pending.load(std::memory_order_acquire) == 0;
+    ares_destroy(guard.channel);
+    guard.channel = nullptr;
+    if (!completed || g_cancel_token.cancelled) return {};
+    if (ptr_out.empty() && (status == ARES_SUCCESS || status == ARES_ENODATA || status == ARES_ENOTFOUND)) {
+        negative_completed_out = true;
+    }
+    return ptr_out;
+}
+
+std::string DnsEngine::resolve_ptr(const std::string& ip) {
+    if (g_cancel_token.cancelled || ip.empty() || ip.find('\0') != std::string::npos) return "";
+
+    int af = 0;
+    in_addr v4{};
+    in6_addr v6{};
+    char formatted[INET6_ADDRSTRLEN]{};
+    if (inet_pton(AF_INET, ip.c_str(), &v4) == 1 &&
+        inet_ntop(AF_INET, &v4, formatted, sizeof(formatted))) {
+        af = AF_INET;
+    } else if (inet_pton(AF_INET6, ip.c_str(), &v6) == 1 &&
+               inet_ntop(AF_INET6, &v6, formatted, sizeof(formatted))) {
+        af = AF_INET6;
+    } else {
+        return "";
+    }
+
+    const std::string key = std::string(formatted) + ":PTR";
+    auto cached = cache_get(key);
+    if (!cached.empty()) return cached.front();
+
+    const void* addr_bytes = (af == AF_INET)
+                                 ? static_cast<const void*>(&v4)
+                                 : static_cast<const void*>(&v6);
+    if (!has_custom_resolvers()) {
+        std::string local = lookup_reverse_local_hosts(af, addr_bytes);
+        if (!local.empty()) {
+            cache_put(key, {local});
+            return local;
+        }
+    }
+
+    std::vector<std::string> resolvers;
+    try {
+        resolvers = active_resolvers();
+    } catch (...) {
+        return "";
+    }
+    if (resolvers.empty() || g_cancel_token.cancelled) return "";
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    const std::string qname = (af == AF_INET) ? build_ipv4_ptr_qname(v4) : build_ipv6_ptr_qname(v6);
+    bool negative_completed = false;
+    std::string result = query_ares_ptr_once(resolvers, resolver_rotation_, qname, deadline, negative_completed);
+
+    if (result.empty() && af == AF_INET6 && negative_completed && !g_cancel_token.cancelled) {
+        in_addr mapped_v4{};
+        if (is_ipv4_mapped_v6(v6, mapped_v4)) {
+            bool ignored_neg = false;
+            const std::string mapped_qname = build_ipv4_ptr_qname(mapped_v4);
+            result = query_ares_ptr_once(resolvers, resolver_rotation_, mapped_qname, deadline, ignored_neg);
+        }
+    }
+
+    if (result.empty() || g_cancel_token.cancelled) return "";
+    cache_put(key, {result});
+    return result;
 }
 
 std::unordered_map<std::string, std::vector<std::string>>

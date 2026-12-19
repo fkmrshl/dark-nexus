@@ -1,10 +1,13 @@
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <vector>
 
 namespace port_presets {
 
-// Preserve the legacy preset names and port selections for compatibility.
+// Preserve the legacy preset names and port selections for compatibility,
+// keeping TOP100 strictly contained in TOP1000 and both lists sorted/unique.
 inline const std::vector<int> TOP1000 = {
     1,3,4,6,7,9,13,17,19,20,21,22,23,24,25,26,30,32,33,37,42,43,49,53,
     70,79,80,81,82,83,84,85,88,89,90,99,100,106,109,110,111,113,119,125,
@@ -20,17 +23,41 @@ inline const std::vector<int> TOP1000 = {
     1058,1059,1060,1061,1062,1063,1064,1065,1066,1067,1068,1069,1070,1071,
     1072,1073,1074,1075,1076,1077,1078,1079,1080,1110,1234,1433,1434,1521,
     1720,1723,1755,1900,2000,2001,2049,2121,2181,2375,2376,3000,3128,3306,
-    3389,3690,4444,4445,4899,5000,5432,5900,5901,6000,6001,6379,6443,7001,
-    7443,8000,8008,8080,8081,8443,8888,9000,9090,9200,9300,10000,11211,
-    27017,50070
+    3389,3690,4369,4444,4445,4899,5000,5001,5432,5671,5672,5900,5901,5985,
+    5986,6000,6001,6379,6443,7001,7443,8000,8008,8080,8081,8443,8888,9000,
+    9090,9200,9300,10000,11211,15672,27017,47001,49152,50070
 };
 
 inline const std::vector<int> TOP100 = {
-    21,22,23,25,53,80,110,111,135,139,143,443,445,
-    993,995,1723,3306,3389,5900,8080,8443,8888,
-    27017,6379,5432,2375,2376,6443,9200,9300,
-    11211,5672,5671,4369,15672,3000,8000,9000,
-    1433,1521,5000,5001,5985,5986,47001,49152
+    21,22,23,25,53,80,110,111,135,139,143,443,445,993,995,
+    1433,1521,1723,2375,2376,3000,3306,3389,4369,5000,5001,
+    5432,5671,5672,5900,5985,5986,6379,6443,8000,8080,8443,
+    8888,9000,9200,9300,11211,15672,27017,47001,49152
 };
+
+// Canonical sorted HTTP and TLS candidate port tables shared across enrichment,
+// vulnerability hints, and scan orchestration.
+inline constexpr std::array<int, 29> HTTP_PORTS = {
+    80, 443, 2052, 2053, 2082, 2083, 2086, 2087, 2095, 2096,
+    3000, 3001, 4000, 4443, 5000, 6001, 7000, 7443, 8000, 8008,
+    8080, 8081, 8181, 8443, 8880, 8888, 9000, 9090, 10000
+};
+
+inline constexpr std::array<int, 14> TLS_PORTS = {
+    443, 465, 636, 993, 995, 2053, 2083, 2087, 2096, 4443,
+    5671, 6443, 7443, 8443
+};
+
+inline bool is_http_port(int port) {
+    return std::binary_search(HTTP_PORTS.begin(), HTTP_PORTS.end(), port);
+}
+
+inline bool is_tls_port(int port) {
+    return std::binary_search(TLS_PORTS.begin(), TLS_PORTS.end(), port);
+}
+
+inline bool is_tls_http_port(int port) {
+    return is_tls_port(port) && is_http_port(port);
+}
 
 } // namespace port_presets

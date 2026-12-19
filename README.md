@@ -82,7 +82,7 @@ cmake --build build --parallel 2
 ctest --test-dir build --output-on-failure
 ```
 
-The automated tests use local fixtures and fake network helpers; they do not scan external targets. The optional real-socket loopback test is documented in the [CLI reference](docs/cli.md#offline-checks).
+The automated tests use local fixtures and fake network helpers. They do not scan external targets. With `DARK_NEXUS_BUILD_APP=ON` and `BUILD_TESTING=ON`, CMake registers `loopback_smoke` when it finds a Python 3 interpreter. The full CTest run then includes this test and requires local socket access. See the [CLI reference](docs/cli.md#offline-checks) for IPv4 and IPv6 coverage and the offline profile.
 
 ## Usage
 
@@ -107,7 +107,7 @@ Expand a module for its purpose, behavior, and an example. Domain examples use r
 <details>
 <summary><strong>Port scan</strong> — TCP/UDP ports and service inspection</summary>
 
-Find reachable ports using TCP SYN probes with a connect fallback, explicit TCP connect mode, or UDP probes. Select ports, concurrency, timeouts, retries, address family, and optional TLS/HTTP inspection. Service banners, OS guesses, and CVE hints help prioritize manual investigation; version-based hints do not establish a vulnerability, and unanswered UDP probes remain ambiguous.
+Find reachable ports using TCP SYN probes with a connect fallback, explicit TCP connect mode, or UDP probes. Select ports, concurrency, timeouts, retries, address family, and optional TLS/HTTP inspection. Service banners, OS guesses, port risk labels, and CVE hints help prioritize manual investigation: version-based hints do not establish a vulnerability, LOW risk or an empty hint list does not establish service safety or the absence of vulnerabilities, unverified UDP service guesses carry a trailing ?, and unanswered UDP probes remain ambiguous.
 
 ```sh
 dark-nexus --portscan 127.0.0.1 --ports 22,80,8000-8010 --connect --timeout 500

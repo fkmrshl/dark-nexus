@@ -4,7 +4,7 @@
 dark-nexus --MODULE TARGET [module options] [global options]
 ```
 
-Choose exactly one module. Arguments can be reordered; options that take values accept `--key value` or `--key=value`. Running without arguments shows help and exits. The CLI never prompts for input. Domain targets accept an optional single trailing dot (normalized to lowercase without the trailing dot for subdomain reports and WHOIS queries); malformed double dots and trailing-dot IP literals are rejected.
+Choose exactly one module. Arguments can be reordered; options that take values accept `--key value` or `--key=value`, and short value options (`-o`, `-p`, `-T`) accept attached values including paths containing `=` (for example `-oout=1.json`). Running without arguments shows help and exits. The CLI never prompts for input. Domain targets accept an optional single trailing dot (normalized to lowercase without the trailing dot for subdomain reports and WHOIS queries); malformed double dots and trailing-dot IP literals are rejected.
 
 ```sh
 dark-nexus --help
@@ -29,7 +29,7 @@ Unknown options, missing values, repeated or conflicting flags, and options that
 | `--netscan` | IPv4 address | Host discovery and fixed-port inspection of the containing /24 |
 | `--os-detect` | Hostname or IPv4 | OS fingerprint estimate |
 | `--traceroute` | Hostname or IPv4 | Network path probes |
-| `--ip-intel` | Hostname or IPv4 | IP context and quick port checks |
+| `--ip-intel` | Hostname or IP | IP context and quick port checks |
 | `--site` | HTTP(S) URL or hostname | Resolve a website host and run IP intelligence |
 | `--recon` | Hostname or IPv4 | Sequential IP intelligence, DNS, OS, and port checks |
 
@@ -38,6 +38,17 @@ The IPv4 network scanner takes an address and scans hosts `.1` through `.254` in
 ```sh
 dark-nexus --netscan 127.0.0.1
 ```
+
+### External services used by IP intelligence
+
+`--ip-intel`, `--site` and `--recon` (its IP intelligence step) contact third-party services for public targets:
+
+- `ip-api.com`: IP geolocation.
+- `whois -h whois.radb.net`: ASN and BGP route information.
+- `whois`: abuse contacts.
+- DNS blocklist (DNSBL) lookups: Spamhaus, SpamCop, SORBS and Barracuda.
+
+These lookups are skipped for non-public targets, so no data about them leaves the host: loopback, unspecified, RFC 1918 private, CGNAT (`100.64.0.0/10`), link-local, benchmarking (`198.18.0.0/15`), documentation (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`, `2001:db8::/32`), multicast and reserved addresses, IPv6 unique local (`fc00::/7`) and IPv6 link-local (`fe80::/10`) ranges, and IPv4-mapped IPv6 forms of those. Reverse DNS (`host`) still runs through the local resolver.
 
 ## Global options
 
@@ -52,16 +63,29 @@ dark-nexus --netscan 127.0.0.1
 | `-o`, `--output PATH` | Export the result; `-` selects stdout |
 | `--format json\|csv\|txt` | Select export format; requires `--output` |
 | `--json PATH` | Export JSON; shorthand for `--output PATH --format json` |
-| `--log-file PATH` | Enable diagnostic logging to a writable regular file without multiple hard links |
+| `--log-file PATH` | Enable JSONL diagnostic logging to a writable regular file without multiple hard links |
 | `--no-log` | Disable diagnostic logging |
 
-Logging is disabled unless requested. `--no-log` and `--log-file` cannot be combined. `--quiet` does not suppress errors or an explicitly selected export.
+Logging is disabled unless requested. `--no-log` and `--log-file` cannot be combined. `--log-file` appends single-line UTF-8 JSONL records (`O_APPEND`, mode `0600` when created). Empty files (including write-only empty files) and existing JSONL files ending at a completed line boundary are accepted; non-empty existing files require read permission on the opened file descriptor so the trailing record boundary can be verified without path re-lookup.
+
+Console and TXT formatting remove the Unicode `Bidi_Control` set (U+061C, U+200E–U+200F, U+202A–U+202E and U+2066–U+2069) from sanitized display fields. The default internal mode retains U+061C, U+200E and U+200F for existing callers. Both modes turn supported line controls into spaces, strip the remaining C0/C1 controls, DEL and supported escape sequences, and replace unhandled malformed UTF-8 bytes with U+FFFD. Ordinary right-to-left text and join controls are preserved. Byte limits apply to the filtered output and preserve whole code points.
+
+JSONL escapes these bidi controls in `mod` and `msg` as `\uXXXX`. A JSON parser restores the original characters, so a viewer that decodes the JSONL must sanitize the resulting text for display. Malformed input bytes are escaped individually as `\u00xx`. Logger diagnostics in stderr remove the bidi controls, replace C0/C1, DEL and Unicode line separators with `?`, and replace malformed UTF-8 bytes with U+FFFD. The 512-byte limit applies to each filtered diagnostic field.
+
+Runtime log write failures emit a diagnostic warning to stderr and are recorded in report `warnings` rather than being silently ignored. **JSONL integrity guarantees:**
+
+- **Zero-byte transient failures** (no bytes written before an error such as `ENOSPC` or `EFBIG`) leave the record boundary intact, so logging can continue once space or limits recover.
+- **Partial-write failures** (`0 < written < record_size`) immediately close and disable the log stream for the remainder of the run with an explicit diagnostic on stderr and in report `warnings`, without calling `ftruncate` or deleting previously written bytes, so later log calls never append onto an incomplete line or confirm a corrupted record.
+- **Reopening and CLI restarts:** `Logger::init` verifies the trailing record boundary of any non-empty file on the opened descriptor and refuses fail-closed when the file ends with an incomplete or corrupted JSONL record (or when a non-empty file cannot be read to verify its boundary); the CLI exits `1` with `cannot open log file` without modifying existing file contents. After a partial-write failure, rotate the log or pass a new `--log-file` path.
+- **Concurrent writers:** Logging is thread-safe within a single process and detects pre-existing damaged tails at open time. Without external coordination between separate processes holding the same log file open simultaneously (or on network filesystems without atomic `O_APPEND`), the operating system cannot prevent an uncoordinated external writer from interleaving non-atomic writes or leaving a partial record mid-run; use distinct `--log-file` paths per concurrent process.
+
+`--quiet` does not suppress errors or an explicitly selected export.
 
 Automatic subdomain report filenames are reserved across modules, including when accessed through a symbolic link. The subdomain CLI accepts an explicit output at its current run's automatic path when the format matches. Logging rejects automatic report paths and regular files with multiple hard links.
 
 The hidden `.<prefix>_subdomains.lock` file persists between runs. The open file descriptor holds the advisory lock, so an idle file can be reused. Leave it in place while a publisher is active. Direct C++ callers retain the scan result through the final export and release the result and its copies before starting an independent run.
 
-Automatic color follows terminal detection, `NO_COLOR`, and `TERM=dumb`. Redirected output is plain by default; `--color always` explicitly enables styling.
+Automatic color follows terminal detection, `NO_COLOR`, and `TERM=dumb`. `--no-color` and `NO_COLOR` disable ANSI color escapes while preserving interactive live progress on capable terminals (`TERM != dumb`). Redirected output is plain by default; `--color always` explicitly enables color styling without cursor controls.
 
 ## Local diagnostics
 
@@ -75,7 +99,7 @@ dark-nexus doctor --output - --format json
 
 Doctor checks the running version, core runtime helpers (`dig`, `whois`, `host`, `ping`, `curl`, `openssl`, `getent`), known external DNS wordlist paths and the process's effective `CAP_NET_RAW`. It performs local file and capability checks only: no network requests, socket probes, helper execution, package installation or log files.
 
-`ok` means a local prerequisite was detected; it does not certify that an external tool, API or network operation will succeed. Missing core helpers are marked `fail`, with the affected workflows and suggested remedies. A missing external wordlist or raw capability is a `warn`; subdomain fast mode and TCP connect mode remain available. Deep mode requires an external list unless `--passive-only` is selected. Raw capability describes the current process before any scan-specific privilege drop and does not guarantee that host/container policy will permit raw sockets.
+`ok` means a local prerequisite was detected. Missing core helpers are marked `fail`, with the affected workflows and suggested remedies. A missing external wordlist or raw capability is a `warn`. Subdomain fast mode and TCP connect mode remain available. Deep mode requires an external list unless `--passive-only` is selected. The raw check reports effective `CAP_NET_RAW` before any scan-specific privilege drop. It covers IPv4 TCP SYN port scanning, traceroute and other raw probes. Host or container policy can still deny raw sockets. UDP port scanning uses ordinary UDP sockets.
 
 Core executables are resolved using the runtime `PATH`. Executables must be regular files with execute permission; symlinks to suitable files are accepted. Wordlists must be regular, readable and nonempty. Doctor searches known paths without invoking `locate`.
 
@@ -118,8 +142,8 @@ dark-nexus --portscan 127.0.0.1 --top-ports 100 --exclude 21-25,80
 | Option | Values / default |
 | --- | --- |
 | `-p`, `--ports SPEC` | Comma-separated ports and inclusive ranges, e.g. `22,80,8000-8010` |
-| `--top-ports 100\|1000` | Built-in preset; default `1000` |
-| `--udp` | Use UDP probes instead of TCP |
+| `--top-ports 100\|1000` | Built-in legacy preset (`46`/`268` ports, `100` ⊂ `1000`); default `1000` |
+| `--udp` | Use UDP probes instead of TCP (0 retries; skips TCP enrichment) |
 | `--connect` | Force TCP connect probes |
 | `--timing 0..5`, `-T0` … `-T5` | Timing profile; default `3` |
 | `--exclude SPEC` | Exclude comma-separated ports and inclusive ranges |
@@ -127,15 +151,50 @@ dark-nexus --portscan 127.0.0.1 --top-ports 100 --exclude 21-25,80
 | `--threads N` | Worker count, `1..512`; otherwise derived from timing profile |
 | `--timeout MS` | Probe timeout, `1..60000`; otherwise derived from timing profile |
 | `--banner-timeout MS` | Banner/inspection timeout, `1..60000`; otherwise derived from timing profile |
-| `--retries N` | Probe retry count, `0..10`; otherwise derived from timing profile |
-| `--no-tls` | Disable optional TLS inspection |
-| `--no-http` | Disable optional HTTP inspection |
+| `--retries N` | TCP probe retry count, `0..10`; TCP only, otherwise derived from timing profile |
+| `--tls` / `--no-tls` | Enable/disable optional TLS inspection (TCP only; default on) |
+| `--http` / `--no-http` | Enable/disable optional HTTP inspection (TCP only; default on) |
 
-Port numbers must be in `1..65535`. Lists are deduplicated, ranges must be ascending, and exclusions are applied after selection. Selecting no ports is an error. `--ports` and `--top-ports` are alternative selectors. `--udp` and `--connect` are mutually exclusive. Explicit `--retries` applies to TCP scans and cannot be combined with `--udp`.
+Port numbers must be in `1..65535`. Lists are deduplicated, ranges must be ascending, and exclusions are applied after selection. Selecting no ports is an error. `--ports` and `--top-ports` are alternative selectors. `--udp` and `--connect` are mutually exclusive. Explicit `--retries`, `--tls`, and `--http` apply to TCP scans and cannot be combined with `--udp`; `--tls`/`--no-tls` and `--http`/`--no-http` are mutually exclusive pairs. Pairing an IPv4 literal with `--ipv6` or an IPv6 literal with `--ipv4` is rejected as a usage error (exit `2`) before opening `--log-file` or starting the scan.
 
-The preset names `100` and `1000` select the existing built-in lists; they do not guarantee exactly that many probes. Use `--ports 1-65535` for an explicit complete port range. In automatic TCP mode the engine attempts SYN probing when raw sockets are available, with a connect fallback. `--connect` explicitly selects connect probes. Higher timing profiles use more concurrency and shorter timeouts; exact effective values depend on the profile and engine calibration.
+The preset names `100` and `1000` select the existing built-in sorted lists (`46` and `268` ports, respectively, with `100` strictly included in `1000`). Use `--ports 1-65535` for an explicit complete port range. Higher timing profiles use more concurrency, higher per-scan rate limits, and shorter timeouts. Exact effective values depend on the profile and engine calibration.
 
-`--no-http` and `--no-tls` control the dedicated inspection stages. Basic service/banner detection may still exchange application data. OS fingerprints and CVE hints are heuristics, and UDP silence cannot reliably distinguish an open port from filtering.
+TCP timing calibration samples up to five selected ports in service-priority order after exclusions. A successful connection or a connection refusal can supply a latency sample. The calibration has a shared 1,500 ms budget. Each probe also respects `--timeout` when set. UDP uses preset timing without TCP calibration.
+
+A hostname target is resolved before calibration: local hosts entries first, then c-ares, then DNS over HTTPS (IPv4 only), and finally the system resolver (`getaddrinfo()` with the configured NSS modules, such as mDNS or systemd-resolved). Each system resolver lookup has a 2,000 ms budget, and cancellation is checked at least every 25 ms while it waits. `SIGINT`/`SIGTERM` during resolution ends the run with status `cancelled` and exit `130` before calibration or discovery starts, without a `cannot resolve target` error. A lookup blocked in the kernel or in a third-party NSS module cannot be interrupted: it keeps one of at most four background lookup threads until it returns, and process exit ends that thread. While four such lookups are stuck, further system resolver lookups fail at once instead of starting new threads.
+
+Each scan uses a local, cancellable per-scan rate limiter paced by the timing profile (`-T0`..`-T5`). `-T0` and `-T1` keep their defaults of five and ten workers, respectively, and keep rate limiting enabled at every range size. Other profiles can use automatic large-range tuning. UDP always uses zero retries. For selections of up to 1,000 ports after exclusions, the default UDP timeout is at least 1,200 ms, with at most 100 workers. For 1,001–5,000, 5,001–10,000 and more than 10,000 ports, the default timeout is 1,000, 600 and 400 ms, with up to 100, 75 and 50 workers, respectively. Explicit `--timeout` and `--threads` override the timing defaults. The file descriptor limit is applied last.
+
+UDP probes use non-blocking sockets. Sending the probe datagram, including retries after `EAGAIN` or `EINTR`, and waiting for the reply share one deadline: the probe timeout. Cancellation is checked at least every 25 ms. A datagram that cannot be sent before the deadline is reported as a UDP probe error (`ETIMEDOUT`) in `errors`, not as `open|filtered`.
+
+Automatic IPv4 TCP discovery tries to open one shared raw SYN socket. If access is denied or the socket is unsupported, the scan switches to TCP connect and records one warning in the requested log and exported report. The CLI also prints the warning to stderr unless `--quiet` is set. A resource error such as an exhausted file-descriptor limit is reported as a scan error. IPv6 TCP and explicit `--connect` go directly to TCP connect. A SYN timeout remains filtered.
+
+`--http`/`--no-http` and `--tls`/`--no-tls` control the dedicated TCP enrichment stages (`--no-http` also suppresses HTTP requests in generic banner probes, and combining `--no-tls --no-http` skips reverse DNS PTR lookups). UDP scans skip TCP Phase 2 enrichment and run protocol-aware UDP probes only. Basic non-HTTP service/banner detection on TCP may still exchange application data. OS fingerprints and CVE hints are heuristics, and TCP SYN/ACK OS fingerprinting requires a complete non-zero local and remote IPv4 4-tuple endpoint, returning undetermined otherwise. UDP silence cannot reliably distinguish an open port from filtering; UDP terminal output and text reports therefore label unanswered probes `open|filtered` (while JSON retains `port_scan.filtered_ports` / `filtered_count` for schema `3.0` compatibility). On UDP, unverified port-number service guesses carry a trailing `?` across the full built-in UDP guess set — `53` (`DNS?`), `111` (`RPC?`), `123` (`NTP?`), `161` (`SNMP?`), `2049` (`NFS?`), `5353` (`mDNS?`), and `11211` (`Memcached?`); the trailing `?` means the port responded on UDP without protocol-level confirmation and is stripped (`Memcached?` to `Memcached`) only when an implemented protocol check verifies the response (currently only valid unauthenticated `Memcached` UDP framing on port `11211`). Any other responding UDP port (including TCP-associated numbers such as `22` or `27017`), as well as any unmapped TCP port, reports `service` as `unknown`, meaning the scan did not identify the protocol rather than that no service is present.
+
+`ports[].risk` and `ports[].vulns` have distinct contracts and also differ between TCP and UDP. On TCP, `risk` (`LOW`, `MED`, `HIGH`) is a baseline port-number triage category from the static port table, not an aggregated severity of detected vulnerabilities; `LOW` on TCP can therefore coexist with `HIGH` or `CRIT` entries in `vulns`. On UDP, `risk` reflects only the bounded confirmation level of implemented UDP protocol checks: it stays `LOW` by default and is elevated only when an implemented UDP protocol check confirms exposure — currently only unauthenticated `Memcached` UDP responses on port `11211` (`HIGH`); no protocol-level vulnerability or exposure verification is performed for `53`, `111`, `123`, `161`, `2049`, `5353`, or other UDP ports (non-empty UDP replies on `161` and unverified replies on `11211` record `MED` `Port heuristic:` hints in `vulns` while keeping `risk` at `LOW`). `vulns` is a separate list of matched vulnerability and port-heuristic hints, each carrying its own severity (`MED`, `HIGH`, `CRIT`). Neither `risk: "LOW"` (on TCP or UDP) nor an empty `vulns` list (or the console notice that no vulnerability hints were matched by bounded probes) establishes that a service is safe, properly configured, or free of vulnerabilities.
+
+### HTTP enrichment and active requests
+
+Unless `--no-http` is given, TCP scans send HTTP requests to the following 29 ports (`port_presets::HTTP_PORTS`, `include/port_presets.hpp`): `80`, `443`, `2052`, `2053`, `2082`, `2083`, `2086`, `2087`, `2095`, `2096`, `3000`, `3001`, `4000`, `4443`, `5000`, `6001`, `7000`, `7443`, `8000`, `8008`, `8080`, `8081`, `8181`, `8443`, `8880`, `8888`, `9000`, `9090`, `10000`.
+
+- On the 8 HTTP ports that are also TLS ports (`443`, `2053`, `2083`, `2087`, `2096`, `4443`, `7443`, `8443`) with TLS inspection enabled, the scanner opens a TLS connection and sends `GET /`, following up to 3 same-host, same-port redirects.
+- On the other 21 ports, it sends a plain-text `GET /`.
+- If that plain-text `GET /` returns status `200`, `401` or `403` (without a preceding informational response), the scanner sends five additional requests, one per connection: `/.git/HEAD`, `/admin`, `/.env`, `/api/v1` and `/swagger-ui.html`. These requests check whether such resources are exposed. They are not sent over TLS.
+
+These are active requests that the target will log and that intrusion detection systems may flag. They run by default. `--no-http` disables all of them, including HTTP requests in generic banner probes. `--no-tls` disables TLS inspection; the 8 TLS+HTTP ports then receive no HTTP request, because the plain-text HTTP probe skips TLS ports. Only scan hosts you own or are authorized to test.
+
+### Timing profiles
+
+| Profile | Rate limit (probes/s) | Burst | Connect timeout | Banner timeout | Retries | Workers |
+| --- | --- | --- | --- | --- | --- | --- |
+| `-T0` | 10 | 5 | 5000 ms (minimum) | 10000 ms (minimum) | 3 | 5 |
+| `-T1` | 50 | 10 | 2000 ms (minimum) | 5000 ms (minimum) | 2 | 10 |
+| `-T2` | 250 | 30 | 1500 ms (minimum) | 3000 ms (minimum) | 2 | 30 |
+| `-T3` (default) | 1000 | 200 | calibrated | calibrated | calibrated | calibrated |
+| `-T4` | 5000 | 500 | calibrated, halved (min. 100 ms) | calibrated, halved (min. 500 ms) | at least 1 | calibrated x 2 |
+| `-T5` | 10000 | 2000 | 50 ms (raised toward 3x median RTT, up to 800 ms) | 300 ms | 0 | calibrated x 4, max 1000 |
+
+For `-T0`..`-T2`, the listed timeouts are lower bounds: the effective value is the larger of the profile value and the calibrated value. Calibrated values come from the TCP latency calibration described above. Explicit `--timeout`, `--banner-timeout`, `--retries` and `--threads` override the profile. For large selections (more than 1,000 ports) `-T3`..`-T5` adjust retries and workers, and above 5,000 ports they also disable rate limiting. UDP scans use their own timeout and worker rules described above.
 
 For compatibility, the positional port argument remains available:
 
@@ -146,7 +205,7 @@ dark-nexus --portscan 127.0.0.1 0-1
 dark-nexus --portscan 127.0.0.1 0U
 ```
 
-`0` selects the `1000` preset, `0-1` selects `100`, and `0U` selects the UDP preset. Prefer named flags for new scripts; do not combine a positional selector with `--ports` or `--top-ports`.
+`0` selects the `1000` preset, `0-1` selects `100`, and `0U` selects the UDP preset. Prefer named flags for new scripts; do not combine a positional selector with `--ports` or `--top-ports`, and do not combine the `U`/`u` suffix with `--udp`, `--connect`, `--retries`, `--tls`, or `--http`.
 
 ## Subdomains
 
@@ -253,7 +312,7 @@ dark-nexus --traceroute 127.0.0.1 --protocol tcp --destination-port 8080 \
 | `--no-asn` | Skip all ASN requests and omit the ASN column |
 | `--no-mtu` | Disable MTU detection |
 
-All traceroute protocols require root privileges or `CAP_NET_RAW` to receive intermediate-hop ICMP replies. TCP may use connect probes when raw TCP sending is unavailable, but still requires raw ICMP reception. The current traceroute engine is IPv4; port-scan address-family flags do not apply here.
+All traceroute protocols require raw socket access through effective `CAP_NET_RAW` to receive intermediate-hop ICMP replies. Run the installed executable as a regular user with the file capability for this workflow. TCP may use connect probes when raw TCP sending is unavailable, but still requires raw ICMP reception. The current traceroute engine is IPv4 and port-scan address-family flags do not apply here.
 
 TCP probes use the specified destination port. UDP probes vary the port by hop and probe number, starting from the configured base and wrapping within `1..65535`. ICMP probes do not use the destination port.
 
@@ -268,13 +327,19 @@ dark-nexus --portscan 127.0.0.1 --ports 8080 --connect --output - --format json
 dark-nexus --portscan 127.0.0.1 --ports 8080 --connect --output result.data --format json
 ```
 
-Without `--format`, file extensions select JSON or CSV; other filenames select text. With `--output -`, the default format is JSON and stdout contains only the report, without ANSI escapes or progress messages; module status output goes to stderr unless `--quiet` is set. Use `--format` to override the filename. Diagnostic errors are written to stderr. Check the process exit status before consuming an export.
+Without `--format`, file extensions select JSON or CSV; other filenames select text. With `--output -`, the default format is JSON and stdout contains only the report, without ANSI escapes or progress messages; module status output goes to stderr unless `--quiet` is set. Use `--format` to override the filename. Diagnostic errors (including underlying filesystem details when writing a report fails) are written to stderr. Check the process exit status before consuming an export.
 
 CSV writes one table to the requested path or stdout, with columns `record_type,target,identifier,value,details`. Row types include `metadata`, `geo`, `os`, `port`, `subdomain`, `subdomain_candidate`, `trace`, `dns`, `whois`, `warning` and `error`; `details` contains a JSON object with fields for that record. This replaces the previous separate `*_ports.csv`, `*_subdomains.csv`, and similar common-report files; the subdomain module's own files are independent.
 
 Exports contain fields populated in the shared scan result. They are not transcripts of the terminal report. DNS records use `dns_records`; WHOIS response lines use `whois_records`. Additive report fields `status` (`complete`, `partial`, `failed`, `cancelled`), `errors` and `warnings` describe command completion. Requested exports are finalized after module failures and cancellation, including partial observations. Reports written before these fields were introduced can still be read with their default values. Network-discovery and subdomain-specific output can contain additional data.
 
-New scans use common JSON schema `3.0`: the removed identity-investigation module and its `osint` / `osint_hits` fields are no longer exported. Legacy JSON can still be deserialized for its network fields; schema `2.0` is upgraded to `3.0`, and removed fields are ignored rather than preserved when re-exporting.
+Closed ports, TCP `Filtered`, and UDP `Open|filtered` count as retained observations for the final status. A run with operational errors and at least one retained observation reports `partial`, even when `open_count` is zero. A run with operational errors and no retained observations reports `failed`. Both statuses use exit code `1`. Cancellation takes precedence and reports `cancelled` with exit code `130`.
+
+`port_scan.scanned_count` includes completed discovery outcomes and failed probes. `filtered_count` and `error_count` give the sizes of their respective port lists. The `errors` array can group several failed probes into one diagnostic.
+
+New scans use common JSON schema `3.0`: the removed identity-investigation module and its `osint` / `osint_hits` fields are no longer exported, and subdomain-specific metadata blocks (`subdomain_candidates`, `subdomain_dns`, `subdomain_counts`, `subdomain_coverage`) are included only in subdomain reports (or when subdomain data is populated). Legacy JSON can still be deserialized for its network fields; schema `2.0` is upgraded to `3.0`, and older reports containing empty `subdomain_*` or removed fields remain readable.
+
+Structural report compatibility is distinct from semantic value compatibility. The confidence-qualified UDP `service` (`DNS?`, `RPC?`, `NTP?`, `SNMP?`, `NFS?`, `mDNS?`, `Memcached?`, `unknown`, or protocol-confirmed `Memcached`) and UDP `risk` (`LOW` unless confirmed on `11211/udp`) values intentionally replace earlier unverified TCP port-table labels on UDP while keeping JSON schema `3.0` (and `2.0` deserialization), CSV `record_type,target,identifier,value,details`, and TXT field layouts unchanged. Compatibility with unverified external report consumers is not guaranteed if they match raw UDP `service` or `risk` literals. Existing JSON and CSV consumers migrating to this contract should key port records by numeric port and protocol (`ports[].port` + `ports[].protocol` in JSON; `identifier` + `details.protocol` on `record_type == "port"` rows in CSV), treat a trailing `?` on `ports[].service` / CSV `value` as an unconfirmed port-number guess (matching bare names only when protocol confirmation is required, or stripping `?` explicitly when guesses are accepted), treat `unknown` as unidentified rather than inactive, and evaluate `ports[].vulns` (`details.vulns` in CSV) independently instead of using `risk == "LOW"` as a vulnerability filter.
 
 | Exit code | Meaning |
 | --- | --- |
@@ -293,7 +358,9 @@ Building requires Linux, a C++17 compiler, CMake 3.15+, Git, pkg-config, OpenSSL
 
 DNS checks use `dig`; WHOIS uses `whois`. Other workflows can use `host`, `ping`, `curl`, and `openssl`. The installer provisions network dependencies and the DNS wordlist; it does not install account-lookup tools or Python/Go helper environments.
 
-Raw socket access uses root privileges or `CAP_NET_RAW`; the installer attempts to grant the capability to the installed executable. Connect port scans work without raw socket access. Results also depend on target responses, firewall behavior, DNS configuration, and external-source availability.
+The installer attempts to grant the executable `cap_net_raw+ep` for use as a regular user. When launched as root or under `sudo`, scan commands drop root IDs and supplementary groups before running. Automatic IPv4 TCP port scanning and recon can retain only `CAP_NET_RAW` if it was already effective and Linux permits the transition. Raw socket access still depends on host or container policy. Results also depend on target responses, firewall behavior, DNS configuration, and external-source availability.
+
+In a container whose capability bounding set excludes `CAP_NET_RAW`, use an executable without the file capability for TCP connect scans. Linux may refuse to start an executable marked `cap_net_raw+ep` in that environment.
 
 For module purposes and limitations, see the [module guide](../README.md#modules).
 
@@ -307,12 +374,14 @@ cmake --build build-cli
 ctest --test-dir build-cli --output-on-failure
 ```
 
-A full build with `BUILD_TESTING` enabled also includes report and CLI integration checks. Use `-DBUILD_TESTING=OFF` when only the executable is needed.
+With `DARK_NEXUS_BUILD_APP=ON` and `BUILD_TESTING=ON`, CTest includes report checks. When CMake finds a Python 3 interpreter, it also registers CLI integration checks and `loopback_smoke` for the default test run. The offline profile above excludes these application tests. Use `-DBUILD_TESTING=OFF` when only the executable is needed.
 
-After building the application, optionally check real TCP sockets on `127.0.0.1`:
+The smoke test requires local socket access. It uses IPv4 loopback (`127.0.0.1`) and includes IPv6 loopback (`::1`) checks where available. If the IPv6 UDP fixture cannot open or bind its sockets, the script reports those checks as skipped.
+
+To run the same smoke test separately after building the application, use the following command.
 
 ```sh
 python3 tests/loopback_smoke.py ./build/dark_nexus
 ```
 
-This smoke check creates local open/closed port fixtures and checks worker/timeout overrides and JSON stdout. It uses only `127.0.0.1`, requires local socket access, and is separate from the offline checks above.
+The test creates local open and closed port fixtures and checks worker and timeout overrides and JSON output on stdout.

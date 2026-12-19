@@ -1,7 +1,9 @@
 #pragma once
 #include "dark_nexus.hpp"
 #include <nlohmann/json.hpp>
+#include <cmath>
 #include <fstream>
+#include <limits>
 
 using json = nlohmann::json;
 
@@ -40,14 +42,16 @@ private:
 
 class OutputWriter {
 public:
-    static bool write(const ScanResult& r, const std::string& path, const std::string& format = "");
+    static bool write(const ScanResult& r, const std::string& path,
+                      const std::string& format = "", std::string* error_out = nullptr);
     static std::string format_for(const std::string& path, const std::string& requested = "");
     static bool write_stream(const ScanResult& r, std::ostream& stream, const std::string& format);
-    static bool write_json(const ScanResult& r, const std::string& path);
-    static bool write_csv(const ScanResult& r, const std::string& path);
+    static bool write_json(const ScanResult& r, const std::string& path, std::string* error_out = nullptr);
+    static bool write_csv(const ScanResult& r, const std::string& path, std::string* error_out = nullptr);
     static std::string to_json_str(const ScanResult& r);
     static std::string completion_status(const ScanResult& r, bool cancelled);
     static json subdomain_checkpoint(const ScanResult& r, bool final);
+    static bool has_subdomain_report_data(const ScanResult& r);
     static json subdomain_coverage(const ScanResult& r);
     static json subdomain_coverage(const SubdomainDnsStats& dns, const std::string& run_status);
     static SubdomainHttpSummary summarize_subdomain_http(
@@ -68,7 +72,30 @@ public:
     static bool write_subdomain_reports(ScanResult& r);
 };
 
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(PortEntry, port, protocol, service, banner, version, risk, latency_ms, tls, tls_version, tls_cn, tls_expired, vulns)
+namespace port_report_json {
+// nlohmann permits narrowing numeric conversions, including floats to integers.
+inline void require_integer(const json& value, uint64_t min, uint64_t max) {
+    if (!value.is_number_integer() ||
+        (!value.is_number_unsigned() && value.get<int64_t>() < 0) ||
+        value.get<uint64_t>() < min || value.get<uint64_t>() > max) {
+        throw json::type_error::create(302, "invalid integer in port scan report", &value);
+    }
+}
+
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(PortEntry,
+    port, protocol, service, banner, version, risk, latency_ms, tls, tls_version, tls_cn, tls_expired, vulns,
+    tls_cipher, tls_issuer, tls_expiry, tls_sans, tls_self_signed,
+    http, http_status_code, http_server, http_powered_by, http_title, http_redirect_location,
+    http_hsts, http_csp, http_x_frame, http_interesting_paths)
+} // namespace port_report_json
+
+using port_report_json::to_json;
+
+inline void from_json(const json& j, PortEntry& port) {
+    const auto status = j.find("http_status_code");
+    if (status != j.end()) port_report_json::require_integer(*status, 0, 999);
+    port_report_json::from_json(j, port);
+}
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(SubdomainHttpObservation, requested_url, effective_url, method, error, http_code, transport_code, success, cancelled, timed_out, truncated, callback_failed, headers_complete, body_complete, primary_ip, dns_pinned)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(SubEntry, sub, ips, ipv6, cname, http_code, server, waf, waf_confidence, cname_service, cname_service_status, language, cms, source, stack, discovery_sources, doh_fallback, title, takeover_possible, wildcard_match, dns_status, ipv4_status, ipv6_status, ipv4_error, ipv6_error, http_observations)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(SubdomainSkipStats, wildcard, probe_failure, inconclusive, unprobeable, scope_limit)
@@ -92,6 +119,35 @@ inline void from_json(const json& j, SubdomainWordlistStats& stats) {
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(SubdomainDnsStats, candidate_checks, incomplete_checks, partial_checks, ipv4_failed_checks, ipv6_failed_checks, dropped_observations, dropped_addresses, retry_checks, recovered_checks, submitted_queries, unattempted_queries, deadline_queries, temporary_failures, batches, retry_batches, elapsed_ms, concurrency_initial, concurrency_min, concurrency_final, stopped_early, stop_reason, skipped_candidates, wildcard_scopes, transient_failures, wildcard_retries, wordlist)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TraceHop, ttl, addr, hostname, avg_rtt_ms, loss_pct, asn)
+
+inline void to_json(json& j, const PortScanReport& scan) {
+    j = json{{"protocol", scan.protocol}, {"open_count", scan.open_count}, {"scanned_count", scan.scanned_count},
+             {"filtered_ports", scan.filtered_ports}, {"filtered_count", scan.filtered_ports.size()},
+             {"error_ports", scan.error_ports}, {"error_count", scan.error_ports.size()},
+             {"total_time_s", scan.total_time_s}, {"ports_per_sec", scan.ports_per_sec}};
+}
+
+inline void from_json(const json& j, PortScanReport& scan) {
+    for (const char* key : {"scanned_count", "open_count"}) {
+        port_report_json::require_integer(j.at(key), 0, std::numeric_limits<std::size_t>::max());
+    }
+    port_report_json::require_integer(j.at("ports_per_sec"), 0, std::numeric_limits<int>::max());
+    for (const char* key : {"filtered_ports", "error_ports"}) {
+        const auto& ports = j.at(key).get_ref<const json::array_t&>();
+        for (const auto& port : ports) port_report_json::require_integer(port, 1, 65535);
+    }
+    const auto& duration = j.at("total_time_s");
+    if (!duration.is_number() || !std::isfinite(duration.get<double>()) || duration.get<double>() < 0) {
+        throw json::type_error::create(302, "invalid port scan duration", &duration);
+    }
+    j.at("protocol").get_to(scan.protocol);
+    j.at("open_count").get_to(scan.open_count);
+    j.at("scanned_count").get_to(scan.scanned_count);
+    j.at("filtered_ports").get_to(scan.filtered_ports);
+    j.at("error_ports").get_to(scan.error_ports);
+    j.at("total_time_s").get_to(scan.total_time_s);
+    j.at("ports_per_sec").get_to(scan.ports_per_sec);
+}
 
 namespace nlohmann {
     template <>
@@ -120,16 +176,21 @@ namespace nlohmann {
                 {"os", r.os_guess},
                 {"ports", r.ports},
                 {"subdomains", r.subdomains},
-                {"subdomain_candidates", r.subdomain_candidates},
-                {"subdomain_dns", r.subdomain_dns},
-                {"subdomain_counts", {{"resolved", r.subdomains.size()},
-                                      {"candidates", r.subdomain_candidates.size()},
-                                      {"total", r.subdomains.size() + r.subdomain_candidates.size()}}},
-                {"subdomain_coverage", OutputWriter::subdomain_coverage(r)},
                 {"trace", r.trace},
                 {"dns_records", r.dns_records},
                 {"whois_records", r.whois_records}
             };
+            if (OutputWriter::has_subdomain_report_data(r)) {
+                j["subdomain_candidates"] = r.subdomain_candidates;
+                j["subdomain_dns"] = r.subdomain_dns;
+                j["subdomain_counts"] = {
+                    {"resolved", r.subdomains.size()},
+                    {"candidates", r.subdomain_candidates.size()},
+                    {"total", r.subdomains.size() + r.subdomain_candidates.size()}
+                };
+                j["subdomain_coverage"] = OutputWriter::subdomain_coverage(r);
+            }
+            if (r.port_scan) j["port_scan"] = *r.port_scan;
         }
         static void from_json(const json& j, ScanResult& r) {
             j.at("schema_version").get_to(r.schema_version);
@@ -154,6 +215,12 @@ namespace nlohmann {
             geo.at("hosting").get_to(r.hosting);
             j.at("os").get_to(r.os_guess);
             j.at("ports").get_to(r.ports);
+            const auto port_scan = j.find("port_scan");
+            if (port_scan != j.end() && !port_scan->is_null()) {
+                r.port_scan = port_scan->get<PortScanReport>();
+            } else {
+                r.port_scan.reset();
+            }
             j.at("subdomains").get_to(r.subdomains);
             r.subdomain_candidates = j.value("subdomain_candidates", std::vector<SubEntry>{});
             r.subdomain_dns = j.value("subdomain_dns", SubdomainDnsStats{});

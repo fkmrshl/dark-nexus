@@ -49,7 +49,8 @@ void require_text(const std::string& value, const std::string& name) {
 int integer(const std::string& value, int low, int high, const std::string& flag) {
     if (value.empty()) throw Error(flag + " requires an integer");
     int result = 0;
-    for (unsigned char c : value) {
+    for (char ch : value) {
+        const unsigned char c = static_cast<unsigned char>(ch);
         if (c < '0' || c > '9') {
             throw Error(flag + " requires an integer from " + std::to_string(low) +
                         " to " + std::to_string(high));
@@ -129,15 +130,26 @@ Options parse(const std::vector<std::string>& args) {
             continue;
         }
 
-        const auto equal = argument.find('=');
-        std::string flag = argument.substr(0, equal);
-        bool attached = equal != std::string::npos;
-        std::string inline_value = attached ? argument.substr(equal + 1) : "";
-        if (!attached && argument.size() > 2 && argument[0] == '-' && argument[1] != '-' &&
-            (argument[1] == 'T' || argument[1] == 'p' || argument[1] == 'o')) {
-            flag = argument.substr(0, 2);
-            attached = true;
-            inline_value = argument.substr(2);
+        std::string flag = argument;
+        bool attached = false;
+        std::string inline_value;
+        if (argument.size() > 2 && argument[0] == '-' && argument[1] == '-') {
+            const auto equal = argument.find('=');
+            if (equal != std::string::npos) {
+                flag = argument.substr(0, equal);
+                attached = true;
+                inline_value = argument.substr(equal + 1);
+            }
+        } else if (argument.size() > 2 && argument[0] == '-' && argument[1] != '-') {
+            if (argument[1] == 'T' || argument[1] == 'p' || argument[1] == 'o') {
+                flag = argument.substr(0, 2);
+                attached = true;
+                inline_value = argument[2] == '=' ? argument.substr(3) : argument.substr(2);
+            } else if (argument[2] == '=') {
+                flag = argument.substr(0, 2);
+                attached = true;
+                inline_value = argument.substr(3);
+            }
         }
         auto value = [&]() {
             if (attached) {
@@ -260,8 +272,11 @@ Options parse(const std::vector<std::string>& args) {
         } else if (flag == "--connect") {
             switch_option(options.connect, "connect");
             scope("portscan");
+        } else if (flag == "--tls") {
+            switch_option(options.tls, "tls");
+            scope("portscan");
         } else if (flag == "--no-tls") {
-            switch_option(options.no_tls, "no-tls");
+            switch_option(options.no_tls, "tls");
             scope("portscan");
         } else if (flag == "--no-http") {
             switch_option(options.no_http, "http");
@@ -404,6 +419,7 @@ Options parse(const std::vector<std::string>& args) {
         auto legacy = positional.front();
         positional.erase(positional.begin());
         if (!legacy.empty() && (legacy.back() == 'U' || legacy.back() == 'u')) {
+            once("udp", legacy);
             options.udp = true;
             legacy.pop_back();
         }
@@ -431,6 +447,8 @@ Options parse(const std::vector<std::string>& args) {
     if (!options.format.empty() && options.output.empty()) throw Error("--format requires --output");
     if (options.udp && options.connect) throw Error("--udp conflicts with --connect");
     if (options.udp && seen.count("retries")) throw Error("--retries is only available for TCP scans");
+    if (options.udp && (options.tls || options.http))
+        throw Error("--tls and --http are only available for TCP scans");
     if (options.passive_only && (!options.wordlist.empty() || options.bruteforce))
         throw Error("--passive-only conflicts with --wordlist and --bruteforce");
     if (options.passive_only && (options.js || options.permutations))
@@ -519,19 +537,22 @@ std::string help(const std::string& module) {
         out << "\nPort scan options\n"
             << "  -p, --ports SPEC         Ports/ranges, e.g. 22,80,443,8000-8010\n"
             << "      --top-ports PRESET   Legacy 100/1000 presets (default: 1000)\n"
-            << "                         Contain 46/259 ports; conflicts with --ports\n"
+            << "                         Contain 46/268 ports; conflicts with --ports\n"
             << "      --exclude SPEC       Skip listed ports/ranges\n"
-            << "      --udp                Use UDP probes\n"
+            << "      --udp                Use UDP probes (0 retries; skips TCP enrichment)\n"
             << "      --connect            Use TCP connect probes; conflicts with --udp\n"
-            << "      --ipv4 / --ipv6      Restrict the address family\n"
+            << "      --ipv4 / --ipv6      Restrict the address family (mutually exclusive)\n"
             << "  -T0..5, --timing N       Timing profile (default: 3)\n"
             << "      --threads N          Worker count, 1..512 (default: timing profile)\n"
             << "      --timeout MS         Probe timeout, 1..60000 (default: timing profile)\n"
-            << "      --retries N          Retry count, 0..10 (default: timing profile)\n"
+            << "      --retries N          TCP retry count, 0..10 (default: timing profile; TCP only)\n"
             << "      --banner-timeout MS  Banner timeout, 1..60000 (default: timing profile)\n"
-            << "      --no-tls             Skip TLS enrichment\n"
-            << "      --no-http            Skip HTTP enrichment\n"
-            << "\nLegacy: --portscan TARGET [PORTS]; 0=preset1000, 0-1=preset100, suffix U=UDP.\n"
+            << "      --tls / --no-tls     Enable/disable TLS enrichment (TCP only; default: on)\n"
+            << "      --http / --no-http   Enable/disable HTTP enrichment (TCP only; default: on)\n"
+            << "                         Sends active requests: /, /.git/HEAD, /admin, /.env,\n"
+            << "                         /api/v1, /swagger-ui.html; --no-http disables them\n"
+            << "\nLegacy: --portscan TARGET [PORTS]; 0=preset1000, 0-1=preset100, suffix U=UDP\n"
+            << "(conflicts with --udp and --connect).\n"
             << "Example: dark-nexus --portscan 127.0.0.1 -p 22,80,443 -T3 --output ports.json\n";
     } else if (module == "dns" || module == "whois") {
         out << "\nLookup options\n"

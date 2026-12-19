@@ -103,7 +103,8 @@ ProcessResult run_process(const std::vector<std::string>& args, int timeout_ms,
             action(posix_spawn_file_actions_addclose(&spawn.actions, fd));
         sigset_t defaults, mask;
         sigemptyset(&defaults); sigemptyset(&mask);
-        sigaddset(&defaults, SIGINT); sigaddset(&defaults, SIGTERM); sigaddset(&defaults, SIGPIPE);
+        sigaddset(&defaults, SIGINT); sigaddset(&defaults, SIGTERM);
+        sigaddset(&defaults, SIGPIPE); sigaddset(&defaults, SIGXFSZ);
         action(posix_spawnattr_setsigdefault(&spawn.attributes, &defaults));
         action(posix_spawnattr_setsigmask(&spawn.attributes, &mask));
         action(posix_spawnattr_setpgroup(&spawn.attributes, 0));
