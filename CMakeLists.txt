@@ -308,6 +308,11 @@ if(BUILD_TESTING)
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_integration.py $<TARGET_FILE:dark_nexus>)
         add_test(NAME doctor_integration COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/doctor_integration.py $<TARGET_FILE:dark_nexus>)
+        # Routed network of namespaces (unprivileged user namespace); skipped
+        # where user namespaces, ip, tc or nft are unavailable. Exclude with -LE lab.
+        add_test(NAME trace_lab COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/trace_lab.py $<TARGET_FILE:dark_nexus>)
+        set_tests_properties(trace_lab PROPERTIES TIMEOUT 900 SKIP_RETURN_CODE 77 LABELS lab RUN_SERIAL TRUE)
         add_test(NAME dns_whois_integration COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/dns_whois_integration.py $<TARGET_FILE:dark_nexus>)
         add_test(NAME subdomain_cli_integration COMMAND ${Python3_EXECUTABLE}

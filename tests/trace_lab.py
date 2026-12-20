@@ -1,0 +1,593 @@
+#!/usr/bin/env python3
+"""Traceroute lab: runs dark-nexus against a small routed network built from
+network namespaces, without root and without touching the host network.
+
+    h (192.0.2.1) - r1 - r2 - r3 - t (203.0.113.10)        RFC 5737 only
+                      \\- r2b -/                            (ECMP scenarios)
+
+The script re-executes itself inside `unshare -U -n -m --keep-caps` (a new user,
+network and mount namespace, mapped to the caller's own uid), so CAP_NET_RAW and
+CAP_NET_ADMIN exist only there. Each scenario gets a fresh set of namespaces.
+Exit status: 0 all passed, 1 a scenario failed, 77 the lab cannot run here
+(no user namespaces, missing ip/tc/nft/unshare), as CTest's SKIP_RETURN_CODE.
+
+Usage: trace_lab.py BINARY [--only NAME[,NAME...]] [--list] [--report-only]
+  --report-only  run everything and print results, exit 0 (baseline runs
+                 against an older binary)
+"""
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+SKIP = 77
+TARGET = "203.0.113.10"
+HOST = "192.0.2.1"
+R1, R2, R3 = "192.0.2.2", "192.0.2.6", "192.0.2.10"
+FAST = ["--no-rdns", "--no-asn", "--timeout", "1000"]
+
+
+def proto_args(protocol, port="80"):
+    if protocol == "icmp":
+        return []
+    return ["--protocol", protocol, "--destination-port", port]
+
+
+class LabError(Exception):
+    pass
+
+
+class Failure(Exception):
+    pass
+
+
+def sh(*args, check=True, timeout=20, netns=None, **kw):
+    cmd = list(args)
+    if netns:
+        cmd = ["ip", "netns", "exec", netns] + cmd
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, **kw)
+    if check and proc.returncode != 0:
+        raise LabError("%s -> %d: %s" % (" ".join(cmd), proc.returncode, proc.stderr.strip()[:300]))
+    return proc
+
+
+# ---------------------------------------------------------------- topology
+
+def build_topology(ecmp=False, delay_ms=2):
+    """Fresh namespaces r1, r2, r3, t (and r2b) with veth links and routes."""
+    names = ["r1", "r2", "r3", "t"] + (["r2b"] if ecmp else [])
+    sh("ip", "link", "set", "lo", "up")
+    for key in ("all", "default"):
+        sh("sysctl", "-qw", "net.ipv4.conf.%s.rp_filter=0" % key)
+    for n in names:
+        sh("ip", "netns", "add", n)
+        sh("ip", "-n", n, "link", "set", "lo", "up")
+        for key in ("all", "default"):
+            sh("sysctl", "-qw", "net.ipv4.conf.%s.rp_filter=0" % key, netns=n)
+
+    def link(a_ns, a_if, a_ip, b_ns, b_if, b_ip):
+        a_part = ["netns", a_ns] if a_ns else []
+        sh("ip", "link", "add", a_if, *a_part, "type", "veth", "peer", "name", b_if, "netns", b_ns)
+        if a_ns:
+            sh("ip", "-n", a_ns, "addr", "add", a_ip, "dev", a_if)
+            sh("ip", "-n", a_ns, "link", "set", a_if, "up")
+        else:
+            sh("ip", "addr", "add", a_ip, "dev", a_if)
+            sh("ip", "link", "set", a_if, "up")
+        sh("ip", "-n", b_ns, "addr", "add", b_ip, "dev", b_if)
+        sh("ip", "-n", b_ns, "link", "set", b_if, "up")
+        for ns, ifname in ((a_ns, a_if), (b_ns, b_if)):
+            if ns:
+                sh("sysctl", "-qw", "net.ipv4.conf.%s.rp_filter=0" % ifname, netns=ns)
+
+    link(None, "h0", "192.0.2.1/30", "r1", "a0", "192.0.2.2/30")
+    link("r1", "b0", "192.0.2.5/30", "r2", "a0", "192.0.2.6/30")
+    link("r2", "b0", "192.0.2.9/30", "r3", "a0", "192.0.2.10/30")
+    link("r3", "b0", "192.0.2.13/30", "t", "a0", "192.0.2.14/30")
+    sh("ip", "-n", "t", "addr", "add", TARGET + "/32", "dev", "lo")
+
+    sh("ip", "route", "add", "default", "via", "192.0.2.2")
+    for args in (("r1", "203.0.113.0/24", "192.0.2.6"), ("r1", "192.0.2.8/29", "192.0.2.6"),
+                 ("r2", "203.0.113.0/24", "192.0.2.10"), ("r2", "192.0.2.0/30", "192.0.2.5"),
+                 ("r2", "192.0.2.12/30", "192.0.2.10"), ("r3", "203.0.113.0/24", "192.0.2.14"),
+                 ("r3", "192.0.2.0/29", "192.0.2.9")):
+        sh("ip", "-n", args[0], "route", "add", args[1], "via", args[2])
+    sh("ip", "-n", "t", "route", "add", "default", "via", "192.0.2.13")
+    for n in ("r1", "r2", "r3") + (("r2b",) if ecmp else ()):
+        sh("sysctl", "-qw", "net.ipv4.ip_forward=1", netns=n)
+    for n in ("r1", "r2", "r3"):
+        sh("tc", "-n", n, "qdisc", "add", "dev", "b0", "root", "netem", "delay", "%dms" % delay_ms)
+
+    if ecmp:
+        link("r1", "c0", "192.0.2.17/30", "r2b", "a0", "192.0.2.18/30")
+        link("r2b", "b0", "192.0.2.21/30", "r3", "c0", "192.0.2.22/30")
+        sh("ip", "-n", "r2b", "route", "add", "203.0.113.0/24", "via", "192.0.2.22")
+        sh("ip", "-n", "r2b", "route", "add", "192.0.2.0/30", "via", "192.0.2.17")
+        sh("sysctl", "-qw", "net.ipv4.fib_multipath_hash_policy=1", netns="r1")
+        # r3 routes its errors back via r2 either way; answer from the inbound
+        # interface so the path a probe took is visible at hop 3 as well.
+        sh("sysctl", "-qw", "net.ipv4.icmp_errors_use_inbound_ifaddr=1", netns="r3")
+        sh("ip", "-n", "r1", "route", "replace", "203.0.113.0/24",
+           "nexthop", "via", "192.0.2.6", "nexthop", "via", "192.0.2.18")
+        sh("tc", "-n", "r1", "qdisc", "add", "dev", "c0", "root", "netem", "delay", "40ms")
+
+
+def nft(ns, chain_hook, rule):
+    sh("nft", "add", "table", "inet", "lab", netns=ns, check=False)
+    sh("nft", "add", "chain", "inet", "lab", chain_hook,
+       "{ type filter hook %s priority 0; }" % chain_hook, netns=ns, check=False)
+    sh("nft", "add", "rule", "inet", "lab", chain_hook, *rule.split(), netns=ns)
+
+
+# ---------------------------------------------------------------- running
+
+class Run:
+    def __init__(self, args, proc, elapsed, report):
+        self.args = args
+        self.stdout = proc.stdout
+        self.returncode = proc.returncode
+        self.elapsed = elapsed
+        self.report = report
+        self.hops = report.get("trace", []) if report else []
+        self.info = (report or {}).get("trace_info") or {}
+
+    def describe(self):
+        rows = ["%d:%s/%s%s" % (h.get("ttl", 0), h.get("addr") or "*", h.get("loss_pct", 0),
+                                (" " + h["annotation"]) if h.get("annotation") else "") for h in self.hops]
+        return "stop=%s rows=[%s] %.1fs" % (self.info.get("stop_reason"), ", ".join(rows), self.elapsed)
+
+
+class Lab:
+    def __init__(self, binary, workdir):
+        self.binary = binary
+        self.workdir = workdir
+        self.count = 0
+
+    def trace(self, *args, timeout=60):
+        self.count += 1
+        out = os.path.join(self.workdir, "run%d.json" % self.count)
+        cmd = [self.binary, "--no-color", "--traceroute", TARGET] + list(args) + ["--output", out]
+        start = time.monotonic()
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        elapsed = time.monotonic() - start
+        report = None
+        if os.path.exists(out):
+            with open(out, encoding="utf-8") as fh:
+                report = json.load(fh)
+        run = Run(cmd, proc, elapsed, report)
+        if report is None:
+            raise Failure("no JSON report (exit %d): %s" % (proc.returncode, proc.stdout[-500:]))
+        return run
+
+
+def expect(cond, run, what):
+    if not cond:
+        raise Failure("%s; %s" % (what, run.describe() if isinstance(run, Run) else run))
+
+
+def expect_clean(run, protocol_rows=4, addrs=(R1, R2, R3, TARGET)):
+    expect(run.info.get("stop_reason") == "destination", run, "expected destination")
+    expect(len(run.hops) == protocol_rows, run, "expected %d rows" % protocol_rows)
+    for hop, addr in zip(run.hops, addrs):
+        expect(hop.get("addr") == addr, run, "hop %d address" % hop.get("ttl", 0))
+        expect(hop.get("loss_pct") == 0, run, "hop %d loss" % hop.get("ttl", 0))
+        expect(hop.get("sent") == hop.get("received"), run, "hop %d sent/received" % hop.get("ttl", 0))
+    expect(run.hops[-1].get("reached") is True, run, "last row reached")
+
+
+# ---------------------------------------------------------------- scenarios
+
+def sc_base(lab, protocol):
+    build_topology()
+    extra = {"icmp": [], "udp": ["--protocol", "udp"], "tcp": ["--protocol", "tcp", "--destination-port", "80"]}
+    run = lab.trace(*FAST, "--max-hops", "10", *extra[protocol])
+    expect_clean(run)
+    kind = {"icmp": "echo-reply", "udp": "port-unreachable", "tcp": "tcp-rst"}[protocol]
+    expect(run.hops[-1]["responders"][0].get("reply") == kind, run, "reply kind " + kind)
+    expect(run.elapsed < 4.0, run, "a 3-probe trace takes about 2 s")
+
+
+def sc_back_to_back(lab, protocol):
+    """The old engine showed 60-80% false loss here (Linux ICMP rate limits:
+    burst 6, then one error per second per destination host)."""
+    build_topology()
+    for _ in range(3):
+        run = lab.trace(*FAST, "--max-hops", "10", *proto_args(protocol))
+        expect_clean(run)
+
+
+def sc_many_probes(lab):
+    build_topology()
+    run = lab.trace(*FAST, "--max-hops", "10", "--probes", "10")
+    expect_clean(run)
+
+
+def sc_slow_target(lab):
+    """100 ms to the target, three UDP runs back to back (design review C5)."""
+    build_topology()
+    sh("tc", "-n", "r3", "qdisc", "change", "dev", "b0", "root", "netem", "delay", "100ms")
+    for _ in range(3):
+        run = lab.trace(*FAST, "--max-hops", "10", "--protocol", "udp")
+        expect_clean(run)
+
+
+def sc_reject(lab, protocol):
+    build_topology()
+    nft("r2", "forward", "ip daddr %s reject with icmp type admin-prohibited" % TARGET)
+    extra = {"icmp": [], "udp": ["--protocol", "udp"], "tcp": ["--protocol", "tcp", "--destination-port", "443"]}
+    run = lab.trace(*FAST, "--max-hops", "12", *extra[protocol])
+    expect(run.info.get("stop_reason") == "unreachable", run, "expected unreachable")
+    expect(len(run.hops) == 3 and run.hops[2].get("annotation") == "!X", run, "!X at hop 3")
+    expect(run.hops[2].get("addr") == R2 and run.hops[2].get("reached") is False, run, "reject from r2")
+
+
+def sc_firewall_port_unreachable(lab):
+    """nft's default reject is port unreachable: a filter in ICMP/TCP mode,
+    the normal end of a UDP trace (design review C6)."""
+    build_topology()
+    nft("r2", "forward", "ip daddr %s reject" % TARGET)
+    for protocol, extra in (("icmp", []), ("tcp", ["--protocol", "tcp", "--destination-port", "443"])):
+        run = lab.trace(*FAST, "--max-hops", "12", *extra)
+        expect(run.info.get("stop_reason") == "unreachable", run, protocol + ": expected unreachable")
+        expect(run.hops[-1].get("annotation") == "!3" and run.hops[-1].get("reached") is False, run,
+               protocol + ": !3 at the filter")
+
+
+def sc_net_unreachable(lab, protocol):
+    build_topology()
+    sh("ip", "-n", "r3", "route", "del", "203.0.113.0/24")
+    extra = {"icmp": [], "udp": ["--protocol", "udp"]}[protocol]
+    run = lab.trace(*FAST, "--max-hops", "12", *extra)
+    expect(run.info.get("stop_reason") == "unreachable", run, "expected unreachable")
+    expect(len(run.hops) == 3 and run.hops[2].get("annotation") == "!N", run, "!N at hop 3")
+
+
+def sc_silent_target(lab):
+    build_topology()
+    nft("t", "input", "ip protocol udp drop")
+    run = lab.trace(*FAST, "--protocol", "udp")
+    expect(run.info.get("stop_reason") == "gap_limit", run, "expected gap_limit")
+    expect(len(run.hops) == 8, run, "3 routers + 5 silent rows")
+    expect(all(h.get("received") == 0 and h.get("sent") == 3 for h in run.hops[3:]), run,
+           "silent rows get all probes")
+    expect(run.elapsed < 9.0, run, "gap ends the trace in time")
+
+
+def sc_ecmp(lab):
+    build_topology(ecmp=True)
+    for protocol in ("udp", "tcp", "icmp", "udp", "tcp"):
+        run = lab.trace(*FAST, "--max-hops", "10", *proto_args(protocol))
+        expect(run.info.get("stop_reason") == "destination" and len(run.hops) == 4, run, "reaches the target")
+        hop2 = run.hops[1]
+        expect(len(hop2.get("responders", [])) == 1, run, "one flow, one path at the balancer")
+        expect(hop2.get("addr") in (R2, "192.0.2.18"), run, "hop 2 is r2 or r2b")
+        via_b = hop2.get("addr") != R2
+        expected3 = "192.0.2.22" if via_b else R3
+        expect(run.hops[2].get("addr") == expected3, run, "hop 3 on the same path")
+        # The r2b path has 40 ms extra delay: every probe of hops 2..4 shows it or none does.
+        for hop in run.hops[1:]:
+            slow = [rtt >= 40.0 for r in hop.get("responders", []) for rtt in r.get("rtts_ms", [])]
+            expect(slow and all(s == via_b for s in slow), run, "hop %d RTTs match the path" % hop["ttl"])
+        expect(all(h.get("loss_pct") == 0 for h in run.hops), run, "no loss")
+
+
+def sc_udp_open(lab, payload="pong"):
+    """The target answers UDP: data replies name no probe (serial mode).
+    An empty reply datagram is a reply too."""
+    build_topology(delay_ms=30)
+    responder = subprocess.Popen(
+        ["ip", "netns", "exec", "t", sys.executable, "-I", "-c",
+         "import socket\n"
+         "s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\n"
+         "s.bind(('203.0.113.10',33434))\n"
+         "while True:\n"
+         "    d,a=s.recvfrom(2048)\n"
+         "    s.sendto(b'%s',a)\n" % payload],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(0.3)
+        run = lab.trace(*FAST, "--max-hops", "10", "--protocol", "udp", "--destination-port", "33434")
+        expect(run.info.get("stop_reason") == "destination" and len(run.hops) == 4, run, "open port reached at 4")
+        expect(run.hops[3]["responders"][0].get("reply") == "udp-reply", run, "UDP data reply")
+        expect(all(h.get("loss_pct") == 0 and h.get("sent") == 3 for h in run.hops), run, "exact, no loss")
+    finally:
+        responder.kill()
+        responder.wait()
+
+
+def sc_tcp_open(lab):
+    build_topology()
+    listener = subprocess.Popen(
+        ["ip", "netns", "exec", "t", sys.executable, "-I", "-c",
+         "import socket,time\n"
+         "s=socket.socket()\n"
+         "s.bind(('203.0.113.10',8080))\n"
+         "s.listen(64)\n"
+         "time.sleep(120)\n"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(0.3)
+        run = lab.trace(*FAST, "--max-hops", "10", "--protocol", "tcp", "--destination-port", "8080")
+        expect_clean(run)
+        expect(run.hops[3]["responders"][0].get("reply") == "tcp-syn-ack", run, "SYN-ACK from the listener")
+    finally:
+        listener.kill()
+        listener.wait()
+
+
+def sc_concurrent(lab):
+    """Two traces at once share the raw ICMP socket's view of all replies."""
+    build_topology()
+    procs = []
+    outs = []
+    for i, protocol in enumerate(("icmp", "icmp", "udp", "tcp")):
+        out = os.path.join(lab.workdir, "conc%d.json" % i)
+        outs.append(out)
+        cmd = [lab.binary, "--no-color", "--traceroute", TARGET, *FAST, "--max-hops", "10",
+               *proto_args(protocol), "--output", out]
+        procs.append(subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True))
+    for proc in procs:
+        proc.communicate(timeout=60)
+    for out in outs:
+        with open(out, encoding="utf-8") as fh:
+            report = json.load(fh)
+        run = Run([], subprocess.CompletedProcess([], 0, "", ""), 0.0, report)
+        expect(run.info.get("stop_reason") == "destination" and len(run.hops) == 4, run, "concurrent run")
+        # Linux routers rate-limit per source host: four runs share the
+        # buckets, so allow loss but never a wrong address.
+        for hop, addr in zip(run.hops, (R1, R2, R3, TARGET)):
+            expect(hop.get("addr") in (addr, ""), run, "no foreign replies")
+
+
+def sc_cancel(lab):
+    build_topology()
+    nft("t", "input", "ip protocol udp drop")
+    out = os.path.join(lab.workdir, "cancel.json")
+    cmd = [lab.binary, "--no-color", "--traceroute", TARGET, *FAST, "--protocol", "udp", "--output", out]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    time.sleep(3.0)
+    sent = time.monotonic()
+    proc.send_signal(signal.SIGINT)
+    stdout, _ = proc.communicate(timeout=10)
+    waited = time.monotonic() - sent
+    if waited >= 1.0:
+        raise Failure("exit %.2f s after SIGINT" % waited)
+    if "interrupted" not in stdout:
+        raise Failure("no 'interrupted' summary: " + stdout[-400:])
+    with open(out, encoding="utf-8") as fh:
+        report = json.load(fh)
+    rows = report.get("trace", [])
+    if [h.get("ttl") for h in rows] != list(range(1, len(rows) + 1)) or len(rows) < 3:
+        raise Failure("rows after cancel: %s" % [h.get("ttl") for h in rows])
+    if (report.get("trace_info") or {}).get("stop_reason") != "cancelled":
+        raise Failure("stop_reason after cancel: %s" % report.get("trace_info"))
+
+
+def sc_hanging_resolver(lab):
+    """rDNS/ASN on with a resolver that never answers: rows wait at most the
+    lookup deadline, never the probing."""
+    build_topology()
+    with open("/run/resolv.conf", "w", encoding="ascii") as fh:
+        fh.write("nameserver 198.51.100.53\n")
+    sh("mount", "--bind", "/run/resolv.conf", "/etc/resolv.conf")
+    # Black hole on r1 (no ICMP back, so the resolver really hangs).
+    sh("ip", "-n", "r1", "route", "add", "blackhole", "198.51.100.53/32")
+    sh("ip", "route", "add", "198.51.100.53/32", "via", "192.0.2.2")
+    run = lab.trace("--timeout", "1000", "--max-hops", "10")
+    expect(run.info.get("stop_reason") == "destination" and len(run.hops) == 4, run, "reaches the target")
+    expect(run.elapsed < 6.0, run, "lookups bounded by their deadline")
+
+
+DNS_SERVER = r"""
+import socket, struct, sys, threading, time
+names = {
+    "2.2.0.192.in-addr.arpa": b"r1.lab.test",
+    "6.2.0.192.in-addr.arpa": None,            # answered after 5 s: past the deadline
+    "10.113.0.203.in-addr.arpa": b"t\x1b[31mevil\x07.lab.test",
+}
+log = open(sys.argv[1], "a")
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("127.0.0.1", 53))
+
+def encode(name):
+    out = b""
+    for label in name.split(b"."):
+        out += bytes([len(label)]) + label
+    return out + b"\0"
+
+def answer(data, addr, qname, qtype, end, delay):
+    if delay:
+        time.sleep(delay)
+    rdata = names.get(qname) if qtype == 12 else None
+    if rdata is None:
+        rdata = b"late.lab.test" if delay else None
+    header = struct.pack(">HHHHHH", struct.unpack(">H", data[:2])[0],
+                         0x8180 if rdata else 0x8183, 1, 1 if rdata else 0, 0, 0)
+    body = data[12:end]
+    if rdata:
+        r = encode(rdata)
+        body += b"\xc0\x0c" + struct.pack(">HHIH", 12, 1, 60, len(r)) + r
+    s.sendto(header + body, addr)
+
+while True:
+    data, addr = s.recvfrom(4096)
+    i, labels = 12, []
+    while i < len(data) and data[i] != 0:
+        labels.append(data[i + 1:i + 1 + data[i]].decode("ascii", "replace"))
+        i += 1 + data[i]
+    qname = ".".join(labels).lower()
+    qtype = struct.unpack(">H", data[i + 1:i + 3])[0]
+    log.write("%d %s\n" % (qtype, qname))
+    log.flush()
+    delay = 5.0 if qname in names and names[qname] is None else 0.0
+    threading.Thread(target=answer, args=(data, addr, qname, qtype, i + 5, delay), daemon=True).start()
+"""
+
+
+def sc_rdns(lab):
+    """Reverse DNS through c-ares against a local fake server: names arrive in
+    the rows, a slow answer is cut at --dns-timeout, NXDOMAIN gives no name,
+    control bytes never reach the terminal, and documentation addresses get no
+    ASN (TXT) query at all."""
+    build_topology()
+    with open("/run/resolv.conf", "w", encoding="ascii") as fh:
+        fh.write("nameserver 127.0.0.1\n")
+    sh("mount", "--bind", "/run/resolv.conf", "/etc/resolv.conf")
+    log = os.path.join(lab.workdir, "dns.log")
+    server = subprocess.Popen([sys.executable, "-I", "-c", DNS_SERVER, log],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(0.3)
+        run = lab.trace("--timeout", "1000", "--max-hops", "10", "--dns-timeout", "1000")
+    finally:
+        server.kill()
+        server.wait()
+    expect(run.info.get("stop_reason") == "destination" and len(run.hops) == 4, run, "reaches the target")
+    names = [h.get("hostname", "") for h in run.hops]
+    expect(names[0] == "r1.lab.test", run, "PTR name for hop 1: %r" % names)
+    expect(names[1] == "" and names[2] == "", run, "slow and NXDOMAIN lookups give no name: %r" % names)
+    expect(names[3] != "" and all(ord(c) >= 0x20 and ord(c) != 0x7F for c in names[3]), run,
+           "target name present and without control bytes: %r" % names[3])
+    expect("\x1b" not in run.stdout and "\x07" not in run.stdout, run, "no control bytes on the terminal")
+    expect(run.elapsed < 6.0, run, "slow lookup bounded by --dns-timeout")
+    with open(log, encoding="ascii", errors="replace") as fh:
+        queries = fh.read().split("\n")
+    expect(not any(q.startswith("16 ") for q in queries), run, "no TXT (ASN) query: %r" % queries)
+    expect(any(q == "12 2.2.0.192.in-addr.arpa" for q in queries), run, "PTR queries reached the server")
+
+
+def sc_max_hops(lab):
+    build_topology()
+    run = lab.trace(*FAST, "--max-hops", "2")
+    expect(run.info.get("stop_reason") == "max_hops" and len(run.hops) == 2, run, "two rows")
+
+
+SCENARIOS = {
+    "base-icmp": lambda lab: sc_base(lab, "icmp"),
+    "base-udp": lambda lab: sc_base(lab, "udp"),
+    "base-tcp": lambda lab: sc_base(lab, "tcp"),
+    "back-to-back-udp": lambda lab: sc_back_to_back(lab, "udp"),
+    "back-to-back-icmp": lambda lab: sc_back_to_back(lab, "icmp"),
+    "back-to-back-tcp": lambda lab: sc_back_to_back(lab, "tcp"),
+    "many-probes": sc_many_probes,
+    "slow-target": sc_slow_target,
+    "reject-udp": lambda lab: sc_reject(lab, "udp"),
+    "reject-icmp": lambda lab: sc_reject(lab, "icmp"),
+    "reject-tcp": lambda lab: sc_reject(lab, "tcp"),
+    "firewall-port-unreachable": sc_firewall_port_unreachable,
+    "net-unreachable-icmp": lambda lab: sc_net_unreachable(lab, "icmp"),
+    "net-unreachable-udp": lambda lab: sc_net_unreachable(lab, "udp"),
+    "silent-target": sc_silent_target,
+    "ecmp": sc_ecmp,
+    "udp-open": sc_udp_open,
+    "udp-open-empty": lambda lab: sc_udp_open(lab, payload=""),
+    "tcp-open": sc_tcp_open,
+    "concurrent": sc_concurrent,
+    "cancel": sc_cancel,
+    "hanging-resolver": sc_hanging_resolver,
+    "rdns": sc_rdns,
+    "max-hops": sc_max_hops,
+}
+
+
+# ---------------------------------------------------------------- plumbing
+
+def cap_eff():
+    with open("/proc/self/status", encoding="ascii") as fh:
+        for line in fh:
+            if line.startswith("CapEff:"):
+                return int(line.split()[1], 16)
+    return 0
+
+
+def inner(binary, name):
+    """Runs one scenario; already inside the namespaces."""
+    caps = cap_eff()
+    if not (caps >> 13) & 1 or not (caps >> 12) & 1:  # CAP_NET_RAW, CAP_NET_ADMIN
+        print("SKIP: no CAP_NET_RAW/CAP_NET_ADMIN in the lab namespace (CapEff=%x)" % caps)
+        return SKIP
+    sh("mount", "-t", "tmpfs", "tmpfs", "/run")
+    os.makedirs("/run/netns", exist_ok=True)
+    workdir = tempfile.mkdtemp(prefix="dn-lab-", dir="/run")
+    # A copy has no file capabilities, which would clear the ambient ones on exec.
+    copy = os.path.join(workdir, "dark_nexus")
+    shutil.copyfile(binary, copy)
+    os.chmod(copy, 0o755)
+    lab = Lab(copy, workdir)
+    try:
+        SCENARIOS[name](lab)
+    except Failure as err:
+        print("FAIL %s: %s" % (name, err))
+        return 1
+    except (LabError, subprocess.TimeoutExpired) as err:
+        print("ERROR %s: %s" % (name, err))
+        return 2
+    print("ok   %s" % name)
+    return 0
+
+
+def outer(binary, names, report_only):
+    if not sys.platform.startswith("linux"):
+        print("SKIP: Linux only")
+        return SKIP
+    for tool in ("unshare", "ip", "tc", "nft", "sysctl", "mount"):
+        if shutil.which(tool) is None:
+            print("SKIP: %s not found" % tool)
+            return SKIP
+    probe = subprocess.run(["unshare", "-U", "--map-user=%d" % os.getuid(), "--map-group=%d" % os.getgid(),
+                            "--keep-caps", "-n", "-m", "true"], capture_output=True, text=True)
+    if probe.returncode != 0:
+        print("SKIP: unprivileged user namespaces unavailable: " + probe.stderr.strip()[:200])
+        return SKIP
+    failed = []
+    for name in names:
+        cmd = ["unshare", "-U", "--map-user=%d" % os.getuid(), "--map-group=%d" % os.getgid(), "--keep-caps",
+               "-n", "-m", "--propagation", "private",
+               sys.executable, "-I", os.path.abspath(__file__), "--inner", binary, name]
+        start = time.monotonic()
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
+            output = (proc.stdout + proc.stderr).strip()
+            code = proc.returncode
+        except subprocess.TimeoutExpired:
+            output, code = "TIMEOUT %s" % name, 2
+        print("%s  (%.1f s)" % (output, time.monotonic() - start), flush=True)
+        if code == SKIP:
+            return SKIP
+        if code != 0:
+            failed.append(name)
+    print("%d/%d scenarios passed" % (len(names) - len(failed), len(names)))
+    if failed and not report_only:
+        print("failed: " + ", ".join(failed))
+        return 1
+    return 0
+
+
+def main(argv):
+    if len(argv) >= 4 and argv[1] == "--inner":
+        return inner(argv[2], argv[3])
+    if "--list" in argv:
+        print("\n".join(SCENARIOS))
+        return 0
+    if len(argv) < 2 or argv[1].startswith("-"):
+        print(__doc__)
+        return 2
+    binary = os.path.abspath(argv[1])
+    names = list(SCENARIOS)
+    if "--only" in argv:
+        wanted = argv[argv.index("--only") + 1].split(",")
+        unknown = [n for n in wanted if n not in SCENARIOS]
+        if unknown:
+            print("unknown scenario: " + ", ".join(unknown))
+            return 2
+        names = wanted
+    return outer(binary, names, "--report-only" in argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
