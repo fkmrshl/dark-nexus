@@ -205,6 +205,21 @@ struct TraceHop {
 };
 
 // How a traceroute ran and why it stopped.
+// One conclusion of the trace analyzer (src/trace_analyze.cpp).
+struct TraceFinding {
+    int ttl = 0;                  // first hop it is about; 0 = the whole trace
+    std::string kind;             // loss, rate_limited, late, silent_hop, rtt_spike, rtt_jump
+    std::string severity;         // info, warning
+    std::string text;             // one sentence
+};
+
+struct TraceAnalysis {
+    // clean, loss, filtered, unreachable, not_reached, no_reply, incomplete; "" = not analyzed
+    std::string verdict;
+    std::string summary;
+    std::vector<TraceFinding> findings;
+};
+
 struct TraceReport {
     std::string address;          // resolved target
     std::string protocol;         // icmp, udp, tcp
@@ -220,6 +235,7 @@ struct TraceReport {
              udp_unattributed = 0;
     bool serial_mode = false;     // open UDP port: probes above the last router sent one at a time
     std::string enrichment_error;
+    TraceAnalysis analysis;
 };
 
 // Generated candidates skipped before any candidate DNS query, by reason.

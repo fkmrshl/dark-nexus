@@ -1,5 +1,6 @@
 #include "../include/dark_nexus.hpp"
 #include "../include/security.hpp"
+#include "../include/trace_analyze.hpp"
 #include "../include/trace_runner.hpp"
 
 #include "../include/output.hpp"
@@ -309,6 +310,7 @@ void traceroute(const std::string& target, const TraceConfig& config) {
     info.udp_unattributed = outcome.counters.udp_unattributed;
     info.serial_mode = outcome.serial_mode;
     info.enrichment_error = outcome.enrich_error;
+    info.analysis = analyze_trace(info, hops);
     {
         std::lock_guard<std::mutex> lock(g_result_mtx);
         g_result.trace = hops;
@@ -324,6 +326,14 @@ void traceroute(const std::string& target, const TraceConfig& config) {
         std::cout << "  open UDP port: hops after the last router were probed one at a time\n";
     if (!outcome.enrich_error.empty())
         std::cout << "  name and AS lookups unavailable: " << sanitize(outcome.enrich_error) << '\n';
+    if (!info.analysis.verdict.empty()) {
+        std::cout << "\n  Analysis: " << sanitize(info.analysis.summary) << '\n';
+        for (const auto& finding : info.analysis.findings) {
+            std::cout << (finding.severity == "warning" ? "    ! " : "    - ");
+            if (finding.ttl > 0) std::cout << "hop " << finding.ttl << ": ";
+            std::cout << sanitize(finding.text) << '\n';
+        }
+    }
     std::cout << std::flush;
     LOG_INFO("traceroute", "done target=" + sanitize(target) + " hops=" + std::to_string(printed) +
                                " stop=" + trace::stop_reason_name(outcome.reason));

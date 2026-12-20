@@ -272,6 +272,16 @@ void write_trace_text(const ScanResult& r, std::ostream& out) {
             write_extension_lines(responder, out);
         }
     }
+    if (r.trace_info && !r.trace_info->analysis.verdict.empty()) {
+        const TraceAnalysis& analysis = r.trace_info->analysis;
+        out << "Analysis (" << sanitize_display(analysis.verdict) << "): " << sanitize_display(analysis.summary) << '\n';
+        for (const auto& finding : analysis.findings) {
+            // "  hop 3 [warning]: text", "  hop 2: text"; whole-trace findings: "  text".
+            std::string label = finding.ttl > 0 ? "hop " + std::to_string(finding.ttl) : std::string();
+            if (finding.severity == "warning") label += label.empty() ? "[warning]" : " [warning]";
+            out << "  " << (label.empty() ? std::string() : label + ": ") << sanitize_display(finding.text) << '\n';
+        }
+    }
 }
 
 void write_port_scan_text(const PortScanReport& scan, std::ostream& out) {

@@ -194,6 +194,23 @@ def expect(cond, run, what):
         raise Failure("%s; %s" % (what, run.describe() if isinstance(run, Run) else run))
 
 
+def analysis(run):
+    return run.info.get("analysis") or {}
+
+
+def expect_verdict(run, verdict, summary_part=None):
+    a = analysis(run)
+    expect(a.get("verdict") == verdict, run, "verdict %r, expected %r (%s)" % (a.get("verdict"), verdict,
+                                                                            a.get("summary")))
+    if summary_part:
+        expect(summary_part in a.get("summary", ""), run, "summary %r lacks %r" % (a.get("summary"), summary_part))
+    expect("Analysis: " in run.stdout, run, "no Analysis block on the terminal")
+
+
+def findings(run, kind):
+    return [f for f in analysis(run).get("findings", []) if f.get("kind") == kind]
+
+
 def expect_clean(run, protocol_rows=4, addrs=(R1, R2, R3, TARGET)):
     expect(run.info.get("stop_reason") == "destination", run, "expected destination")
     expect(len(run.hops) == protocol_rows, run, "expected %d rows" % protocol_rows)
@@ -213,6 +230,10 @@ def sc_base(lab, protocol):
     expect_clean(run)
     kind = {"icmp": "echo-reply", "udp": "port-unreachable", "tcp": "tcp-rst"}[protocol]
     expect(run.hops[-1]["responders"][0].get("reply") == kind, run, "reply kind " + kind)
+    expect_verdict(run, "clean", "Destination reached at hop 4")
+    expect(not analysis(run).get("findings"), run, "a clean lab path has no findings")
+    if protocol == "tcp":
+        expect("TCP port 80 is closed" in analysis(run)["summary"], run, "port state in the summary")
     expect(run.elapsed < 4.0, run, "a 3-probe trace takes about 2 s")
 
 
@@ -248,6 +269,7 @@ def sc_reject(lab, protocol):
     expect(run.info.get("stop_reason") == "unreachable", run, "expected unreachable")
     expect(len(run.hops) == 3 and run.hops[2].get("annotation") == "!X", run, "!X at hop 3")
     expect(run.hops[2].get("addr") == R2 and run.hops[2].get("reached") is False, run, "reject from r2")
+    expect_verdict(run, "filtered", "administratively prohibited (!X)")
 
 
 def sc_firewall_port_unreachable(lab):
@@ -260,6 +282,7 @@ def sc_firewall_port_unreachable(lab):
         expect(run.info.get("stop_reason") == "unreachable", run, protocol + ": expected unreachable")
         expect(run.hops[-1].get("annotation") == "!3" and run.hops[-1].get("reached") is False, run,
                protocol + ": !3 at the filter")
+        expect_verdict(run, "filtered", "port unreachable (!3)")
 
 
 def sc_net_unreachable(lab, protocol):
@@ -269,6 +292,7 @@ def sc_net_unreachable(lab, protocol):
     run = lab.trace(*FAST, "--max-hops", "12", *extra)
     expect(run.info.get("stop_reason") == "unreachable", run, "expected unreachable")
     expect(len(run.hops) == 3 and run.hops[2].get("annotation") == "!N", run, "!N at hop 3")
+    expect_verdict(run, "unreachable", "(!N)")
 
 
 def sc_silent_target(lab):
@@ -280,6 +304,8 @@ def sc_silent_target(lab):
     expect(all(h.get("received") == 0 and h.get("sent") == 3 for h in run.hops[3:]), run,
            "silent rows get all probes")
     expect(run.elapsed < 9.0, run, "gap ends the trace in time")
+    expect_verdict(run, "filtered", "Probes pass hop 3, then nothing answers for 5 hops")
+    expect(not findings(run, "silent_hop"), run, "the silent tail is not a silent router")
 
 
 def sc_ecmp(lab):
@@ -405,6 +431,8 @@ def sc_cancel(lab):
         raise Failure("rows after cancel: %s" % [h.get("ttl") for h in rows])
     if (report.get("trace_info") or {}).get("stop_reason") != "cancelled":
         raise Failure("stop_reason after cancel: %s" % report.get("trace_info"))
+    if ((report.get("trace_info") or {}).get("analysis") or {}).get("verdict") != "incomplete":
+        raise Failure("verdict after cancel: %s" % (report.get("trace_info") or {}).get("analysis"))
 
 
 def sc_hanging_resolver(lab):
@@ -548,6 +576,41 @@ def sc_max_hops(lab):
     build_topology()
     run = lab.trace(*FAST, "--max-hops", "2")
     expect(run.info.get("stop_reason") == "max_hops" and len(run.hops) == 2, run, "two rows")
+    expect_verdict(run, "not_reached", "--max-hops 2")
+
+
+def sc_rate_limited_router(lab):
+    """r2 sends only every third time-exceeded (control-plane policing): the
+    trace must call that rate limiting, not packet loss (the real-network
+    case: ICMP probes lost 67% at mid-path routers, UDP/TCP 0%)."""
+    build_topology()
+    nft("r2", "output", "icmp type time-exceeded numgen inc mod 3 != 0 drop")
+    run = lab.trace(*FAST, "--max-hops", "10")
+    expect(run.info.get("stop_reason") == "destination" and len(run.hops) == 4, run, "destination at hop 4")
+    expect(run.hops[1].get("received") == 1 and run.hops[1].get("sent") == 3, run, "r2 answers 1 of 3")
+    expect_verdict(run, "clean", "rate limiting, not loss")
+    rl = findings(run, "rate_limited")
+    expect(len(rl) == 1 and rl[0].get("ttl") == 2 and "not packet loss" in rl[0].get("text", ""), run,
+           "rate_limited finding at hop 2: %r" % rl)
+    expect(not findings(run, "loss"), run, "no loss finding")
+
+
+def sc_path_loss(lab):
+    """r2 drops one of three forwarded probes for hop 3 and for the target
+    (one counter per TTL, so the drops do not depend on probe order): loss
+    begins at hop 3 and persists to the destination."""
+    build_topology()
+    # TTL is already decremented in the forward hook: 1 = probes for hop 3, 2 = the target.
+    for ttl in (1, 2):
+        nft("r2", "forward", "ip daddr %s ip ttl %d numgen inc mod 3 == 0 drop" % (TARGET, ttl))
+    run = lab.trace(*FAST, "--max-hops", "10")
+    expect(run.info.get("stop_reason") == "destination" and len(run.hops) == 4, run, "destination at hop 4")
+    expect([h.get("received") for h in run.hops] == [3, 3, 2, 2], run, "received per hop")
+    expect_verdict(run, "loss", "lost from hop 3 on")
+    loss = findings(run, "loss")
+    expect(len(loss) == 1 and loss[0].get("ttl") == 3 and loss[0].get("severity") == "warning", run,
+           "loss finding at hop 3: %r" % loss)
+    expect("Analysis: " in run.stdout and "! hop 3:" in run.stdout, run, "warning line on the terminal")
 
 
 SCENARIOS = {
@@ -579,6 +642,8 @@ SCENARIOS = {
     "max-hops": sc_max_hops,
     "rfc5837-udp": lambda lab: sc_rfc5837(lab, "udp"),
     "rfc5837-icmp": lambda lab: sc_rfc5837(lab, "icmp"),
+    "rate-limited-router": sc_rate_limited_router,
+    "path-loss": sc_path_loss,
 }
 
 

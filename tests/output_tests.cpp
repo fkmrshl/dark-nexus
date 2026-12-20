@@ -329,10 +329,17 @@ bool test_trace_reports() {
     info.rate = 25; info.stop_reason = "destination"; info.reached = true; info.destination_ttl = 3;
     info.duration_ms = 1234.5; info.probes_sent = 9; info.replies = 7; info.udp_unattributed = 1;
     info.serial_mode = true; info.enrichment_error = "fixture";
+    info.analysis.verdict = "loss";
+    info.analysis.summary = "Loss at hop 2.";
+    info.analysis.findings = {{2, "loss", "warning", "3 of 3 probes lost."},
+                              {3, "rtt_spike", "info", "One slow probe."},
+                              {0, "late", "info", "Replies arrived late."}};
     result.trace_info = info;
 
     const json encoded = json(result);
     check(encoded.contains("trace_info"), "trace_info key present");
+    check(encoded["trace_info"]["analysis"]["findings"].size() == 3 &&
+              encoded["trace_info"]["analysis"]["verdict"] == "loss", "analysis in json");
     const auto decoded = encoded.get<ScanResult>();
     check(json(decoded) == encoded, "round trip");
     check(decoded.trace_info.has_value() && decoded.trace_info->serial_mode &&
@@ -342,6 +349,19 @@ bool test_trace_reports() {
               decoded.trace[0].responders[0].mpls[0].label == 16001 &&
               decoded.trace[0].responders[0].mpls[0].bottom, "mpls label round trip");
     check(decoded.trace.size() == 3 && decoded.trace[2].responders.size() == 2, "hop 3 responders");
+
+    {
+        const auto& a = decoded.trace_info->analysis;
+        check(a.verdict == "loss" && a.summary == "Loss at hop 2." && a.findings.size() == 3 &&
+                  a.findings[0].ttl == 2 && a.findings[0].kind == "loss" &&
+                  a.findings[0].severity == "warning" && a.findings[2].ttl == 0 &&
+                  a.findings[1].text == "One slow probe.", "analysis round trip");
+        json no_analysis = encoded;
+        no_analysis["trace_info"].erase("analysis");
+        const auto old = no_analysis.get<ScanResult>();
+        check(old.trace_info && old.trace_info->analysis.verdict.empty() &&
+                  old.trace_info->analysis.findings.empty(), "missing analysis loads empty");
+    }
 
     ScanResult plain = result;
     plain.trace_info.reset();
@@ -375,6 +395,24 @@ bool test_trace_reports() {
     check(text.find("r1.example.test") != std::string::npos, "text hostname");
     check(text.find("MTU 0") == std::string::npos, "no MTU 0");
     check(text.find("198.51.100.7  0.00 ms  AS64497") != std::string::npos, "text secondary responder ASN");
+
+    check(text.find("Analysis (loss): Loss at hop 2.\n  hop 2 [warning]: 3 of 3 probes lost.\n"
+                    "  hop 3: One slow probe.\n  Replies arrived late.\n") != std::string::npos,
+          "text analysis block");
+    {
+        ScanResult hostile = result;
+        hostile.trace_info->analysis.verdict = "x\x1b[2Jy";
+        hostile.trace_info->analysis.findings[0].text = "a\x1b[2Jb";
+        std::ostringstream hostile_out;
+        check(OutputWriter::write_stream(hostile, hostile_out, "txt") &&
+                  hostile_out.str().find('\x1b') == std::string::npos &&
+                  hostile_out.str().find("Analysis (") != std::string::npos, "analysis text sanitized");
+        ScanResult none = result;
+        none.trace_info->analysis = TraceAnalysis{};
+        std::ostringstream none_out;
+        check(OutputWriter::write_stream(none, none_out, "txt") &&
+                  none_out.str().find("Analysis") == std::string::npos, "no analysis block when empty");
+    }
 
     ScanResult unreachable = result;
     unreachable.trace_info->stop_reason = "unreachable";

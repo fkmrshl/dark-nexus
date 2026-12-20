@@ -1,0 +1,263 @@
+// Trace analyzer tests: each verdict and finding kind from hand-built hops,
+// plus robustness against unordered, partial or nonsensical (loaded) reports.
+#include "../include/trace_analyze.hpp"
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <limits>
+#include <string>
+#include <vector>
+
+namespace {
+
+#define CHECK(cond)                                                                       \
+    do {                                                                                  \
+        if (!(cond)) {                                                                    \
+            std::fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond); \
+            std::abort();                                                                 \
+        }                                                                                 \
+    } while (0)
+
+TraceHop hop(int ttl, int sent, int received, double rtt, const std::string& reply = "time-exceeded") {
+    TraceHop h;
+    h.ttl = ttl;
+    h.sent = sent;
+    h.received = received;
+    h.loss_pct = sent > 0 ? 100.0 * (sent - received) / sent : 0.0;
+    if (received > 0) {
+        h.addr = "192.0.2." + std::to_string(ttl);
+        h.min_rtt_ms = rtt;
+        h.avg_rtt_ms = rtt + 0.5;
+        TraceResponder r;
+        r.addr = h.addr;
+        r.replies = received;
+        r.reply = reply;
+        h.responders.push_back(r);
+    }
+    return h;
+}
+
+TraceHop dest(int ttl, int sent, int received, double rtt, const std::string& reply) {
+    TraceHop h = hop(ttl, sent, received, rtt, reply);
+    h.reached = received > 0;
+    return h;
+}
+
+TraceReport report(const std::string& protocol, const std::string& stop, int port = 0) {
+    TraceReport r;
+    r.protocol = protocol;
+    r.stop_reason = stop;
+    r.port = port;
+    r.timeout_ms = 1000;
+    r.max_hops = 30;
+    return r;
+}
+
+bool contains(const std::string& text, const std::string& part) { return text.find(part) != std::string::npos; }
+
+std::vector<const TraceFinding*> of_kind(const TraceAnalysis& a, const std::string& kind) {
+    std::vector<const TraceFinding*> out;
+    for (const auto& f : a.findings)
+        if (f.kind == kind) out.push_back(&f);
+    return out;
+}
+
+void clean_path() {
+    const auto a = analyze_trace(report("icmp", "destination"),
+                                 {hop(1, 3, 3, 1), hop(2, 3, 3, 2), hop(3, 3, 3, 3), dest(4, 3, 3, 4, "echo-reply")});
+    CHECK(a.verdict == "clean" && a.findings.empty());
+    CHECK(contains(a.summary, "Destination reached at hop 4") && contains(a.summary, "no packet loss"));
+    CHECK(!contains(a.summary, "rate limiting"));
+}
+
+// The real-network case: ICMP probes lose 2 of 3 at mid-path routers while
+// the path itself loses nothing. This must not be called packet loss.
+void rate_limited_routers() {
+    const auto a = analyze_trace(report("icmp", "destination"),
+                                 {hop(1, 3, 3, 1), hop(2, 3, 1, 9), hop(3, 3, 1, 10), hop(4, 3, 3, 11),
+                                  dest(5, 3, 3, 12, "echo-reply")});
+    CHECK(a.verdict == "clean" && of_kind(a, "loss").empty());
+    const auto rl = of_kind(a, "rate_limited");
+    CHECK(rl.size() == 2U && rl[0]->ttl == 2 && rl[1]->ttl == 3 && rl[0]->severity == "info");
+    CHECK(contains(rl[0]->text, "67%") && contains(rl[0]->text, "not packet loss"));
+    CHECK(contains(a.summary, "rate limiting, not loss"));
+}
+
+void persistent_loss() {
+    // Loss starts at hop 3 and carries on; hop 2 answers all.
+    auto a = analyze_trace(report("udp", "destination", 33434),
+                           {hop(1, 10, 10, 1), hop(2, 10, 10, 2), hop(3, 10, 7, 3), hop(4, 10, 8, 4),
+                            dest(5, 10, 7, 5, "port-unreachable")});
+    CHECK(a.verdict == "loss");
+    auto loss = of_kind(a, "loss");
+    CHECK(loss.size() == 1U && loss[0]->ttl == 3 && loss[0]->severity == "warning");
+    CHECK(contains(loss[0]->text, "from hop 3 (30%)") && contains(loss[0]->text, "destination (30%)"));
+    CHECK(!contains(loss[0]->text, "--probes"));
+    CHECK(contains(a.summary, "lost from hop 3 on (destination 30%)"));
+    // Hop 3 loses more than hop 4 and the destination, but the loss persists:
+    // only the excess over later hops is called rate limiting.
+    auto rl = of_kind(a, "rate_limited");
+    CHECK(rl.size() == 1U && rl[0]->ttl == 3 && contains(rl[0]->text, "the difference is not packet loss"));
+
+    // A silent router inside the lossy stretch neither starts nor breaks it.
+    a = analyze_trace(report("icmp", "destination"),
+                      {hop(1, 3, 3, 1), hop(2, 3, 2, 2), hop(3, 3, 0, 0), hop(4, 3, 2, 4), dest(5, 3, 2, 5, "echo-reply")});
+    loss = of_kind(a, "loss");
+    CHECK(a.verdict == "loss" && loss.size() == 1U && loss[0]->ttl == 2);
+    CHECK(contains(loss[0]->text, "--probes 10"));  // 3 probes: weak evidence
+    CHECK(of_kind(a, "silent_hop").size() == 1U);
+}
+
+void loss_only_at_destination() {
+    auto a = analyze_trace(report("udp", "destination", 33434),
+                           {hop(1, 3, 3, 1), hop(2, 3, 3, 2), dest(3, 3, 2, 3, "port-unreachable")});
+    auto loss = of_kind(a, "loss");
+    CHECK(a.verdict == "loss" && loss.size() == 1U && loss[0]->ttl == 3);
+    CHECK(contains(loss[0]->text, "answered 2 of 3") && contains(loss[0]->text, "hop 2 before it answered all"));
+    CHECK(contains(loss[0]->text, "ICMP rate limit"));
+    a = analyze_trace(report("tcp", "destination", 443),
+                      {hop(1, 3, 3, 1), dest(2, 3, 2, 3, "tcp-syn-ack")});
+    loss = of_kind(a, "loss");
+    CHECK(loss.size() == 1U && !contains(loss[0]->text, "ICMP rate limit"));
+    CHECK(contains(a.summary, "TCP port 443 is open"));
+    // The destination as the only responding hop.
+    a = analyze_trace(report("icmp", "destination"), {dest(1, 3, 1, 1, "echo-reply")});
+    loss = of_kind(a, "loss");
+    CHECK(loss.size() == 1U && !contains(loss[0]->text, "before it"));
+}
+
+void silent_and_late() {
+    auto a = analyze_trace(report("icmp", "destination"),
+                           {hop(1, 3, 3, 1), hop(2, 3, 0, 0), hop(3, 3, 0, 0), hop(4, 3, 3, 4), hop(5, 3, 0, 0),
+                            dest(6, 3, 3, 6, "echo-reply")});
+    const auto silent = of_kind(a, "silent_hop");
+    CHECK(a.verdict == "clean" && silent.size() == 2U);
+    CHECK(silent[0]->ttl == 2 && contains(silent[0]->text, "Hops 2-3 do not answer"));
+    CHECK(silent[1]->ttl == 5 && contains(silent[1]->text, "Hop 5 does not answer"));
+
+    TraceHop slow = hop(2, 3, 2, 2);
+    slow.late = 1;
+    a = analyze_trace(report("icmp", "destination"), {hop(1, 3, 3, 1), slow, dest(3, 3, 3, 3, "echo-reply")});
+    const auto late = of_kind(a, "late");
+    CHECK(late.size() == 1U && late[0]->ttl == 2 && contains(late[0]->text, "1 reply from hop 2") &&
+          contains(late[0]->text, "1000 ms") && contains(late[0]->text, "--timeout"));
+}
+
+void rtt_steps() {
+    // A spike at hop 3 that later hops do not carry.
+    auto a = analyze_trace(report("icmp", "destination"),
+                           {hop(1, 3, 3, 1), hop(2, 3, 3, 2), hop(3, 3, 3, 80), hop(4, 3, 3, 3),
+                            dest(5, 3, 3, 4, "echo-reply")});
+    CHECK(of_kind(a, "rtt_spike").size() == 1U && of_kind(a, "rtt_spike")[0]->ttl == 3);
+    CHECK(of_kind(a, "rtt_jump").empty() && contains(of_kind(a, "rtt_spike")[0]->text, "78.0 ms slower than hop 2"));
+    // A lasting jump at hop 3: reported once, not again for later hops.
+    a = analyze_trace(report("icmp", "destination"),
+                      {hop(1, 3, 3, 1), hop(2, 3, 3, 2), hop(3, 3, 3, 80), hop(4, 3, 3, 81),
+                       dest(5, 3, 3, 82, "echo-reply")});
+    const auto jump = of_kind(a, "rtt_jump");
+    CHECK(jump.size() == 1U && jump[0]->ttl == 3 && of_kind(a, "rtt_spike").empty());
+    CHECK(contains(jump[0]->text, "78.0 ms between hop 2 and hop 3 and stays higher"));
+    // A jump right at the destination.
+    a = analyze_trace(report("icmp", "destination"), {hop(1, 3, 3, 1), dest(2, 3, 3, 60, "echo-reply")});
+    CHECK(of_kind(a, "rtt_jump").size() == 1U && contains(of_kind(a, "rtt_jump")[0]->text, "the destination (hop 2)"));
+    // Small steps, and steps below half of a large base, are noise.
+    a = analyze_trace(report("icmp", "destination"),
+                      {hop(1, 3, 3, 1), hop(2, 3, 3, 9), hop(3, 3, 3, 100), hop(4, 3, 3, 140),
+                       dest(5, 3, 3, 141, "echo-reply")});
+    const auto j2 = of_kind(a, "rtt_jump");
+    CHECK(j2.size() == 1U && j2[0]->ttl == 3);  // 9 -> 100 counts, 100 -> 140 (< 50%) does not
+    // The step after a spike is measured from the hop before the spike:
+    // 10 -> (300) -> 40 is a lasting 30 ms jump between hops 1 and 3.
+    a = analyze_trace(report("icmp", "destination"),
+                      {hop(1, 3, 3, 10), hop(2, 3, 3, 300), hop(3, 3, 3, 40), dest(4, 3, 3, 41, "echo-reply")});
+    CHECK(of_kind(a, "rtt_spike").size() == 1U && of_kind(a, "rtt_spike")[0]->ttl == 2);
+    CHECK(of_kind(a, "rtt_jump").size() == 1U &&
+          contains(of_kind(a, "rtt_jump")[0]->text, "30.0 ms between hop 1 and hop 3"));
+}
+
+void not_reached() {
+    // Silent tail after the last router: filtered.
+    std::vector<TraceHop> hops = {hop(1, 3, 3, 1), hop(2, 3, 3, 2), hop(3, 3, 3, 3)};
+    for (int t = 4; t <= 8; ++t) hops.push_back(hop(t, 3, 0, 0));
+    auto a = analyze_trace(report("icmp", "gap_limit"), hops);
+    CHECK(a.verdict == "filtered" && contains(a.summary, "Probes pass hop 3, then nothing answers for 5 hops"));
+    CHECK(contains(a.summary, "ICMP probes") && contains(a.summary, "--protocol tcp"));
+    CHECK(of_kind(a, "silent_hop").empty());  // nothing answers after them
+    a = analyze_trace(report("tcp", "gap_limit", 80), hops);
+    CHECK(contains(a.summary, "--protocol icmp"));
+
+    // Unreachable codes.
+    auto unreach = [](const std::string& code, int mtu = 0) {
+        TraceHop h = hop(3, 3, 3, 3, "unreachable");
+        h.annotation = code;
+        h.mtu = mtu;
+        return analyze_trace(report("udp", "unreachable", 33434), {hop(1, 3, 3, 1), hop(2, 3, 3, 2), h});
+    };
+    a = unreach("!X");
+    CHECK(a.verdict == "filtered" && contains(a.summary, "Hop 3 rejects") && contains(a.summary, "(!X)") &&
+          contains(a.summary, "UDP probes"));
+    CHECK(unreach("!C").verdict == "filtered" && unreach("!3").verdict == "filtered");
+    a = unreach("!N");
+    CHECK(a.verdict == "unreachable" && contains(a.summary, "no route to the destination network (!N)"));
+    CHECK(contains(unreach("!H").summary, "(!H)"));
+    CHECK(contains(unreach("!F", 1400).summary, "next-hop MTU 1400"));
+    CHECK(contains(unreach("!14").summary, "unreachable from hop 3 (!14)"));
+    a = unreach("!\x1b[2J");  // a loaded report: unknown text is not copied
+    CHECK(a.verdict == "unreachable" && !contains(a.summary, "\x1b") && contains(a.summary, "from hop 3."));
+
+    // Max hops while routers still answer.
+    a = analyze_trace(report("udp", "max_hops"), {hop(1, 3, 3, 1), hop(2, 3, 3, 2)});
+    CHECK(a.verdict == "not_reached" && contains(a.summary, "--max-hops 30"));
+    // Nothing answered at all.
+    a = analyze_trace(report("udp", "gap_limit"), {hop(1, 3, 0, 0), hop(2, 3, 0, 0)});
+    CHECK(a.verdict == "no_reply");
+    // Interrupted.
+    a = analyze_trace(report("udp", "cancelled"), {hop(1, 3, 3, 1)});
+    CHECK(a.verdict == "incomplete" && contains(a.summary, "interrupted"));
+    CHECK(analyze_trace(report("udp", "error"), {}).verdict == "incomplete");
+}
+
+void port_states() {
+    CHECK(contains(analyze_trace(report("tcp", "destination", 22), {dest(1, 3, 3, 1, "tcp-rst")}).summary,
+                   "TCP port 22 is closed"));
+    CHECK(contains(analyze_trace(report("udp", "destination", 53), {dest(1, 3, 3, 1, "udp-reply")}).summary,
+                   "UDP port 53 answered"));
+    CHECK(!contains(analyze_trace(report("udp", "destination", 53), {dest(1, 3, 3, 1, "port-unreachable")}).summary,
+                    "port 53"));
+}
+
+// Loaded reports can hold anything: unordered rows, unmeasured rows,
+// NaN or negative numbers, more replies than probes, rows after the target.
+void robustness() {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    TraceHop odd = hop(2, 3, 5, nan);
+    odd.avg_rtt_ms = std::numeric_limits<double>::infinity();
+    TraceHop negative = hop(3, 3, -4, 1);
+    TraceHop unmeasured = hop(4, 0, 0, 0);
+    TraceHop after = hop(9, 3, 1, 1);  // beyond the destination: ignored
+    std::vector<TraceHop> hops = {after, dest(5, 3, 3, 5, "echo-reply"), unmeasured, negative, odd, hop(1, 3, 3, 1)};
+    auto a = analyze_trace(report("bogus\x1b", "destination"), hops);
+    CHECK(a.verdict == "clean" && contains(a.summary, "hop 5"));
+    for (const auto& f : a.findings) CHECK(f.ttl <= 5);
+    CHECK(analyze_trace(TraceReport{}, {}).verdict == "no_reply");
+    TraceHop huge = hop(1, std::numeric_limits<int>::max(), 1, 1e300);
+    a = analyze_trace(report("icmp", "destination"), {huge, dest(2, 3, 3, -1, "echo-reply")});
+    CHECK(a.verdict == "clean");
+}
+
+}  // namespace
+
+int main() {
+    clean_path();
+    rate_limited_routers();
+    persistent_loss();
+    loss_only_at_destination();
+    silent_and_late();
+    rtt_steps();
+    not_reached();
+    port_states();
+    robustness();
+    std::puts("trace_analyze_tests: ok");
+    return 0;
+}

@@ -126,7 +126,9 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TraceMplsLabel, label, tc, botto
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TraceInterfaceInfo, role, ifindex, addr, name, mtu)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TraceResponder, addr, hostname, asn, replies, rtts_ms, min_rtt_ms, avg_rtt_ms, max_rtt_ms, stddev_ms, jitter_ms, reply, icmp_type, icmp_code, mpls, interfaces)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TraceHop, ttl, addr, hostname, avg_rtt_ms, loss_pct, asn, sent, received, late, duplicates, min_rtt_ms, max_rtt_ms, jitter_ms, reached, annotation, mtu, responders)
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TraceReport, address, protocol, port, max_hops, probes, parallel_hops, probe_interval_ms, timeout_ms, gap_limit, rate, stop_reason, error, reached, destination_ttl, duration_ms, probes_sent, send_retries, replies, unmatched, duplicates, late, udp_unattributed, serial_mode, enrichment_error)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TraceFinding, ttl, kind, severity, text)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TraceAnalysis, verdict, summary, findings)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TraceReport, address, protocol, port, max_hops, probes, parallel_hops, probe_interval_ms, timeout_ms, gap_limit, rate, stop_reason, error, reached, destination_ttl, duration_ms, probes_sent, send_retries, replies, unmatched, duplicates, late, udp_unattributed, serial_mode, enrichment_error, analysis)
 
 inline void to_json(json& j, const PortScanReport& scan) {
     j = json{{"protocol", scan.protocol}, {"open_count", scan.open_count}, {"scanned_count", scan.scanned_count},

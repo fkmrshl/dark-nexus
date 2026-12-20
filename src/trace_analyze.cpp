@@ -1,0 +1,298 @@
+#include "../include/trace_analyze.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <iomanip>
+#include <limits>
+#include <sstream>
+#include <string>
+
+namespace {
+
+// An RTT step counts when it is at least this large and this share of the
+// previous hop's RTT: small steps are queueing noise.
+constexpr double kJumpFloorMs = 10.0;
+constexpr double kJumpRatio = 0.5;
+// Below this many probes a single lost probe is a large percentage.
+constexpr int kFirmProbes = 10;
+constexpr std::size_t kNone = std::numeric_limits<std::size_t>::max();
+
+bool responding(const TraceHop& h) { return h.sent > 0 && h.received > 0; }
+
+int lost(const TraceHop& h) { return h.sent > h.received && h.received >= 0 ? h.sent - h.received : 0; }
+
+double loss_of(const TraceHop& h) {
+    return h.sent > 0 ? 100.0 * static_cast<double>(lost(h)) / static_cast<double>(h.sent) : 0.0;
+}
+
+// Path latency estimate of a hop: the minimum RTT, else the average; < 0 when unknown.
+double rtt_of(const TraceHop& h) {
+    if (std::isfinite(h.min_rtt_ms) && h.min_rtt_ms >= 0.0) return h.min_rtt_ms;
+    if (std::isfinite(h.avg_rtt_ms) && h.avg_rtt_ms >= 0.0) return h.avg_rtt_ms;
+    return -1.0;
+}
+
+std::string pct(double value) {
+    std::ostringstream out;
+    out << std::fixed << std::setprecision(0) << value << '%';
+    return out.str();
+}
+
+std::string ms(double value) {
+    std::ostringstream out;
+    out << std::fixed << std::setprecision(1) << value;
+    return out.str();
+}
+
+std::string hop_name(int ttl) { return "hop " + std::to_string(ttl); }
+
+// Protocol and annotation come from the report, which may be a loaded file:
+// only known values are copied into the text.
+std::string protocol_word(const std::string& protocol) {
+    if (protocol == "icmp") return "ICMP";
+    if (protocol == "udp") return "UDP";
+    if (protocol == "tcp") return "TCP";
+    return "the";
+}
+
+bool known_annotation(const std::string& a) {
+    if (a.size() < 2U || a.size() > 4U || a[0] != '!') return false;
+    return std::all_of(a.begin() + 1, a.end(), [](char c) {
+        return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+    });
+}
+
+std::string retry_hint(const std::string& protocol) {
+    if (protocol == "tcp") return " Another --destination-port or ICMP probes (--protocol icmp) may get through.";
+    return " TCP probes to an open port (--protocol tcp --destination-port 443) often get through.";
+}
+
+void add(TraceAnalysis& a, int ttl, const char* kind, const char* severity, std::string text) {
+    a.findings.push_back(TraceFinding{ttl, kind, severity, std::move(text)});
+}
+
+}  // namespace
+
+TraceAnalysis analyze_trace(const TraceReport& info, const std::vector<TraceHop>& hops) {
+    TraceAnalysis a;
+
+    // Measured rows in TTL order (a loaded report may be unordered).
+    std::vector<const TraceHop*> rows;
+    for (const TraceHop& h : hops)
+        if (h.sent > 0) rows.push_back(&h);
+    std::stable_sort(rows.begin(), rows.end(),
+                     [](const TraceHop* x, const TraceHop* y) { return x->ttl < y->ttl; });
+    const std::size_t n = rows.size();
+
+    std::size_t dest = kNone;
+    std::size_t last_reply = kNone;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (responding(*rows[i])) last_reply = i;
+        if (rows[i]->reached && responding(*rows[i])) {
+            dest = i;
+            break;  // nothing beyond the destination is part of the path
+        }
+    }
+    const std::size_t end = dest != kNone ? dest + 1U : n;
+
+    // Persistent loss: walking back from the destination, every responding
+    // hop loses probes. Silent routers in between neither start nor break it.
+    std::size_t loss_origin = kNone;
+    if (dest != kNone && lost(*rows[dest]) > 0) {
+        loss_origin = dest;
+        for (std::size_t j = dest; j-- > 0;) {
+            if (!responding(*rows[j])) continue;
+            if (lost(*rows[j]) == 0) break;
+            loss_origin = j;
+        }
+        const TraceHop& d = *rows[dest];
+        std::string text;
+        if (loss_origin == dest) {
+            text = "The destination answered " + std::to_string(d.received) + " of " + std::to_string(d.sent) +
+                   " probes";
+            for (std::size_t j = dest; j-- > 0;)
+                if (responding(*rows[j])) {
+                    text += ", while " + hop_name(rows[j]->ttl) + " before it answered all";
+                    break;
+                }
+            if (info.protocol != "tcp")
+                text += "; the target's own ICMP rate limit can cause this as well (TCP probes are not limited)";
+            text += ".";
+        } else {
+            text = "Probes are lost from " + hop_name(rows[loss_origin]->ttl) + " (" +
+                   pct(loss_of(*rows[loss_origin])) + ") on to the destination (" + pct(loss_of(d)) +
+                   "): packet loss on the path starts there.";
+        }
+        if (d.sent < kFirmProbes)
+            text += " Only " + std::to_string(d.sent) + " probes per hop: rerun with --probes " +
+                    std::to_string(kFirmProbes) + " or more for a firmer number.";
+        add(a, rows[loss_origin]->ttl, "loss", "warning", std::move(text));
+    }
+
+    // Loss that later hops do not show is the router limiting its own ICMP.
+    bool rate_limited = false;
+    for (std::size_t i = 0; i < end; ++i) {
+        const TraceHop& h = *rows[i];
+        if (!responding(h) || lost(h) == 0 || i == dest) continue;
+        double later = -1.0;
+        for (std::size_t j = i + 1U; j < end; ++j)
+            if (responding(*rows[j])) later = later < 0.0 ? loss_of(*rows[j]) : std::min(later, loss_of(*rows[j]));
+        if (later < 0.0 || later >= loss_of(h)) continue;
+        rate_limited = true;
+        std::string text = hop_name(h.ttl) + " leaves " + pct(loss_of(h)) + " of probes unanswered, later hops " +
+                           (later == 0.0 ? std::string("answer all of theirs") : "only " + pct(later)) +
+                           ": the router limits or deprioritizes its own ICMP replies";
+        text += later == 0.0 ? "; this is not packet loss." : "; the difference is not packet loss.";
+        add(a, h.ttl, "rate_limited", "info", std::move(text));
+    }
+
+    // Replies after the timeout were counted as lost.
+    for (std::size_t i = 0; i < end; ++i) {
+        const TraceHop& h = *rows[i];
+        if (h.late <= 0 || lost(h) == 0) continue;
+        std::string text = std::to_string(h.late) + " repl" + (h.late == 1 ? "y" : "ies") + " from " +
+                           hop_name(h.ttl) + " arrived after the timeout";
+        if (info.timeout_ms > 0) text += " (" + std::to_string(info.timeout_ms) + " ms)";
+        text += " and counted as lost: a larger --timeout shows the real figure.";
+        add(a, h.ttl, "late", "info", std::move(text));
+    }
+
+    // Silent routers that traffic passes through (a later hop answers).
+    for (std::size_t i = 0; i < end;) {
+        if (responding(*rows[i]) || !rows[i]->annotation.empty()) {
+            ++i;
+            continue;
+        }
+        std::size_t j = i;
+        while (j < end && !responding(*rows[j]) && rows[j]->annotation.empty()) ++j;
+        bool passes = false;
+        for (std::size_t k = j; k < end; ++k) passes = passes || responding(*rows[k]);
+        if (passes) {
+            const int first = rows[i]->ttl;
+            const int last = rows[j - 1U]->ttl;
+            const std::string which =
+                first == last ? "Hop " + std::to_string(first) : "Hops " + std::to_string(first) + "-" + std::to_string(last);
+            add(a, first, "silent_hop", "info",
+                which + (first == last ? " does" : " do") +
+                    " not answer (no ICMP time-exceeded, or it is filtered), but later hops do: traffic passes through.");
+        }
+        i = j;
+    }
+
+    // RTT steps between consecutive responding hops.
+    std::size_t prev = kNone;
+    for (std::size_t i = 0; i < end; ++i) {
+        const double rtt = responding(*rows[i]) ? rtt_of(*rows[i]) : -1.0;
+        if (rtt < 0.0) continue;
+        if (prev == kNone) {
+            prev = i;
+            continue;
+        }
+        const double base = rtt_of(*rows[prev]);
+        const double step = rtt - base;
+        const double threshold = std::max(kJumpFloorMs, kJumpRatio * base);
+        if (step < threshold) {
+            prev = i;
+            continue;
+        }
+        double later = -1.0;
+        for (std::size_t j = i + 1U; j < end; ++j) {
+            const double r = responding(*rows[j]) ? rtt_of(*rows[j]) : -1.0;
+            if (r >= 0.0) later = later < 0.0 ? r : std::min(later, r);
+        }
+        const int ttl = rows[i]->ttl;
+        if (later >= 0.0 && later < rtt - threshold / 2.0) {
+            // A spike: compare the next hops with the hop before it.
+            add(a, ttl, "rtt_spike", "info",
+                hop_name(ttl) + " answers " + ms(step) + " ms slower than " + hop_name(rows[prev]->ttl) +
+                    ", but later hops are faster again: slow ICMP generation on that router or a different "
+                    "return path, not delay on the path.");
+            continue;
+        }
+        if (later >= 0.0 || i == dest) {
+            add(a, ttl, "rtt_jump", "info",
+                "RTT grows by " + ms(step) + " ms between " + hop_name(rows[prev]->ttl) + " and " +
+                    (i == dest ? "the destination (" + hop_name(ttl) + ")" : hop_name(ttl)) +
+                    (i == dest ? std::string(": a long or busy link before it.")
+                               : std::string(" and stays higher: a long or busy link starts there.")));
+        }
+        prev = i;
+    }
+    std::stable_sort(a.findings.begin(), a.findings.end(),
+                     [](const TraceFinding& x, const TraceFinding& y) { return x.ttl < y.ttl; });
+
+    // Whole-trace verdict.
+    const std::string proto = protocol_word(info.protocol);
+    if (info.stop_reason == "cancelled" || info.stop_reason == "error") {
+        a.verdict = "incomplete";
+        a.summary = std::string("The trace ") +
+                    (info.stop_reason == "cancelled" ? "was interrupted" : "stopped on an error") +
+                    " before it finished; the findings cover the hops measured so far.";
+    } else if (dest != kNone) {
+        const TraceHop& d = *rows[dest];
+        a.summary = "Destination reached at " + hop_name(d.ttl);
+        const std::string reply = d.responders.empty() ? std::string() : d.responders.front().reply;
+        const std::string port = std::to_string(info.port);
+        if (reply == "tcp-syn-ack") a.summary += "; TCP port " + port + " is open";
+        else if (reply == "tcp-rst") a.summary += "; TCP port " + port + " is closed";
+        else if (reply == "udp-reply") a.summary += "; UDP port " + port + " answered";
+        if (loss_origin != kNone) {
+            a.verdict = "loss";
+            a.summary += "; probes are lost from " + hop_name(rows[loss_origin]->ttl) + " on (destination " +
+                         pct(loss_of(d)) + ").";
+        } else {
+            a.verdict = "clean";
+            a.summary += "; no packet loss on the path.";
+            if (rate_limited) a.summary += " Unanswered probes at routers are ICMP rate limiting, not loss.";
+        }
+    } else if (info.stop_reason == "unreachable") {
+        const TraceHop* r = nullptr;
+        for (std::size_t i = n; i-- > 0;)
+            if (!rows[i]->annotation.empty()) {
+                r = rows[i];
+                break;
+            }
+        const std::string code = r != nullptr && known_annotation(r->annotation) ? r->annotation : std::string();
+        const std::string where = r != nullptr ? hop_name(r->ttl) : std::string("a router");
+        const std::string where_cap = r != nullptr ? "Hop " + std::to_string(r->ttl) : std::string("A router");
+        if (code == "!X" || code == "!C") {
+            a.verdict = "filtered";
+            a.summary = where_cap + " rejects the probes as administratively prohibited (" + code + "): a firewall filters " +
+                        proto + " probes there." + retry_hint(info.protocol);
+        } else if (code == "!3") {
+            a.verdict = "filtered";
+            a.summary = where_cap + " answers with port unreachable (!3) instead of the destination: a firewall reject "
+                        "rule." + retry_hint(info.protocol);
+        } else if (code == "!N") {
+            a.verdict = "unreachable";
+            a.summary = where_cap + " has no route to the destination network (!N).";
+        } else if (code == "!H") {
+            a.verdict = "unreachable";
+            a.summary = where_cap + " cannot reach the destination host (!H): no route, or the host does not answer "
+                        "ARP/neighbor discovery.";
+        } else if (code == "!F") {
+            a.verdict = "unreachable";
+            a.summary = where_cap + " needs to fragment but the probes forbid it (!F)" +
+                        (r != nullptr && r->mtu > 0 ? ", next-hop MTU " + std::to_string(r->mtu) : std::string()) + ".";
+        } else {
+            a.verdict = "unreachable";
+            a.summary = "The destination is unreachable from " + where + (code.empty() ? "" : " (" + code + ")") + ".";
+        }
+    } else if (last_reply == kNone) {
+        a.verdict = "no_reply";
+        a.summary = "No hop answered any probe: the first router or a local firewall drops the probes or their "
+                    "replies.";
+    } else if (last_reply + 1U < n) {
+        a.verdict = "filtered";
+        a.summary = "Probes pass " + hop_name(rows[last_reply]->ttl) + ", then nothing answers for " +
+                    std::to_string(n - last_reply - 1U) + " hop" + (n - last_reply - 1U == 1U ? "" : "s") +
+                    ": a firewall at or before the destination drops " + proto + " probes or their replies." +
+                    retry_hint(info.protocol);
+    } else {
+        a.verdict = "not_reached";
+        a.summary = "The last hop measured still answers as a router: the destination is further away" +
+                    (info.max_hops > 0 ? " than --max-hops " + std::to_string(info.max_hops) : std::string()) + ".";
+    }
+    return a;
+}
