@@ -71,7 +71,7 @@ bool valid_config(const CoreConfig& c, std::string* why) {
     if (c.timeout.count() < 1 || c.timeout.count() > 600000) return bad("timeout must be 1..600000 ms");
     if (c.gap_limit < 1 || c.gap_limit > 255) return bad("gap limit must be 1..255");
     if (c.here_factor < 1 || c.near_factor < 1 || c.min_wait.count() < 1) return bad("bad adaptive wait");
-    if (c.key_base < 1U || static_cast<std::size_t>(c.key_base) + kMaxProbeRecords > 0xFFFEU)
+    if (c.key_base < 1U || static_cast<std::size_t>(c.key_base) + (kMaxProbeRecords - 1U) > 0xFFFEU)
         return bad("key base out of range");
     if (c.icmp_checksum == 0U || c.icmp_checksum == 0xFFFFU) return bad("bad ICMP checksum");
     if (c.protocol != kProtoIcmp && (c.sport == 0U || c.dport == 0U)) return bad("ports required");
@@ -330,7 +330,9 @@ void TraceCore::on_icmp(const std::uint8_t* data, std::size_t size, TimePoint rx
     std::optional<std::size_t> index;
 
     if (m.type == kIcmpEchoReply) {
-        if (cfg_.protocol != kProtoIcmp || m.code != 0U || m.echo_id != cfg_.ident) {
+        // Only the target answers our echo requests; a raw ICMP socket also sees
+        // every other host's echo replies (other pings, other traces).
+        if (cfg_.protocol != kProtoIcmp || m.code != 0U || m.echo_id != cfg_.ident || m.ip.src != cfg_.target) {
             ++counters_.unmatched;
             return;
         }
@@ -776,6 +778,9 @@ HopRow TraceCore::build_row(int ttl) const {
     for (const std::size_t index : h.probes) {
         const Probe& p = probes_[index];
         if (p.state != ProbeState::Answered && p.state != ProbeState::Expired) continue;
+        // A provisional loss has not waited the full timeout; only rows flushed
+        // by Ctrl-C or an error contain one, and there it is not a loss yet.
+        if (p.state == ProbeState::Expired && p.provisional) continue;
         ++row.sent;
         if (p.state != ProbeState::Answered) continue;
         ++row.received;

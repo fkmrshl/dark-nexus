@@ -211,7 +211,14 @@ void traceroute(const std::string& target, const TraceConfig& config) {
     request.enrich.rdns = cfg.resolve_dns;
     request.enrich.asn = cfg.as_lookup;
     request.enrich.lookup_timeout = trace::Millis(cfg.dns_timeout_ms);
+    // c-ares doubles the per-try timeout each round and randomizes it down to
+    // half, so `tries` tries last at least timeout * 2^(tries-1): pick enough
+    // tries that the resolver keeps trying until the lookup deadline.
     request.enrich.resolver_timeout_ms = std::min(1000, cfg.dns_timeout_ms);
+    request.enrich.resolver_tries = 2;
+    while (request.enrich.resolver_tries < 4 &&
+           (request.enrich.resolver_timeout_ms << (request.enrich.resolver_tries - 1)) < cfg.dns_timeout_ms)
+        ++request.enrich.resolver_tries;
 
     print_header("Traceroute · " + sanitize(target));
     std::cout << "  " << target_ip << "  " << proto_label(cfg.protocol);

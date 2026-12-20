@@ -110,6 +110,8 @@ Options parse(const std::vector<std::string>& args) {
     bool delimiter = false;
     bool explicit_target = false;
     bool port_selection = false;
+    // --rate limits depend on the module, which may be named after the flag.
+    std::string rate_text;
     auto once = [&](const std::string& key, const std::string& spelling) {
         if (!seen.insert(key).second) throw Error("duplicate or conflicting option: " + spelling);
     };
@@ -264,7 +266,7 @@ Options parse(const std::vector<std::string>& args) {
             scope("portscan");
         } else if (flag == "--rate") {
             once("rate", flag);
-            options.rate = integer(value(), 1, 100000, flag);
+            rate_text = value();
             scope("portscan traceroute");
         } else if (flag == "--retries") {
             once("retries", flag);
@@ -478,8 +480,9 @@ Options parse(const std::vector<std::string>& args) {
         while (names >> name) allowed = allowed || options.module == name;
         if (!allowed) throw Error(item.first + " is only available for " + item.second);
     }
+    if (seen.count("rate"))
+        options.rate = integer(rate_text, 1, options.module == "traceroute" ? 1000 : 100000, "--rate");
     if (options.module == "traceroute") {
-        if (options.rate > 1000) throw Error("--rate must be from 1 to 1000 for traceroute");
         if (!seen.count("dns-timeout")) options.dns_timeout_ms = 2000;
         if (options.protocol == "tcp" && !seen.count("destination-port")) options.destination_port = 80;
     }

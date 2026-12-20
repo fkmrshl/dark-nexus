@@ -5,8 +5,9 @@ network namespaces, without root and without touching the host network.
     h (192.0.2.1) - r1 - r2 - r3 - t (203.0.113.10)        RFC 5737 only
                       \\- r2b -/                            (ECMP scenarios)
 
-The script re-executes itself inside `unshare -U -n -m --keep-caps` (a new user,
-network and mount namespace, mapped to the caller's own uid), so CAP_NET_RAW and
+The script re-executes itself inside `unshare -U -n -m -p --keep-caps` (a new
+user, network, mount and PID namespace, mapped to the caller's own uid; every
+process of a scenario dies with it), so CAP_NET_RAW and
 CAP_NET_ADMIN exist only there. Each scenario gets a fresh set of namespaces.
 Exit status: 0 all passed, 1 a scenario failed, 77 the lab cannot run here
 (no user namespaces, missing ip/tc/nft/unshare), as CTest's SKIP_RETURN_CODE.
@@ -117,6 +118,21 @@ def build_topology(ecmp=False, delay_ms=2):
         sh("tc", "-n", "r1", "qdisc", "add", "dev", "c0", "root", "netem", "delay", "40ms")
 
 
+def install_resolver(text):
+    """Points the system resolver at `text`, in this mount namespace only."""
+    target = os.path.realpath("/etc/resolv.conf")
+    if os.path.islink("/etc/resolv.conf") and target.startswith("/run/"):
+        # systemd-resolved, resolvconf, NetworkManager: the link leads into
+        # /run, which is our private tmpfs now.
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "w", encoding="ascii") as fh:
+            fh.write(text)
+        return
+    with open("/run/resolv.conf", "w", encoding="ascii") as fh:
+        fh.write(text)
+    sh("mount", "--bind", "/run/resolv.conf", "/etc/resolv.conf")
+
+
 def nft(ns, chain_hook, rule):
     sh("nft", "add", "table", "inet", "lab", netns=ns, check=False)
     sh("nft", "add", "chain", "inet", "lab", chain_hook,
@@ -148,7 +164,7 @@ class Lab:
         self.workdir = workdir
         self.count = 0
 
-    def trace(self, *args, timeout=60):
+    def trace(self, *args, timeout=60, expect_code=0):
         self.count += 1
         out = os.path.join(self.workdir, "run%d.json" % self.count)
         cmd = [self.binary, "--no-color", "--traceroute", TARGET] + list(args) + ["--output", out]
@@ -162,6 +178,10 @@ class Lab:
         run = Run(cmd, proc, elapsed, report)
         if report is None:
             raise Failure("no JSON report (exit %d): %s" % (proc.returncode, proc.stdout[-500:]))
+        # A sanitizer report at exit (ASan/LSan builds) changes only the exit code.
+        if proc.returncode != expect_code:
+            raise Failure("exit %d, expected %d: %s" % (proc.returncode, expect_code,
+                                                         (proc.stdout + proc.stderr)[-800:]))
         return run
 
 
@@ -276,7 +296,7 @@ def sc_ecmp(lab):
         expect(all(h.get("loss_pct") == 0 for h in run.hops), run, "no loss")
 
 
-def sc_udp_open(lab, payload="pong"):
+def sc_udp_open(lab, reply="b'pong'"):
     """The target answers UDP: data replies name no probe (serial mode).
     An empty reply datagram is a reply too."""
     build_topology(delay_ms=30)
@@ -287,7 +307,7 @@ def sc_udp_open(lab, payload="pong"):
          "s.bind(('203.0.113.10',33434))\n"
          "while True:\n"
          "    d,a=s.recvfrom(2048)\n"
-         "    s.sendto(b'%s',a)\n" % payload],
+         "    s.sendto(%s,a)\n" % reply],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         time.sleep(0.3)
@@ -325,14 +345,22 @@ def sc_concurrent(lab):
     build_topology()
     procs = []
     outs = []
-    for i, protocol in enumerate(("icmp", "icmp", "udp", "tcp")):
-        out = os.path.join(lab.workdir, "conc%d.json" % i)
-        outs.append(out)
-        cmd = [lab.binary, "--no-color", "--traceroute", TARGET, *FAST, "--max-hops", "10",
-               *proto_args(protocol), "--output", out]
-        procs.append(subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True))
-    for proc in procs:
-        proc.communicate(timeout=60)
+    try:
+        for i, protocol in enumerate(("icmp", "icmp", "udp", "tcp")):
+            out = os.path.join(lab.workdir, "conc%d.json" % i)
+            outs.append(out)
+            cmd = [lab.binary, "--no-color", "--traceroute", TARGET, *FAST, "--max-hops", "10",
+                   *proto_args(protocol), "--output", out]
+            procs.append(subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True))
+        for proc in procs:
+            stdout, _ = proc.communicate(timeout=60)
+            if proc.returncode != 0:
+                raise Failure("concurrent run exit %d: %s" % (proc.returncode, stdout[-800:]))
+    finally:
+        for proc in procs:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
     for out in outs:
         with open(out, encoding="utf-8") as fh:
             report = json.load(fh)
@@ -350,13 +378,20 @@ def sc_cancel(lab):
     out = os.path.join(lab.workdir, "cancel.json")
     cmd = [lab.binary, "--no-color", "--traceroute", TARGET, *FAST, "--protocol", "udp", "--output", out]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    time.sleep(3.0)
-    sent = time.monotonic()
-    proc.send_signal(signal.SIGINT)
-    stdout, _ = proc.communicate(timeout=10)
-    waited = time.monotonic() - sent
+    try:
+        time.sleep(3.0)
+        sent = time.monotonic()
+        proc.send_signal(signal.SIGINT)
+        stdout, _ = proc.communicate(timeout=10)
+        waited = time.monotonic() - sent
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
     if waited >= 1.0:
         raise Failure("exit %.2f s after SIGINT" % waited)
+    if proc.returncode != 130:
+        raise Failure("exit %d after SIGINT, expected 130: %s" % (proc.returncode, stdout[-800:]))
     if "interrupted" not in stdout:
         raise Failure("no 'interrupted' summary: " + stdout[-400:])
     with open(out, encoding="utf-8") as fh:
@@ -372,9 +407,7 @@ def sc_hanging_resolver(lab):
     """rDNS/ASN on with a resolver that never answers: rows wait at most the
     lookup deadline, never the probing."""
     build_topology()
-    with open("/run/resolv.conf", "w", encoding="ascii") as fh:
-        fh.write("nameserver 198.51.100.53\n")
-    sh("mount", "--bind", "/run/resolv.conf", "/etc/resolv.conf")
+    install_resolver("nameserver 198.51.100.53\n")
     # Black hole on r1 (no ICMP back, so the resolver really hangs).
     sh("ip", "-n", "r1", "route", "add", "blackhole", "198.51.100.53/32")
     sh("ip", "route", "add", "198.51.100.53/32", "via", "192.0.2.2")
@@ -385,11 +418,15 @@ def sc_hanging_resolver(lab):
 
 DNS_SERVER = r"""
 import socket, struct, sys, threading, time
-names = {
-    "2.2.0.192.in-addr.arpa": b"r1.lab.test",
-    "6.2.0.192.in-addr.arpa": None,            # answered after 5 s: past the deadline
-    "10.113.0.203.in-addr.arpa": b"t\x1b[31mevil\x07.lab.test",
-}
+if sys.argv[2] == "slow":
+    # Answered after 3.5 s: inside a 5 s --dns-timeout, beyond 2 c-ares tries.
+    names = {"2.2.0.192.in-addr.arpa": (3.5, b"r1.lab.test")}
+else:
+    names = {
+        "2.2.0.192.in-addr.arpa": (0.0, b"r1.lab.test"),
+        "6.2.0.192.in-addr.arpa": (5.0, b"late.lab.test"),  # past the deadline
+        "10.113.0.203.in-addr.arpa": (0.0, b"t\x1b[31mevil\x07.lab.test"),
+    }
 log = open(sys.argv[1], "a")
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 s.bind(("127.0.0.1", 53))
@@ -400,12 +437,10 @@ def encode(name):
         out += bytes([len(label)]) + label
     return out + b"\0"
 
-def answer(data, addr, qname, qtype, end, delay):
+def answer(data, addr, qname, qtype, end):
+    delay, rdata = names.get(qname, (0.0, None)) if qtype == 12 else (0.0, None)
     if delay:
         time.sleep(delay)
-    rdata = names.get(qname) if qtype == 12 else None
-    if rdata is None:
-        rdata = b"late.lab.test" if delay else None
     header = struct.pack(">HHHHHH", struct.unpack(">H", data[:2])[0],
                          0x8180 if rdata else 0x8183, 1, 1 if rdata else 0, 0, 0)
     body = data[12:end]
@@ -424,8 +459,7 @@ while True:
     qtype = struct.unpack(">H", data[i + 1:i + 3])[0]
     log.write("%d %s\n" % (qtype, qname))
     log.flush()
-    delay = 5.0 if qname in names and names[qname] is None else 0.0
-    threading.Thread(target=answer, args=(data, addr, qname, qtype, i + 5, delay), daemon=True).start()
+    threading.Thread(target=answer, args=(data, addr, qname, qtype, i + 5), daemon=True).start()
 """
 
 
@@ -435,11 +469,9 @@ def sc_rdns(lab):
     control bytes never reach the terminal, and documentation addresses get no
     ASN (TXT) query at all."""
     build_topology()
-    with open("/run/resolv.conf", "w", encoding="ascii") as fh:
-        fh.write("nameserver 127.0.0.1\n")
-    sh("mount", "--bind", "/run/resolv.conf", "/etc/resolv.conf")
+    install_resolver("nameserver 127.0.0.1\n")
     log = os.path.join(lab.workdir, "dns.log")
-    server = subprocess.Popen([sys.executable, "-I", "-c", DNS_SERVER, log],
+    server = subprocess.Popen([sys.executable, "-I", "-c", DNS_SERVER, log, "basic"],
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         time.sleep(0.3)
@@ -459,6 +491,26 @@ def sc_rdns(lab):
         queries = fh.read().split("\n")
     expect(not any(q.startswith("16 ") for q in queries), run, "no TXT (ASN) query: %r" % queries)
     expect(any(q == "12 2.2.0.192.in-addr.arpa" for q in queries), run, "PTR queries reached the server")
+
+
+def sc_rdns_slow(lab):
+    """A 3.5 s answer arrives within --dns-timeout 5000: the resolver must keep
+    retrying that long (c-ares tries scale with the deadline)."""
+    build_topology()
+    install_resolver("nameserver 127.0.0.1\n")
+    log = os.path.join(lab.workdir, "dns.log")
+    server = subprocess.Popen([sys.executable, "-I", "-c", DNS_SERVER, log, "slow"],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(0.3)
+        run = lab.trace("--timeout", "1000", "--max-hops", "10", "--no-asn", "--dns-timeout", "5000")
+    finally:
+        server.kill()
+        server.wait()
+    expect(run.info.get("stop_reason") == "destination" and len(run.hops) == 4, run, "reaches the target")
+    expect(run.hops[0].get("hostname") == "r1.lab.test", run,
+           "slow PTR answer used: %r" % [h.get("hostname", "") for h in run.hops])
+    expect(run.elapsed < 9.0, run, "bounded by --dns-timeout")
 
 
 def sc_max_hops(lab):
@@ -485,12 +537,14 @@ SCENARIOS = {
     "silent-target": sc_silent_target,
     "ecmp": sc_ecmp,
     "udp-open": sc_udp_open,
-    "udp-open-empty": lambda lab: sc_udp_open(lab, payload=""),
+    "udp-open-empty": lambda lab: sc_udp_open(lab, reply="b''"),
+    "udp-open-large": lambda lab: sc_udp_open(lab, reply="b'x'*5000"),
     "tcp-open": sc_tcp_open,
     "concurrent": sc_concurrent,
     "cancel": sc_cancel,
     "hanging-resolver": sc_hanging_resolver,
     "rdns": sc_rdns,
+    "rdns-slow": sc_rdns_slow,
     "max-hops": sc_max_hops,
 }
 
@@ -540,14 +594,15 @@ def outer(binary, names, report_only):
             print("SKIP: %s not found" % tool)
             return SKIP
     probe = subprocess.run(["unshare", "-U", "--map-user=%d" % os.getuid(), "--map-group=%d" % os.getgid(),
-                            "--keep-caps", "-n", "-m", "true"], capture_output=True, text=True)
+                            "--keep-caps", "-n", "-m", "-p", "-f", "true"], capture_output=True, text=True)
     if probe.returncode != 0:
         print("SKIP: unprivileged user namespaces unavailable: " + probe.stderr.strip()[:200])
         return SKIP
     failed = []
     for name in names:
+        # -p -f --kill-child: every process of a scenario dies with it.
         cmd = ["unshare", "-U", "--map-user=%d" % os.getuid(), "--map-group=%d" % os.getgid(), "--keep-caps",
-               "-n", "-m", "--propagation", "private",
+               "-n", "-m", "--propagation", "private", "-p", "-f", "--kill-child",
                sys.executable, "-I", os.path.abspath(__file__), "--inner", binary, name]
         start = time.monotonic()
         try:

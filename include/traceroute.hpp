@@ -14,7 +14,7 @@ struct TraceConfig {
     int probe_interval_ms = 1000;  // between probes of one hop, 0..60000
     int rate              = 25;    // probes per second overall, 1..1000
     int gap_limit         = 5;     // stop after this many silent hops in a row, 1..255
-    int dst_port          = 33434; // UDP/TCP destination port
+    int dst_port          = 33434; // UDP/TCP destination port (the CLI uses 80 for TCP)
     int dns_timeout_ms    = 2000;  // per reverse-DNS / ASN lookup
     bool resolve_dns      = true;
     bool detect_mtu       = true;

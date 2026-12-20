@@ -11,6 +11,7 @@
 #include <cerrno>
 #include <cstring>
 #include <ctime>
+#include <algorithm>
 #include <deque>
 #include <random>
 #include <stdexcept>
@@ -141,7 +142,9 @@ struct Datagram {
     sockaddr_in from{};
 };
 
-Datagram receive(int fd, std::uint8_t* buffer, std::size_t capacity) {
+// allow_truncated: a datagram larger than the buffer still counts (the UDP
+// socket needs only the sender and the time, never the payload).
+Datagram receive(int fd, std::uint8_t* buffer, std::size_t capacity, bool allow_truncated) {
     Datagram d;
     iovec iov{};
     iov.iov_base = buffer;
@@ -162,7 +165,7 @@ Datagram receive(int fd, std::uint8_t* buffer, std::size_t capacity) {
         d.status = (errno == EAGAIN || errno == EWOULDBLOCK) ? Datagram::Status::Empty : Datagram::Status::Skip;
         return d;
     }
-    if ((msg.msg_flags & MSG_TRUNC) != 0) {
+    if ((msg.msg_flags & MSG_TRUNC) != 0 && !allow_truncated) {
         d.status = Datagram::Status::Skip;  // larger than any reply we care about
         return d;
     }
@@ -175,7 +178,7 @@ Datagram receive(int fd, std::uint8_t* buffer, std::size_t capacity) {
         }
     }
     d.status = Datagram::Status::Data;
-    d.length = static_cast<std::size_t>(n);
+    d.length = std::min(static_cast<std::size_t>(n), capacity);  // n is the full size under MSG_TRUNC
     return d;
 }
 
@@ -355,7 +358,8 @@ TraceOutcome run_trace(const TraceRequest& request, const RowSink& sink, const s
             if ((p.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) clear_socket_error(p.fd);
             if ((p.revents & POLLIN) == 0) continue;
             for (std::size_t n = 0; n < kDrainLimit; ++n) {
-                const Datagram d = receive(p.fd, buffer, sizeof(buffer));
+                const bool udp_socket = p.fd == port_fd.get() && request.protocol == kProtoUdp;
+                const Datagram d = receive(p.fd, buffer, sizeof(buffer), udp_socket);
                 if (d.status == Datagram::Status::Empty) break;
                 if (d.status == Datagram::Status::Skip) continue;
                 const TimePoint rx = Clock::now();

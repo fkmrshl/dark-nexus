@@ -99,8 +99,9 @@ bool ByteWriter::be16_at(std::size_t offset, std::uint16_t value) {
 }
 
 std::uint32_t ones_sum(const std::uint8_t* data, std::size_t length, std::uint32_t seed) {
-    // Fold as we go so arbitrarily long input cannot overflow 32 bits.
-    std::uint32_t sum = seed;
+    // Fold the seed and fold as we go, so neither a large seed nor long input
+    // can overflow 32 bits and lose an end-around carry.
+    std::uint32_t sum = (seed & 0xFFFFU) + (seed >> 16U);
     std::size_t i = 0;
     for (; i + 1U < length; i += 2U) {
         sum += (static_cast<std::uint32_t>(data[i]) << 8U) | static_cast<std::uint32_t>(data[i + 1U]);
@@ -147,6 +148,9 @@ constexpr std::uint16_t kMoreFragments = 0x2000U;
 constexpr std::size_t kIpHeaderLength = 20;
 constexpr std::size_t kIcmpHeaderLength = 8;
 constexpr std::size_t kRfc4884MinimumOriginal = 128;
+// IPv4 header + 8 transport bytes (RFC 792): a smaller RFC 4884 length cannot
+// describe our quote, so it is treated as garbage in the unused byte.
+constexpr std::size_t kMinimumQuote = 28;
 
 std::uint32_t pseudo_header_sum(std::uint32_t src, std::uint32_t dst, std::uint8_t protocol,
                                 std::size_t length) {
@@ -398,7 +402,7 @@ bool parse_icmp_datagram(const std::uint8_t* data, std::size_t size, IcmpMessage
         const std::size_t original = static_cast<std::size_t>(byte5) * 4U;  // RFC 4884 length
         ByteReader body;
         icmp.sub(rest, body);
-        if (original > 0U) {
+        if (original >= kMinimumQuote) {
             if (original <= rest) {
                 quote_length = original;
                 if (original >= kRfc4884MinimumOriginal && original < rest) {

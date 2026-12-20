@@ -472,6 +472,17 @@ void invalid_cases() {
     rejects({"--portscan", "x", "--dns-timeout", "100"}, "--dns-timeout scope portscan");
     check(cli::parse({"--portscan", "x", "--rate", "100000"}).rate == 100000,
           "portscan --rate 100000 still accepted");
+    // The traceroute range is named even when --rate comes before the module.
+    for (const std::vector<std::string>& args : {std::vector<std::string>{"--traceroute", "x", "--rate", "200000"},
+                                                 std::vector<std::string>{"--rate", "5000", "--traceroute", "x"}}) {
+        try {
+            (void)cli::parse(args);
+            check(false, "traceroute --rate above 1000 rejected");
+        } catch (const cli::Error& error) {
+            check(std::string(error.what()).find("1 to 1000") != std::string::npos,
+                  "traceroute --rate error names 1..1000");
+        }
+    }
     const std::vector<std::pair<std::string, std::string>> port_flags = {
         {"--ports", "80"}, {"--top-ports", "100"}, {"--exclude", "80"}, {"--timing", "3"},
         {"--retries", "0"}, {"--banner-timeout", "10"}, {"--udp", ""}, {"--connect", ""},

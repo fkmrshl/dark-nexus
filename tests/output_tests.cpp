@@ -317,7 +317,7 @@ bool test_trace_reports() {
     h2.ttl = 2; h2.avg_rtt_ms = -1; h2.loss_pct = 100; h2.sent = 3; h2.received = 0;
     TraceResponder d1, d2;
     d1.addr = "192.0.2.1"; d1.replies = 2;
-    d2.addr = "198.51.100.7"; d2.replies = 1;
+    d2.addr = "198.51.100.7"; d2.replies = 1; d2.asn = "AS64497";
     TraceHop h3;
     h3.ttl = 3; h3.addr = "192.0.2.1"; h3.reached = true; h3.mtu = 1400; h3.sent = 3; h3.received = 3;
     h3.avg_rtt_ms = 3.0;
@@ -374,6 +374,21 @@ bool test_trace_reports() {
     check(text.find("198.51.100.7") != std::string::npos, "text extra responder");
     check(text.find("r1.example.test") != std::string::npos, "text hostname");
     check(text.find("MTU 0") == std::string::npos, "no MTU 0");
+    check(text.find("198.51.100.7  0.00 ms  AS64497") != std::string::npos, "text secondary responder ASN");
+
+    ScanResult unreachable = result;
+    unreachable.trace_info->stop_reason = "unreachable";
+    unreachable.trace[2].annotation = "!X";
+    std::ostringstream stop_row;
+    check(OutputWriter::write_stream(unreachable, stop_row, "txt") &&
+              stop_row.str().find("Trace  udp to 192.0.2.1, unreachable !X at hop 3\n") != std::string::npos,
+          "text unreachable stop names code and hop");
+    unreachable.trace.clear();
+    std::ostringstream no_rows;
+    check(OutputWriter::write_stream(unreachable, no_rows, "txt") &&
+              no_rows.str().find("Trace  udp to 192.0.2.1, unreachable\n") != std::string::npos &&
+              no_rows.str().find("hop 0") == std::string::npos,
+          "text unreachable without rows");
     return ok;
 }
 

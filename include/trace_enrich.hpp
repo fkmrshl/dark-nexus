@@ -62,7 +62,9 @@ public:
 
     // Starts the lookups for a newly seen responder (once per address).
     void add(std::uint32_t addr, TimePoint now);
-    // Issues queued follow-up queries (AS names). Call once per loop turn.
+    // Issues queued follow-up queries (AS names). Call once per loop turn,
+    // before next_deadline(): process() can queue new names, and
+    // next_deadline() does not account for queued (not yet issued) ones.
     void pump(TimePoint now);
     void append_pollfds(std::vector<pollfd>& fds) const;
     // Handles poll results for the entries appended by append_pollfds and

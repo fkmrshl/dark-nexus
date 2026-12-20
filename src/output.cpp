@@ -190,8 +190,13 @@ std::string trace_avg_text(double ms) {
 std::string trace_stop_text(const TraceReport& info, const std::vector<TraceHop>& trace) {
     if (info.stop_reason == "destination")
         return "destination reached at hop " + std::to_string(info.destination_ttl);
-    if (info.stop_reason == "unreachable")
-        return "unreachable at hop " + std::to_string(trace.empty() ? 0 : trace.back().ttl);
+    if (info.stop_reason == "unreachable") {
+        // The stop row is the last annotated one (normally the last row).
+        for (auto it = trace.rbegin(); it != trace.rend(); ++it)
+            if (!it->annotation.empty())
+                return "unreachable " + sanitize_display(it->annotation) + " at hop " + std::to_string(it->ttl);
+        return "unreachable";
+    }
     if (info.stop_reason == "gap_limit") return std::to_string(info.gap_limit) + " silent hops";
     if (info.stop_reason == "max_hops") return "max hops reached";
     if (info.stop_reason == "cancelled") return "interrupted";
@@ -208,7 +213,8 @@ void write_trace_text(const ScanResult& r, std::ostream& out) {
     out << '\n';
     for (const auto& hop : r.trace) {
         out << hop.ttl;
-        if (hop.received == 0 && hop.addr.empty()) {
+        const bool silent = hop.received == 0 && hop.addr.empty();
+        if (silent) {
             out << "  *";
             if (!hop.annotation.empty()) out << "  " << sanitize_display(hop.annotation);
             out << '\n';
@@ -221,11 +227,14 @@ void write_trace_text(const ScanResult& r, std::ostream& out) {
             if (hop.mtu != 0) out << "  MTU " << hop.mtu;
             out << '\n';
         }
-        for (const auto& responder : hop.responders) {
-            if (responder.addr == hop.addr) continue;
+        // The hop line shows the primary responder (the first one); list the rest.
+        for (std::size_t i = silent ? 0U : 1U; i < hop.responders.size(); ++i) {
+            const TraceResponder& responder = hop.responders[i];
             out << "    " << sanitize_display(responder.addr);
             if (!responder.hostname.empty()) out << "  " << sanitize_display(responder.hostname);
-            out << "  " << trace_avg_text(responder.avg_rtt_ms) << " ms\n";
+            out << "  " << trace_avg_text(responder.avg_rtt_ms) << " ms";
+            if (!responder.asn.empty()) out << "  " << sanitize_display(responder.asn);
+            out << '\n';
         }
     }
 }

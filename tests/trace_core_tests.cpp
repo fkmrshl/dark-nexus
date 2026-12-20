@@ -924,6 +924,65 @@ void replies_above_the_stop() {
     CHECK(trace::valid_config(slow));
 }
 
+// Final review: echo replies only from the target, provisional losses are not
+// losses in rows flushed by Ctrl-C, and the key range boundary.
+void final_review_rules() {
+    const TimePoint t{};
+    auto echo_from = [](std::uint32_t from, const trace::OutgoingProbe& probe) {
+        const Bytes p(probe.packet.bytes.begin(),
+                      probe.packet.bytes.begin() + static_cast<std::ptrdiff_t>(probe.packet.length));
+        Bytes body(p.begin() + 28, p.end());
+        return icmp_message(from, 0, 0, body, get16(p, 24), get16(p, 26));
+    };
+    {
+        trace::CoreConfig cfg = core_config(trace::kProtoIcmp);
+        cfg.probes = 1;
+        cfg.max_hops = 3;
+        trace::TraceCore core(cfg);
+        auto probe = core.next_probe(t);
+        CHECK(probe && probe->ttl == 1);
+        if (!probe) return;
+        core.on_sent(probe->index, t, std::nullopt);
+        // Same ident and sequence, but from another host (a colliding ping).
+        Bytes foreign = echo_from(router_addr(7), *probe);
+        core.on_icmp(foreign.data(), foreign.size(), t + Ms(5), std::nullopt);
+        CHECK(core.counters().unmatched == 1U && core.counters().replies == 0U && !core.reached());
+        Bytes real = echo_from(kTarget, *probe);
+        core.on_icmp(real.data(), real.size(), t + Ms(6), std::nullopt);
+        CHECK(core.reached() && core.dest_ttl() == 1);
+    }
+    {
+        // TTL 2 answers in 20 ms, so TTL 1's adaptive wait drops to 500 ms;
+        // Ctrl-C at 700 ms must not report TTL 1's probe as lost (T = 5 s).
+        trace::CoreConfig cfg = core_config(trace::kProtoIcmp);
+        cfg.probes = 1;
+        cfg.max_hops = 3;
+        cfg.timeout = Ms(5000);
+        trace::TraceCore core(cfg);
+        auto p1 = core.next_probe(t);
+        CHECK(p1 && p1->ttl == 1);
+        if (!p1) return;
+        core.on_sent(p1->index, t, std::nullopt);
+        auto p2 = core.next_probe(t + Ms(40));
+        CHECK(p2 && p2->ttl == 2);
+        if (!p2) return;
+        core.on_sent(p2->index, t + Ms(40), std::nullopt);
+        Bytes q2(p2->packet.bytes.begin(), p2->packet.bytes.begin() + 28);
+        Bytes te = icmp_message(router_addr(2), 11, 0, q2);
+        core.on_icmp(te.data(), te.size(), t + Ms(60), std::nullopt);
+        core.on_timer(t + Ms(600));
+        CHECK(core.take_completed_rows().empty());
+        core.cancel();
+        const auto rows = core.take_remaining_rows();
+        CHECK(rows.size() == 2U && rows[0].sent == 0 && rows[0].received == 0 && rows[1].received == 1);
+    }
+    trace::CoreConfig edge = core_config(trace::kProtoUdp);
+    edge.key_base = static_cast<std::uint16_t>(0xFFFEU - trace::kMaxProbeRecords + 1U);
+    CHECK(trace::valid_config(edge));
+    edge.key_base = static_cast<std::uint16_t>(edge.key_base + 1U);
+    CHECK(!trace::valid_config(edge));
+}
+
 // Design review C2: an open UDP port answers with data that names no probe.
 // The ambiguous first wave is voided (neither sent nor lost) and the TTLs
 // above the last router are probed one at a time.
@@ -1135,6 +1194,7 @@ int main() {
     matching_robustness();
     late_replies();
     replies_above_the_stop();
+    final_review_rules();
     open_udp_port_serial_mode();
     cancel_and_errors();
     mpls_and_max_hops();

@@ -184,6 +184,12 @@ void checksum_basics() {
     CHECK(trace::fold_sum(trace::ones_sum(odd, sizeof(odd))) == static_cast<std::uint16_t>(0xABCDU + 0xEF00U - 0xFFFFU));
     std::vector<std::uint8_t> big(1U << 20U, 0xFF);
     CHECK(trace::fold_sum(trace::ones_sum(big.data(), big.size())) == 0xFFFFU);
+    // An unfolded 32-bit seed behaves like its folded value (no lost carry).
+    const std::uint8_t ones[] = {0xFF, 0xFF};
+    CHECK(trace::internet_checksum(ones, sizeof(ones), 0xFFFF1234U) ==
+          trace::internet_checksum(ones, sizeof(ones), 0x1234U));
+    CHECK(trace::internet_checksum(ones, sizeof(ones), 0xFFFFFFFFU) ==
+          trace::internet_checksum(ones, sizeof(ones), 0xFFFFU));
 }
 
 std::uint32_t pseudo(std::uint8_t protocol, std::size_t length) {
@@ -422,6 +428,15 @@ void rfc4884_extensions() {
         msg = icmp_error(11, 0, probe, ext);
         CHECK(trace::parse_icmp_datagram(msg.data(), msg.size(), m));
         CHECK(m.has_quote && m.quote.ip.id == 0x0BADU && !m.extensions.present && m.extensions.mpls.empty());
+    }
+
+    // A length below 28 bytes cannot describe the quote: it is ignored (a legacy
+    // router may leave garbage in that byte); 28 bytes exactly is a valid quote.
+    for (const std::uint8_t words : {std::uint8_t{1}, std::uint8_t{6}, std::uint8_t{7}}) {
+        Bytes garbage = icmp_error(11, 0, probe);
+        garbage[25] = words;
+        CHECK(trace::parse_icmp_datagram(garbage.data(), garbage.size(), m) && m.has_quote &&
+              m.quote.ip.id == 0x0BADU);
     }
 
     // A zero checksum is accepted with the RFC 4884 length, never in compat mode.
