@@ -297,6 +297,86 @@ bool test_port_scan_completion_status() {
     return passed;
 }
 
+bool test_trace_reports() {
+    bool ok = true;
+    const auto check = [&](bool cond, const std::string& label) {
+        if (!cond) { std::cerr << "trace report check failed: " << label << '\n'; ok = false; }
+    };
+    ScanResult result;
+    result.scan_type = "traceroute";
+    result.target = "192.0.2.1";
+    result.resolved_ip = "192.0.2.1";
+    TraceResponder r1;
+    r1.addr = "198.51.100.1"; r1.replies = 3; r1.rtts_ms = {1.0, 1.5, 2.0};
+    r1.reply = "time-exceeded"; r1.icmp_type = 11; r1.icmp_code = 0;
+    r1.mpls.push_back({16001, 0, true, 1});
+    TraceHop h1;
+    h1.ttl = 1; h1.addr = "198.51.100.1"; h1.hostname = "r1.example.test"; h1.avg_rtt_ms = 1.5;
+    h1.loss_pct = 0; h1.sent = 3; h1.received = 3; h1.responders.push_back(r1);
+    TraceHop h2;
+    h2.ttl = 2; h2.avg_rtt_ms = -1; h2.loss_pct = 100; h2.sent = 3; h2.received = 0;
+    TraceResponder d1, d2;
+    d1.addr = "192.0.2.1"; d1.replies = 2;
+    d2.addr = "198.51.100.7"; d2.replies = 1;
+    TraceHop h3;
+    h3.ttl = 3; h3.addr = "192.0.2.1"; h3.reached = true; h3.mtu = 1400; h3.sent = 3; h3.received = 3;
+    h3.avg_rtt_ms = 3.0;
+    h3.responders = {d1, d2};
+    result.trace = {h1, h2, h3};
+    TraceReport info;
+    info.address = "192.0.2.1"; info.protocol = "udp"; info.port = 33434; info.max_hops = 30; info.probes = 3;
+    info.parallel_hops = 16; info.probe_interval_ms = 1000; info.timeout_ms = 2000; info.gap_limit = 5;
+    info.rate = 25; info.stop_reason = "destination"; info.reached = true; info.destination_ttl = 3;
+    info.duration_ms = 1234.5; info.probes_sent = 9; info.replies = 7; info.udp_unattributed = 1;
+    info.serial_mode = true; info.enrichment_error = "fixture";
+    result.trace_info = info;
+
+    const json encoded = json(result);
+    check(encoded.contains("trace_info"), "trace_info key present");
+    const auto decoded = encoded.get<ScanResult>();
+    check(json(decoded) == encoded, "round trip");
+    check(decoded.trace_info.has_value() && decoded.trace_info->serial_mode &&
+              decoded.trace_info->destination_ttl == 3, "decoded trace_info");
+    check(decoded.trace.size() == 3 && decoded.trace[0].responders.size() == 1 &&
+              decoded.trace[0].responders[0].mpls.size() == 1 &&
+              decoded.trace[0].responders[0].mpls[0].label == 16001 &&
+              decoded.trace[0].responders[0].mpls[0].bottom, "mpls label round trip");
+    check(decoded.trace.size() == 3 && decoded.trace[2].responders.size() == 2, "hop 3 responders");
+
+    ScanResult plain = result;
+    plain.trace_info.reset();
+    const json plain_json = json(plain);
+    check(!plain_json.contains("trace_info"), "no trace_info key without info");
+    check(!plain_json.get<ScanResult>().trace_info.has_value(), "decode without trace_info");
+
+    json legacy = encoded;
+    legacy["trace"] = json::array({{{"ttl", 1}, {"addr", "198.51.100.1"}, {"hostname", "h"},
+                                    {"avg_rtt_ms", 2.0}, {"loss_pct", 0.0}, {"asn", "AS64496"}}});
+    legacy["trace_info"] = nullptr;
+    const auto legacy_result = legacy.get<ScanResult>();
+    check(!legacy_result.trace_info.has_value(), "null trace_info decodes to empty");
+    check(legacy_result.trace.size() == 1 && legacy_result.trace[0].sent == 0 &&
+              legacy_result.trace[0].responders.empty() && legacy_result.trace[0].mtu == 0 &&
+              legacy_result.trace[0].asn == "AS64496", "legacy hop");
+
+    std::ostringstream csv, txt;
+    check(OutputWriter::write_stream(result, csv, "csv") && OutputWriter::write_stream(result, txt, "txt"),
+          "render csv and txt");
+    const auto csv_text = csv.str();
+    check(csv_text.find("trace_info") != std::string::npos && csv_text.find("serial_mode") != std::string::npos,
+          "csv metadata trace_info");
+    check(csv_text.find("responders") != std::string::npos && csv_text.find("16001") != std::string::npos,
+          "csv trace row");
+    const auto text = txt.str();
+    check(text.find("Trace  udp to 192.0.2.1, destination reached at hop 3") != std::string::npos, "text header");
+    check(text.find("\n2  *\n") != std::string::npos, "text silent hop");
+    check(text.find("MTU 1400") != std::string::npos, "text mtu");
+    check(text.find("198.51.100.7") != std::string::npos, "text extra responder");
+    check(text.find("r1.example.test") != std::string::npos, "text hostname");
+    check(text.find("MTU 0") == std::string::npos, "no MTU 0");
+    return ok;
+}
+
 bool test_unicode_display() {
     bool passed = true;
     const auto check = [&](bool ok, const std::string& label) {
@@ -405,6 +485,7 @@ int main() {
         return 1;
     }
     if (!test_port_scan_completion_status()) return 1;
+    if (!test_trace_reports()) return 1;
     ScanResult result;
     result.target = "example.test";
     result.scan_type = "fixture";

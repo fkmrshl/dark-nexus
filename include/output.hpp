@@ -118,7 +118,10 @@ inline void from_json(const json& j, SubdomainWordlistStats& stats) {
 }
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(SubdomainDnsStats, candidate_checks, incomplete_checks, partial_checks, ipv4_failed_checks, ipv6_failed_checks, dropped_observations, dropped_addresses, retry_checks, recovered_checks, submitted_queries, unattempted_queries, deadline_queries, temporary_failures, batches, retry_batches, elapsed_ms, concurrency_initial, concurrency_min, concurrency_final, stopped_early, stop_reason, skipped_candidates, wildcard_scopes, transient_failures, wildcard_retries, wordlist)
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TraceHop, ttl, addr, hostname, avg_rtt_ms, loss_pct, asn)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TraceMplsLabel, label, tc, bottom, ttl)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TraceResponder, addr, hostname, asn, replies, rtts_ms, min_rtt_ms, avg_rtt_ms, max_rtt_ms, stddev_ms, jitter_ms, reply, icmp_type, icmp_code, mpls)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TraceHop, ttl, addr, hostname, avg_rtt_ms, loss_pct, asn, sent, received, late, duplicates, min_rtt_ms, max_rtt_ms, jitter_ms, reached, annotation, mtu, responders)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TraceReport, address, protocol, port, max_hops, probes, parallel_hops, probe_interval_ms, timeout_ms, gap_limit, rate, stop_reason, error, reached, destination_ttl, duration_ms, probes_sent, send_retries, replies, unmatched, duplicates, late, udp_unattributed, serial_mode, enrichment_error)
 
 inline void to_json(json& j, const PortScanReport& scan) {
     j = json{{"protocol", scan.protocol}, {"open_count", scan.open_count}, {"scanned_count", scan.scanned_count},
@@ -191,6 +194,7 @@ namespace nlohmann {
                 j["subdomain_coverage"] = OutputWriter::subdomain_coverage(r);
             }
             if (r.port_scan) j["port_scan"] = *r.port_scan;
+            if (r.trace_info) j["trace_info"] = *r.trace_info;
         }
         static void from_json(const json& j, ScanResult& r) {
             j.at("schema_version").get_to(r.schema_version);
@@ -225,6 +229,12 @@ namespace nlohmann {
             r.subdomain_candidates = j.value("subdomain_candidates", std::vector<SubEntry>{});
             r.subdomain_dns = j.value("subdomain_dns", SubdomainDnsStats{});
             j.at("trace").get_to(r.trace);
+            const auto trace_info = j.find("trace_info");
+            if (trace_info != j.end() && !trace_info->is_null()) {
+                r.trace_info = trace_info->get<TraceReport>();
+            } else {
+                r.trace_info.reset();
+            }
             j.at("dns_records").get_to(r.dns_records);
         }
     };

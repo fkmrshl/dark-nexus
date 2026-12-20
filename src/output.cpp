@@ -3,6 +3,8 @@
 #include "security.hpp"
 #include <algorithm>
 #include <cctype>
+#include <cmath>
+#include <iomanip>
 #include <cstdlib>
 #include <curl/curl.h>
 #include <filesystem>
@@ -148,6 +150,7 @@ void write_csv_report(const ScanResult& result, std::ostream& out) {
         metadata["subdomain_coverage"] = OutputWriter::subdomain_coverage(result);
     }
     if (result.port_scan) metadata["port_scan"] = *result.port_scan;
+    if (result.trace_info) metadata["trace_info"] = *result.trace_info;
     csv_row(out, "metadata", result, result.scan_type, result.tool_version, metadata);
     for (const auto& error : result.errors)
         csv_row(out, "error", result, "", error, json::object());
@@ -170,6 +173,61 @@ void write_csv_report(const ScanResult& result, std::ostream& out) {
         csv_row(out, "dns", result, "", record, json::object());
     for (const auto& record : result.whois_records)
         csv_row(out, "whois", result, "", record, json::object());
+}
+
+std::string trace_loss_text(double pct) {
+    if (!(pct > 0.0)) return "0%";
+    if (pct >= 100.0) return "100%";
+    return std::to_string(std::lround(pct)) + "%";
+}
+
+std::string trace_avg_text(double ms) {
+    std::ostringstream text;
+    text << std::fixed << std::setprecision(2) << ms;
+    return text.str();
+}
+
+std::string trace_stop_text(const TraceReport& info, const std::vector<TraceHop>& trace) {
+    if (info.stop_reason == "destination")
+        return "destination reached at hop " + std::to_string(info.destination_ttl);
+    if (info.stop_reason == "unreachable")
+        return "unreachable at hop " + std::to_string(trace.empty() ? 0 : trace.back().ttl);
+    if (info.stop_reason == "gap_limit") return std::to_string(info.gap_limit) + " silent hops";
+    if (info.stop_reason == "max_hops") return "max hops reached";
+    if (info.stop_reason == "cancelled") return "interrupted";
+    if (info.stop_reason == "error") return "error: " + sanitize_display(info.error);
+    return sanitize_display(info.stop_reason);
+}
+
+void write_trace_text(const ScanResult& r, std::ostream& out) {
+    out << "\nTrace";
+    if (r.trace_info) {
+        out << "  " << sanitize_display(r.trace_info->protocol) << " to " << sanitize_display(r.trace_info->address)
+            << ", " << trace_stop_text(*r.trace_info, r.trace);
+    }
+    out << '\n';
+    for (const auto& hop : r.trace) {
+        out << hop.ttl;
+        if (hop.received == 0 && hop.addr.empty()) {
+            out << "  *";
+            if (!hop.annotation.empty()) out << "  " << sanitize_display(hop.annotation);
+            out << '\n';
+        } else {
+            out << "  " << sanitize_display(hop.addr);
+            if (!hop.hostname.empty()) out << "  " << sanitize_display(hop.hostname);
+            out << "  " << trace_avg_text(hop.avg_rtt_ms) << " ms  loss " << trace_loss_text(hop.loss_pct);
+            if (!hop.asn.empty()) out << "  " << sanitize_display(hop.asn);
+            if (!hop.annotation.empty()) out << "  " << sanitize_display(hop.annotation);
+            if (hop.mtu != 0) out << "  MTU " << hop.mtu;
+            out << '\n';
+        }
+        for (const auto& responder : hop.responders) {
+            if (responder.addr == hop.addr) continue;
+            out << "    " << sanitize_display(responder.addr);
+            if (!responder.hostname.empty()) out << "  " << sanitize_display(responder.hostname);
+            out << "  " << trace_avg_text(responder.avg_rtt_ms) << " ms\n";
+        }
+    }
 }
 
 void write_port_scan_text(const PortScanReport& scan, std::ostream& out) {
@@ -284,12 +342,7 @@ void write_text_report(const ScanResult& r, std::ostream& out) {
             out << '\n';
         }
     }
-    if (!r.trace.empty()) {
-        out << "\nTrace\n";
-        for (const auto& hop : r.trace)
-            out << hop.ttl << "  " << sanitize_display(hop.addr) << "  " << sanitize_display(hop.hostname)
-                << "  " << hop.avg_rtt_ms << " ms\n";
-    }
+    if (!r.trace.empty() || r.trace_info) write_trace_text(r, out);
     if (!r.dns_records.empty()) {
         out << "\nDNS\n";
         for (const auto& record : r.dns_records) out << sanitize_display(record) << '\n';
