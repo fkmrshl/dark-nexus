@@ -1,0 +1,1070 @@
+// TraceCore against a simulated network with a virtual clock: Linux-style
+// per-peer ICMP rate limits, silent and slow routers, ECMP (per flow and per
+// packet), unreachable codes, NAT/scrubber rewrites, open ports, duplicates,
+// cancellation and a randomized invariant sweep.
+#include "../include/trace_core.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <functional>
+#include <map>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace {
+
+#define CHECK(cond)                                                                          \
+    do {                                                                                     \
+        if (!(cond)) {                                                                       \
+            std::fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond);   \
+            std::abort();                                                                    \
+        }                                                                                    \
+    } while (0)
+
+using Bytes = std::vector<std::uint8_t>;
+using trace::TimePoint;
+using Ms = std::chrono::milliseconds;
+
+constexpr std::uint32_t kHost = 0xC0000201U;    // 192.0.2.1
+constexpr std::uint32_t kTarget = 0xCB00710AU;  // 203.0.113.10
+constexpr std::uint32_t router_addr(int hop) { return 0xC6336400U + static_cast<std::uint32_t>(hop); }  // 198.51.100.x
+
+void put16(Bytes& b, std::uint16_t v) {
+    b.push_back(static_cast<std::uint8_t>(v >> 8U));
+    b.push_back(static_cast<std::uint8_t>(v & 0xFFU));
+}
+void put32(Bytes& b, std::uint32_t v) {
+    put16(b, static_cast<std::uint16_t>(v >> 16U));
+    put16(b, static_cast<std::uint16_t>(v & 0xFFFFU));
+}
+std::uint16_t get16(const Bytes& b, std::size_t at) {
+    return static_cast<std::uint16_t>((static_cast<unsigned>(b[at]) << 8U) | b[at + 1U]);
+}
+std::uint32_t get32(const Bytes& b, std::size_t at) {
+    return (static_cast<std::uint32_t>(get16(b, at)) << 16U) | get16(b, at + 2U);
+}
+void set16(Bytes& b, std::size_t at, std::uint16_t v) {
+    b[at] = static_cast<std::uint8_t>(v >> 8U);
+    b[at + 1U] = static_cast<std::uint8_t>(v & 0xFFU);
+}
+
+Bytes ip_header(std::uint32_t src, std::uint32_t dst, std::uint8_t protocol, std::size_t payload) {
+    Bytes b = {0x45, 0};
+    put16(b, static_cast<std::uint16_t>(20U + payload));
+    put16(b, 0);
+    put16(b, 0);
+    b.push_back(64);
+    b.push_back(protocol);
+    put16(b, 0);
+    put32(b, src);
+    put32(b, dst);
+    return b;
+}
+
+Bytes icmp_message(std::uint32_t from, std::uint8_t type, std::uint8_t code, const Bytes& body,
+                   std::uint16_t word45 = 0, std::uint16_t word67 = 0, std::uint8_t length_words = 0) {
+    Bytes icmp = {type, code, 0, 0};
+    if (length_words != 0U) word45 = length_words;
+    put16(icmp, word45);
+    put16(icmp, word67);
+    icmp.insert(icmp.end(), body.begin(), body.end());
+    set16(icmp, 2, trace::internet_checksum(icmp.data(), icmp.size()));
+    Bytes packet = ip_header(from, kHost, trace::kProtoIcmp, icmp.size());
+    packet.insert(packet.end(), icmp.begin(), icmp.end());
+    return packet;
+}
+
+// Linux icmp_ratelimit: tokens in ms, burst 6 s worth, one error costs 1 s.
+struct Limiter {
+    double tokens_ms = 6000;
+    double last_ms = -1;
+    bool enabled = true;
+    double cost_ms = 1000;
+    double burst_ms = 6000;
+    bool allow(double now_ms) {
+        if (!enabled) return true;
+        if (last_ms >= 0) tokens_ms = std::min(burst_ms, tokens_ms + (now_ms - last_ms));
+        last_ms = now_ms;
+        if (tokens_ms < cost_ms) return false;
+        tokens_ms -= cost_ms;
+        return true;
+    }
+};
+
+struct Node {
+    std::uint32_t addr = 0;
+    double rtt_ms = 1.0;      // round trip from the host
+    double extra_ms = 0.0;    // ICMP generation delay (slow control plane)
+    bool silent = false;
+    int unreachable_code = -1;  // >= 0: answers every probe with this DU code
+    Limiter limiter;
+    double loss = 0.0;        // random drop of its replies
+    bool mpls = false;
+    int drop_first = 0;       // its first N replies are lost
+    int slow_reply = 0;       // this reply (1-based) gets slow_ms extra delay
+    double slow_ms = 0.0;
+    int replies = 0;
+};
+
+struct Delivery {
+    double at_ms;
+    int kind;  // 0 ICMP, 1 TCP, 2 UDP
+    Bytes bytes;
+    std::uint32_t from;
+    std::uint16_t port;
+};
+
+struct SimConfig {
+    std::uint8_t protocol = trace::kProtoUdp;
+    std::vector<Node> routers;   // hop 1..n
+    Node target;
+    bool target_silent = false;
+    bool target_reachable = true;   // false: probes past the routers vanish
+    int target_unreachable_code = -1;
+    std::uint32_t target_reply_addr = kTarget;  // multi-homed answer source
+    bool udp_open = false;     // target answers UDP with data
+    bool tcp_open = false;     // SYN-ACK instead of RST
+    int ecmp_hop = 0;          // hop with two parallel routers
+    bool ecmp_per_packet = false;
+    bool scrub_ip_id = false;  // rewrite the quoted IP ID
+    int nat_checksum_shift = 0;   // add to the quoted UDP checksum
+    int duplicate_every = 0;   // duplicate every Nth reply
+    double reorder_ms = 0;     // random extra delay up to this
+    std::uint32_t seed = 1;
+    int firewall_hop = 0;      // this router rejects everything beyond itself
+    int firewall_code = 13;    // with this Destination Unreachable code
+};
+
+class SimNet {
+public:
+    explicit SimNet(SimConfig cfg) : cfg_(std::move(cfg)), rng_(cfg_.seed) {
+        ecmp_alt_ = cfg_.ecmp_hop > 0 ? cfg_.routers[static_cast<std::size_t>(cfg_.ecmp_hop - 1)] : Node{};
+        ecmp_alt_.addr = 0xC633640AU + 100U;
+        ecmp_alt_.rtt_ms += 40;
+    }
+
+    void send(const trace::OutgoingProbe& probe, double now_ms) {
+        ++sent_;
+        const Bytes p(probe.packet.bytes.begin(),
+                      probe.packet.bytes.begin() + static_cast<std::ptrdiff_t>(probe.packet.length));
+        const int ttl = p[8];
+        const std::uint8_t protocol = p[9];
+        const int routers = static_cast<int>(cfg_.routers.size());
+        if (cfg_.firewall_hop > 0 && ttl > cfg_.firewall_hop) {
+            // TE (own TTL) and rejects share the router's ICMP bucket, as on Linux.
+            Node& fw = cfg_.routers[static_cast<std::size_t>(cfg_.firewall_hop - 1)];
+            if (!fw.limiter.allow(now_ms)) return;
+            emit_error(fw, 3, static_cast<std::uint8_t>(cfg_.firewall_code), p, now_ms);
+            return;
+        }
+        if (ttl <= routers) {
+            Node* node = &cfg_.routers[static_cast<std::size_t>(ttl - 1)];
+            if (ttl == cfg_.ecmp_hop && pick_alt(p)) node = &ecmp_alt_;
+            if (node->silent) return;
+            if (node->unreachable_code >= 0) {
+                if (!node->limiter.allow(now_ms)) return;
+                emit_error(*node, 3, static_cast<std::uint8_t>(node->unreachable_code), p, now_ms);
+                return;
+            }
+            if (!node->limiter.allow(now_ms)) return;
+            emit_error(*node, 11, 0, p, now_ms);
+            return;
+        }
+        if (!cfg_.target_reachable || cfg_.target_silent) return;
+        Node& t = cfg_.target;
+        if (cfg_.target_unreachable_code >= 0) {
+            if (!t.limiter.allow(now_ms)) return;
+            emit_error(t, 3, static_cast<std::uint8_t>(cfg_.target_unreachable_code), p, now_ms, cfg_.target_reply_addr);
+            return;
+        }
+        if (protocol == trace::kProtoIcmp) {
+            // Echo Reply mirrors id, seq and payload; not rate limited.
+            Bytes body(p.begin() + 28, p.end());
+            Bytes reply = icmp_message(kTarget, 0, 0, body, get16(p, 24), get16(p, 26));
+            push(t, 0, std::move(reply), now_ms);
+        } else if (protocol == trace::kProtoUdp) {
+            if (cfg_.udp_open) {
+                Delivery d{now_ms + t.rtt_ms + jitter(), 2, {}, kTarget, get16(p, 22)};
+                queue_.push_back(d);
+                return;
+            }
+            if (!t.limiter.allow(now_ms)) return;
+            emit_error(t, 3, 3, p, now_ms, cfg_.target_reply_addr);
+        } else {
+            Bytes tcp;
+            put16(tcp, get16(p, 22));
+            put16(tcp, get16(p, 20));
+            put32(tcp, cfg_.tcp_open ? 0x11111111U : 0U);
+            put32(tcp, get32(p, 24) + 1U);
+            tcp.push_back(0x50);
+            tcp.push_back(cfg_.tcp_open ? static_cast<std::uint8_t>(trace::kTcpSyn | trace::kTcpAck)
+                                        : static_cast<std::uint8_t>(trace::kTcpRst | trace::kTcpAck));
+            put16(tcp, 0);
+            put16(tcp, 0);
+            put16(tcp, 0);
+            Bytes packet = ip_header(kTarget, kHost, trace::kProtoTcp, tcp.size());
+            packet.insert(packet.end(), tcp.begin(), tcp.end());
+            push(t, 1, std::move(packet), now_ms);
+        }
+    }
+
+    double next_ms() const {
+        double best = 1e18;
+        for (const auto& d : queue_) best = std::min(best, d.at_ms);
+        return best;
+    }
+
+    std::vector<Delivery> due(double now_ms) {
+        std::vector<Delivery> out;
+        for (auto it = queue_.begin(); it != queue_.end();) {
+            if (it->at_ms <= now_ms) {
+                out.push_back(*it);
+                it = queue_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        std::stable_sort(out.begin(), out.end(), [](const Delivery& a, const Delivery& b) { return a.at_ms < b.at_ms; });
+        return out;
+    }
+
+    int sent() const { return sent_; }
+    std::vector<double> send_times;
+    SimConfig& config() { return cfg_; }
+
+private:
+    bool pick_alt(const Bytes& p) {
+        if (cfg_.ecmp_per_packet) return (rng_() & 1U) != 0U;
+        // Per-flow hash over the 5-tuple (UDP/TCP) or the first transport
+        // word plus checksum (ICMP), like L4-hashing routers.
+        std::uint32_t h = get32(p, 12) ^ get32(p, 16) ^ p[9];
+        h ^= get32(p, 20);
+        if (p[9] == trace::kProtoIcmp) h ^= get16(p, 22);
+        h *= 2654435761U;
+        return ((h >> 16U) & 1U) != 0U;
+    }
+    double jitter() {
+        if (cfg_.reorder_ms <= 0) return 0;
+        return std::uniform_real_distribution<double>(0, cfg_.reorder_ms)(rng_);
+    }
+    void push(Node& node, int kind, Bytes bytes, double now_ms) {
+        ++node.replies;
+        if (node.replies <= node.drop_first) return;
+        if (node.loss > 0 && std::uniform_real_distribution<double>(0, 1)(rng_) < node.loss) return;
+        const double slow = node.replies == node.slow_reply ? node.slow_ms : 0.0;
+        Delivery d{now_ms + node.rtt_ms + node.extra_ms + slow + jitter(), kind, std::move(bytes), node.addr, 0};
+        ++replies_;
+        if (cfg_.duplicate_every > 0 && replies_ % cfg_.duplicate_every == 0) queue_.push_back(d);
+        queue_.push_back(std::move(d));
+    }
+    void emit_error(Node& node, std::uint8_t type, std::uint8_t code, const Bytes& probe, double now_ms,
+                    std::uint32_t from = 0) {
+        Bytes quote(probe.begin(), probe.begin() + 28);  // RFC 792 minimum
+        quote[8] = 1;                                     // TTL as seen by the router
+        if (cfg_.scrub_ip_id) set16(quote, 4, static_cast<std::uint16_t>(rng_()));
+        if (cfg_.nat_checksum_shift != 0 && quote[9] == trace::kProtoUdp)
+            set16(quote, 26, static_cast<std::uint16_t>(get16(quote, 26) + cfg_.nat_checksum_shift));
+        std::uint8_t length_words = 0;
+        if (node.mpls && type == 11) {
+            quote.resize(128, 0);
+            length_words = 32;
+            Bytes ext = {0x20, 0, 0, 0, 0, 8, 1, 1};
+            put32(ext, (24005U << 12U) | 0x100U | 1U);
+            set16(ext, 2, trace::internet_checksum(ext.data(), ext.size()));
+            quote.insert(quote.end(), ext.begin(), ext.end());
+        }
+        const std::uint16_t mtu_word = (type == 3 && code == 4) ? 1280 : 0;
+        Bytes msg = icmp_message(from != 0U ? from : node.addr, type, code, quote, 0, mtu_word, length_words);
+        push(node, 0, std::move(msg), now_ms);
+    }
+
+    SimConfig cfg_;
+    std::mt19937 rng_;
+    Node ecmp_alt_;
+    std::vector<Delivery> queue_;
+    int sent_ = 0;
+    int replies_ = 0;
+};
+
+trace::CoreConfig core_config(std::uint8_t protocol) {
+    trace::CoreConfig c;
+    c.protocol = protocol;
+    c.source = kHost;
+    c.target = kTarget;
+    c.sport = 40000;
+    c.dport = protocol == trace::kProtoTcp ? 80 : 33434;
+    c.ident = 0x4242;
+    c.key_base = 1000;
+    c.tcp_base = 0x10000000U;
+    c.max_hops = 30;
+    c.probes = 3;
+    c.window = 16;
+    c.probe_interval = Ms(1000);
+    c.rate = 25;
+    c.timeout = Ms(2000);
+    c.gap_limit = 5;
+    return c;
+}
+
+SimConfig path(std::uint8_t protocol, int routers, double per_hop_ms = 5) {
+    SimConfig s;
+    s.protocol = protocol;
+    for (int i = 1; i <= routers; ++i) {
+        Node n;
+        n.addr = router_addr(i);
+        n.rtt_ms = per_hop_ms * i;
+        s.routers.push_back(n);
+    }
+    s.target.addr = kTarget;
+    s.target.rtt_ms = per_hop_ms * (routers + 1);
+    return s;
+}
+
+struct RunResult {
+    std::vector<trace::HopRow> rows;
+    std::vector<trace::HopRow> final_rows;
+    trace::StopReason reason = trace::StopReason::None;
+    double duration_ms = 0;
+    int dest_ttl = 0;
+    trace::CoreCounters counters;
+    std::vector<std::uint32_t> responders;
+    std::vector<double> send_ms;
+    std::map<int, std::vector<double>> ttl_send_ms;
+    bool serial = false;
+};
+
+double ms_since(TimePoint start, TimePoint t) {
+    return std::chrono::duration<double, std::milli>(t - start).count();
+}
+
+// Runs a full trace against `net`; `start_ms` offsets the virtual clock so
+// back-to-back runs share router limiter state. `hook` may inject events.
+RunResult run(trace::TraceCore& core, SimNet& net, double start_ms = 0,
+              const std::function<bool(trace::TraceCore&, double)>& hook = {}) {
+    RunResult result;
+    const TimePoint epoch{};  // virtual clock origin
+    TimePoint now = epoch + std::chrono::duration_cast<trace::Clock::duration>(
+                                std::chrono::duration<double, std::milli>(start_ms));
+    const TimePoint start = now;
+    int last_ttl = 0;
+    for (int guard = 0; guard < 2000000; ++guard) {
+        const double now_ms = ms_since(epoch, now);
+        for (auto& d : net.due(now_ms)) {
+            const TimePoint at = now;
+            if (d.kind == 0) core.on_icmp(d.bytes.data(), d.bytes.size(), at, std::nullopt);
+            else if (d.kind == 1) core.on_tcp(d.bytes.data(), d.bytes.size(), at, std::nullopt);
+            else core.on_udp_reply(d.from, d.port, at, std::nullopt);
+        }
+        if (hook && hook(core, now_ms - start_ms)) {
+            // hook asked to stop the loop (e.g. after cancel)
+            for (auto& row : core.take_remaining_rows()) result.rows.push_back(row);
+            break;
+        }
+        core.on_timer(now);
+        while (auto probe = core.next_probe(now)) {
+            core.on_sent(probe->index, now, std::nullopt);
+            net.send(*probe, now_ms);
+            result.send_ms.push_back(now_ms);
+            result.ttl_send_ms[probe->ttl].push_back(now_ms);
+        }
+        for (auto& row : core.take_completed_rows()) {
+            CHECK(row.ttl == last_ttl + 1);  // strictly in order, no gaps
+            last_ttl = row.ttl;
+            result.rows.push_back(row);
+        }
+        for (auto addr : core.take_new_responders()) result.responders.push_back(addr);
+        if (core.finished()) {
+            for (auto& row : core.take_completed_rows()) result.rows.push_back(row);
+            break;
+        }
+        TimePoint next = core.next_wakeup(now);
+        const double net_next = net.next_ms();
+        if (net_next < 1e17) {
+            const TimePoint net_tp = epoch + std::chrono::duration_cast<trace::Clock::duration>(
+                                                 std::chrono::duration<double, std::milli>(net_next));
+            if (net_tp < next) next = net_tp;
+        }
+        if (next <= now) next = now + std::chrono::microseconds(1);
+        CHECK(ms_since(start, next) < 600000.0);  // a trace must always terminate
+        now = next;
+    }
+    CHECK(core.finished());
+    result.reason = core.stop_reason();
+    result.duration_ms = ms_since(start, now);
+    result.dest_ttl = core.dest_ttl();
+    result.counters = core.counters();
+    result.final_rows = core.final_rows();
+    result.serial = core.serial_mode();
+    return result;
+}
+
+void dump(const RunResult& r) {
+    std::fprintf(stderr, "reason=%s dest=%d duration=%.1f serial=%d sent=%llu replies=%llu unmatched=%llu late=%llu udp_unattr=%llu\n",
+                 trace::stop_reason_name(r.reason), r.dest_ttl, r.duration_ms, r.serial ? 1 : 0,
+                 static_cast<unsigned long long>(r.counters.sent), static_cast<unsigned long long>(r.counters.replies),
+                 static_cast<unsigned long long>(r.counters.unmatched), static_cast<unsigned long long>(r.counters.late),
+                 static_cast<unsigned long long>(r.counters.udp_unattributed));
+    for (const auto& row : r.rows) {
+        std::fprintf(stderr, "  ttl %2d sent %d recv %d late %d dup %d reached %d ann '%s' resp", row.ttl, row.sent,
+                     row.received, row.late, row.duplicates, row.reached ? 1 : 0, row.annotation.c_str());
+        for (const auto& x : row.responders)
+            std::fprintf(stderr, " [%u.%u x%d %.1f-%.1f %s]", (x.addr >> 8U) & 0xFFU, x.addr & 0xFFU, x.count, x.min_ms,
+                         x.max_ms, trace::reply_kind_name(x.kind));
+        std::fputc('\n', stderr);
+    }
+    for (const auto& [ttl, times] : r.ttl_send_ms) {
+        std::fprintf(stderr, "  sends ttl %d:", ttl);
+        for (const double t : times) std::fprintf(stderr, " %.0f", t);
+        std::fputc('\n', stderr);
+    }
+}
+
+#define CHECK_RUN(r, cond)  \
+    do {                    \
+        if (!(cond)) dump(r); \
+        CHECK(cond);        \
+    } while (0)
+
+RunResult trace_once(std::uint8_t /*protocol*/, SimNet& net, trace::CoreConfig cfg, double start_ms = 0) {
+    trace::TraceCore core(cfg);
+    RunResult r = run(core, net, start_ms);
+    if (std::getenv("TRACE_DUMP") != nullptr) dump(r);
+    return r;
+}
+
+void expect_clean_path(const RunResult& r, int dest, int probes) {
+    CHECK_RUN(r, r.reason == trace::StopReason::Destination);
+    CHECK_RUN(r, r.dest_ttl == dest);
+    CHECK_RUN(r, static_cast<int>(r.rows.size()) == dest);
+    for (const auto& row : r.rows) {
+        CHECK_RUN(r, row.sent == probes && row.received == probes && row.loss_pct == 0.0);
+        CHECK_RUN(r, row.responders.size() == 1U);
+        CHECK_RUN(r, row.responders[0].addr == (row.ttl == dest ? kTarget : router_addr(row.ttl)));
+        CHECK_RUN(r, row.reached == (row.ttl == dest));
+        CHECK_RUN(r, row.annotation.empty());
+    }
+}
+
+void basic_paths() {
+    for (const std::uint8_t protocol : {trace::kProtoIcmp, trace::kProtoUdp, trace::kProtoTcp}) {
+        SimNet net(path(protocol, 3));
+        const auto r = trace_once(protocol, net, core_config(protocol));
+        expect_clean_path(r, 4, 3);
+        CHECK(r.duration_ms < 3000.0);  // 2 s of spacing plus RTTs
+        CHECK(r.responders.size() == 4U);
+        const auto kind = r.rows.back().responders[0].kind;
+        CHECK(kind == (protocol == trace::kProtoIcmp  ? trace::ReplyKind::EchoReply
+                       : protocol == trace::kProtoUdp ? trace::ReplyKind::PortUnreachable
+                                                      : trace::ReplyKind::TcpRst));
+    }
+    SimConfig open = path(trace::kProtoTcp, 3);
+    open.tcp_open = true;
+    SimNet net(open);
+    const auto r = trace_once(trace::kProtoTcp, net, core_config(trace::kProtoTcp));
+    expect_clean_path(r, 4, 3);
+    CHECK(r.rows.back().responders[0].kind == trace::ReplyKind::TcpSynAck);
+}
+
+// Pacing, per-TTL spacing and the lookahead bound on first probes.
+void scheduling_rules() {
+    SimNet net(path(trace::kProtoUdp, 12, 20));
+    auto cfg = core_config(trace::kProtoUdp);
+    const auto r = trace_once(trace::kProtoUdp, net, cfg);
+    expect_clean_path(r, 13, 3);
+    for (std::size_t i = 1; i < r.send_ms.size(); ++i) CHECK(r.send_ms[i] - r.send_ms[i - 1] >= 40.0 - 1e-6);
+    for (const auto& [ttl, times] : r.ttl_send_ms)
+        for (std::size_t i = 1; i < times.size(); ++i) CHECK(times[i] - times[i - 1] >= 1000.0 - 1e-6);
+    CHECK(r.duration_ms < 4500.0);
+}
+
+// The false-loss bug: Linux routers allow one ICMP error per second with a
+// burst of six. Repeated runs and many probes must not show loss.
+void rate_limited_routers_no_false_loss() {
+    for (const std::uint8_t protocol : {trace::kProtoIcmp, trace::kProtoUdp, trace::kProtoTcp}) {
+        SimNet net(path(protocol, 3));
+        double start = 0;
+        for (int run_index = 0; run_index < 3; ++run_index) {
+            const auto r = trace_once(protocol, net, core_config(protocol), start);
+            expect_clean_path(r, 4, 3);
+            start += r.duration_ms + 50.0;  // immediately again
+        }
+    }
+    SimNet net(path(trace::kProtoUdp, 3));
+    auto cfg = core_config(trace::kProtoUdp);
+    cfg.probes = 10;
+    expect_clean_path(trace_once(trace::kProtoUdp, net, cfg), 4, 10);
+}
+
+// Overshoot into a short, slow path must not drain the target's
+// port-unreachable bucket (design review: dest at hop 2, RTT 250 ms).
+void destination_overshoot() {
+    SimConfig s = path(trace::kProtoUdp, 1, 125);
+    SimNet net(s);
+    double start = 0;
+    for (int run_index = 0; run_index < 2; ++run_index) {
+        const auto r = trace_once(trace::kProtoUdp, net, core_config(trace::kProtoUdp), start);
+        expect_clean_path(r, 2, 3);
+        start += r.duration_ms + 50.0;
+    }
+    // Design review C5: 100 ms to the target, three runs back to back.
+    for (const int probes : {3, 5}) {
+        SimNet slow(path(trace::kProtoUdp, 3, 25));
+        auto cfg = core_config(trace::kProtoUdp);
+        cfg.probes = probes;
+        double at = 0;
+        for (int run_index = 0; run_index < 3; ++run_index) {
+            const auto r = trace_once(trace::kProtoUdp, slow, cfg, at);
+            expect_clean_path(r, 4, probes);
+            at += r.duration_ms + 50.0;
+        }
+    }
+}
+
+void unreachable_stops() {
+    struct Case { std::uint8_t protocol; int code; const char* annotation; };
+    for (const Case c : {Case{trace::kProtoUdp, 13, "!X"}, Case{trace::kProtoIcmp, 13, "!X"},
+                         Case{trace::kProtoTcp, 10, "!X"}, Case{trace::kProtoIcmp, 0, "!N"},
+                         Case{trace::kProtoUdp, 1, "!H"}, Case{trace::kProtoUdp, 2, "!P"},
+                         Case{trace::kProtoUdp, 63, "!63"}}) {
+        SimConfig s = path(c.protocol, 3);
+        s.routers[1].unreachable_code = c.code;
+        SimNet net(s);
+        const auto r = trace_once(c.protocol, net, core_config(c.protocol));
+        CHECK(r.reason == trace::StopReason::Unreachable);
+        CHECK(r.rows.size() == 2U && r.rows[1].annotation == c.annotation && !r.rows[1].reached);
+        CHECK(r.rows[1].received == 3 && r.dest_ttl == 0);
+        CHECK(r.duration_ms < 3000.0);
+    }
+    // Fragmentation needed reports the next-hop MTU and stops.
+    SimConfig frag = path(trace::kProtoUdp, 3);
+    frag.routers[2].unreachable_code = 4;
+    SimNet frag_net(frag);
+    const auto f = trace_once(trace::kProtoUdp, frag_net, core_config(trace::kProtoUdp));
+    CHECK(f.rows.size() == 3U && f.rows[2].annotation == "!F" && f.rows[2].mtu == 1280);
+    // The target's own firewall (admin prohibited) counts as reached.
+    SimConfig host = path(trace::kProtoTcp, 3);
+    host.target_unreachable_code = 10;
+    SimNet host_net(host);
+    const auto h = trace_once(trace::kProtoTcp, host_net, core_config(trace::kProtoTcp));
+    CHECK(h.reason == trace::StopReason::Destination && h.rows.size() == 4U && h.rows[3].reached &&
+          h.rows[3].annotation == "!X");
+    // Design review C6: a router's port unreachable is a firewall reject in
+    // ICMP and TCP mode (!3, not reached) but the normal end in UDP mode.
+    for (const std::uint8_t protocol : {trace::kProtoIcmp, trace::kProtoTcp}) {
+        SimConfig fw = path(protocol, 3);
+        fw.routers[1].unreachable_code = 3;
+        SimNet fw_net(fw);
+        const auto w = trace_once(protocol, fw_net, core_config(protocol));
+        CHECK(w.reason == trace::StopReason::Unreachable && w.rows.size() == 2U);
+        CHECK(w.rows[1].annotation == "!3" && !w.rows[1].reached && w.dest_ttl == 0);
+        SimConfig own = path(protocol, 3);
+        own.target_unreachable_code = 3;
+        SimNet own_net(own);
+        const auto o = trace_once(protocol, own_net, core_config(protocol));
+        CHECK(o.reason == trace::StopReason::Destination && o.dest_ttl == 4 && o.rows[3].reached);
+        CHECK(o.rows[3].annotation == "!3");
+    }
+    SimConfig udp_fw = path(trace::kProtoUdp, 3);
+    udp_fw.routers[1].unreachable_code = 3;
+    SimNet udp_fw_net(udp_fw);
+    const auto u = trace_once(trace::kProtoUdp, udp_fw_net, core_config(trace::kProtoUdp));
+    CHECK(u.reason == trace::StopReason::Destination && u.dest_ttl == 2 && u.rows[1].reached);
+    CHECK(u.rows[1].annotation.empty());
+    // A multi-homed target answering from another address is still reached.
+    SimConfig multi = path(trace::kProtoUdp, 3);
+    multi.target_reply_addr = 0xCB007163U;
+    SimNet multi_net(multi);
+    const auto m = trace_once(trace::kProtoUdp, multi_net, core_config(trace::kProtoUdp));
+    CHECK(m.reason == trace::StopReason::Destination && m.dest_ttl == 4 &&
+          m.rows[3].responders[0].addr == 0xCB007163U);
+}
+
+void silent_target_gap_limit() {
+    for (const std::uint8_t protocol : {trace::kProtoIcmp, trace::kProtoUdp, trace::kProtoTcp}) {
+        SimConfig s = path(protocol, 3);
+        s.target_silent = true;
+        SimNet net(s);
+        const auto r = trace_once(protocol, net, core_config(protocol));
+        CHECK(r.reason == trace::StopReason::GapLimit);
+        CHECK(r.rows.size() == 8U);  // 3 routers + gap of 5
+        for (int t = 4; t <= 8; ++t) CHECK(r.rows[static_cast<std::size_t>(t - 1)].received == 0);
+        // Rows inside the gap get all their probes.
+        for (int t = 4; t <= 8; ++t) CHECK(r.rows[static_cast<std::size_t>(t - 1)].sent == 3);
+        CHECK(r.duration_ms < 9000.0);
+        CHECK(net.sent() < 40);
+    }
+    // gap 1 stops after the first silent TTL.
+    SimConfig s = path(trace::kProtoUdp, 2);
+    s.target_silent = true;
+    SimNet net(s);
+    auto cfg = core_config(trace::kProtoUdp);
+    cfg.gap_limit = 1;
+    const auto r = trace_once(trace::kProtoUdp, net, cfg);
+    CHECK(r.reason == trace::StopReason::GapLimit && r.rows.size() == 3U);
+}
+
+void silent_and_slow_hops() {
+    // A silent router does not stop the trace; later hops answer.
+    SimConfig s = path(trace::kProtoUdp, 4);
+    s.routers[1].silent = true;
+    SimNet net(s);
+    const auto r = trace_once(trace::kProtoUdp, net, core_config(trace::kProtoUdp));
+    CHECK(r.reason == trace::StopReason::Destination && r.dest_ttl == 5 && r.rows.size() == 5U);
+    CHECK(r.rows[1].received == 0 && r.rows[1].sent == 3 && r.rows[1].loss_pct == 100.0);
+    // A loss is final after the full timeout: the last silent probe (sent
+    // at ~2 s) ends the trace at ~4 s, not 3 x 2 s later.
+    CHECK(r.duration_ms < 4300.0);
+    // Slow control plane at hop 2 (600 ms) with a fast hop 3: no false loss.
+    SimConfig slow = path(trace::kProtoUdp, 3, 2);
+    slow.routers[1].extra_ms = 600;
+    SimNet slow_net(slow);
+    const auto q = trace_once(trace::kProtoUdp, slow_net, core_config(trace::kProtoUdp));
+    expect_clean_path(q, 4, 3);
+    CHECK(q.rows[1].responders[0].min_ms > 590.0);
+    // Design review C4: two fast replies, then a slow third one (600 ms)
+    // after the adaptive deadline (5 x 4 ms -> 500 ms) but inside the
+    // timeout: it still counts, the row shows no loss.
+    for (const std::uint8_t protocol : {trace::kProtoIcmp, trace::kProtoUdp, trace::kProtoTcp}) {
+        SimConfig third = path(protocol, 3, 2);
+        third.routers[1].slow_reply = 3;
+        third.routers[1].slow_ms = 600;
+        SimNet third_net(third);
+        const auto t3 = trace_once(protocol, third_net, core_config(protocol));
+        expect_clean_path(t3, 4, 3);
+        CHECK(t3.rows[1].responders[0].max_ms > 590.0);
+        CHECK(t3.counters.late == 0U);
+    }
+    // Q = 1: the only probe of hop 2 answers slowly while hop 3 is fast.
+    SimConfig single = path(trace::kProtoUdp, 3, 3);
+    single.routers[1].slow_reply = 1;
+    single.routers[1].slow_ms = 900;
+    SimNet single_net(single);
+    auto one = core_config(trace::kProtoUdp);
+    one.probes = 1;
+    expect_clean_path(trace_once(trace::kProtoUdp, single_net, one), 4, 1);
+}
+
+// Design review C1/C3: rows inside the gap finish their probes, so a hop whose
+// first reply is lost does not end the trace; hops below keep probing while
+// the gap holds (--probes 10, --timeout 500).
+void gap_rows_finish() {
+    // Silent target, so only the gap can end the trace. With a 500 ms timeout
+    // the gap (hops 3..7 silent so far) forms before hop 7's second probe.
+    for (const int timeout : {2000, 500}) {
+        SimConfig s = path(trace::kProtoUdp, 7, 3);
+        for (int hop = 3; hop <= 6; ++hop) s.routers[static_cast<std::size_t>(hop - 1)].silent = true;
+        s.routers[6].drop_first = 1;  // hop 7 = last_reply + G: first reply lost
+        s.target_silent = true;
+        SimNet net(s);
+        auto cfg = core_config(trace::kProtoUdp);
+        cfg.timeout = Ms(timeout);
+        const auto r = trace_once(trace::kProtoUdp, net, cfg);
+        CHECK(r.reason == trace::StopReason::GapLimit && r.rows.size() == 12U);
+        CHECK(r.rows[6].sent == 3 && r.rows[6].received == 2);
+        for (int hop = 3; hop <= 6; ++hop) CHECK(r.rows[static_cast<std::size_t>(hop - 1)].received == 0);
+        for (int hop = 8; hop <= 12; ++hop) CHECK(r.rows[static_cast<std::size_t>(hop - 1)].sent == 3);
+    }
+    for (const int timeout : {2000, 500}) {
+        SimConfig s = path(trace::kProtoUdp, 2, 3);
+        s.target_silent = true;
+        SimNet net(s);
+        auto cfg = core_config(trace::kProtoUdp);
+        cfg.probes = 10;
+        cfg.timeout = Ms(timeout);
+        const auto r = trace_once(trace::kProtoUdp, net, cfg);
+        CHECK(r.reason == trace::StopReason::GapLimit && r.rows.size() == 7U);
+        for (int hop = 1; hop <= 2; ++hop) {
+            const auto& row = r.rows[static_cast<std::size_t>(hop - 1)];
+            CHECK(row.sent == 10 && row.received == 10);
+        }
+        for (int hop = 3; hop <= 7; ++hop) CHECK(r.rows[static_cast<std::size_t>(hop - 1)].sent == 10);
+    }
+}
+
+void ecmp_paris() {
+    for (const std::uint8_t protocol : {trace::kProtoIcmp, trace::kProtoUdp, trace::kProtoTcp}) {
+        SimConfig s = path(protocol, 3);
+        s.ecmp_hop = 2;
+        SimNet net(s);
+        const auto r = trace_once(protocol, net, core_config(protocol));
+        CHECK(r.reason == trace::StopReason::Destination && r.rows.size() == 4U);
+        CHECK(r.rows[1].responders.size() == 1U);  // one flow, one path
+        CHECK(r.rows[1].responders[0].max_ms - r.rows[1].responders[0].min_ms < 1.0);
+    }
+    // Per-packet balancing: both routers appear with separate statistics.
+    SimConfig s = path(trace::kProtoUdp, 3);
+    s.ecmp_hop = 2;
+    s.ecmp_per_packet = true;
+    s.seed = 7;
+    SimNet net(s);
+    auto cfg = core_config(trace::kProtoUdp);
+    cfg.probes = 8;
+    const auto r = trace_once(trace::kProtoUdp, net, cfg);
+    CHECK(r.rows[1].responders.size() == 2U);
+    for (const auto& resp : r.rows[1].responders) CHECK(resp.max_ms - resp.min_ms < 1.0);
+    CHECK(r.rows[1].responders[0].count >= r.rows[1].responders[1].count);
+}
+
+void matching_robustness() {
+    // Scrubber rewrites the quoted IP ID: transport keys still match.
+    for (const std::uint8_t protocol : {trace::kProtoIcmp, trace::kProtoUdp, trace::kProtoTcp}) {
+        SimConfig s = path(protocol, 3);
+        s.scrub_ip_id = true;
+        SimNet net(s);
+        expect_clean_path(trace_once(protocol, net, core_config(protocol)), 4, 3);
+    }
+    // NAT shifts the quoted UDP checksum onto other probes' keys: IP ID wins.
+    for (const int shift : {1, 2, 5, -3}) {
+        SimConfig s = path(trace::kProtoUdp, 3);
+        s.nat_checksum_shift = shift;
+        SimNet net(s);
+        expect_clean_path(trace_once(trace::kProtoUdp, net, core_config(trace::kProtoUdp)), 4, 3);
+    }
+    // Duplicates are counted once.
+    SimConfig dup = path(trace::kProtoIcmp, 3);
+    dup.duplicate_every = 2;
+    SimNet dup_net(dup);
+    const auto d = trace_once(trace::kProtoIcmp, dup_net, core_config(trace::kProtoIcmp));
+    expect_clean_path(d, 4, 3);
+    CHECK(d.counters.duplicates > 0U);
+
+    // Foreign ICMP traffic never matches.
+    trace::TraceCore core(core_config(trace::kProtoUdp));
+    TimePoint now{};
+    auto probe = core.next_probe(now);
+    CHECK(probe && probe->ttl == 1);
+    core.on_sent(probe->index, now, std::nullopt);
+    Bytes q(probe->packet.bytes.begin(), probe->packet.bytes.begin() + 28);
+    auto with = [&](std::size_t at, std::uint16_t v) { Bytes c = q; set16(c, at, v); return c; };
+    const std::vector<Bytes> foreign = {
+        with(20, 40001),                       // other source port
+        with(22, 53),                          // other destination port
+        with(16, 0x0A00),                      // other destination address
+    };
+    for (const auto& f : foreign) {
+        Bytes msg = icmp_message(router_addr(1), 11, 0, f);
+        core.on_icmp(msg.data(), msg.size(), now + Ms(5), std::nullopt);
+    }
+    Bytes code1 = icmp_message(router_addr(1), 11, 1, q);  // reassembly timeout
+    core.on_icmp(code1.data(), code1.size(), now + Ms(5), std::nullopt);
+    Bytes echo = icmp_message(kTarget, 0, 0, Bytes(32, 0), 0x4242, static_cast<std::uint16_t>(probe->index + 1000U));
+    core.on_icmp(echo.data(), echo.size(), now + Ms(5), std::nullopt);  // wrong protocol
+    core.on_udp_reply(0x0A000001U, 33434, now + Ms(5), std::nullopt);
+    CHECK(core.counters().replies == 0U && core.counters().unmatched == 6U);
+    Bytes good = icmp_message(router_addr(1), 11, 0, q);
+    core.on_icmp(good.data(), good.size(), now + Ms(5), std::nullopt);
+    CHECK(core.counters().replies == 1U);
+    core.on_icmp(good.data(), good.size(), now + Ms(6), std::nullopt);
+    CHECK(core.counters().duplicates == 1U);
+
+    // TCP: SYN+RST is invalid; RST without ACK carries no probe key.
+    trace::TraceCore tcp(core_config(trace::kProtoTcp));
+    auto tp = tcp.next_probe(now);
+    CHECK(tp);
+    tcp.on_sent(tp->index, now, std::nullopt);
+    const Bytes sent(tp->packet.bytes.begin(), tp->packet.bytes.begin() + static_cast<std::ptrdiff_t>(tp->packet.length));
+    auto segment = [&](std::uint8_t flags) {
+        Bytes seg;
+        put16(seg, get16(sent, 22));
+        put16(seg, get16(sent, 20));
+        put32(seg, 0);
+        put32(seg, get32(sent, 24) + 1U);
+        seg.push_back(0x50);
+        seg.push_back(flags);
+        put16(seg, 0);
+        put16(seg, 0);
+        put16(seg, 0);
+        Bytes packet = ip_header(kTarget, kHost, trace::kProtoTcp, seg.size());
+        packet.insert(packet.end(), seg.begin(), seg.end());
+        return packet;
+    };
+    for (const std::uint8_t flags : {static_cast<std::uint8_t>(trace::kTcpSyn | trace::kTcpRst | trace::kTcpAck),
+                                     static_cast<std::uint8_t>(trace::kTcpRst)}) {
+        const Bytes bad = segment(flags);
+        tcp.on_tcp(bad.data(), bad.size(), now + Ms(3), std::nullopt);
+    }
+    CHECK(tcp.counters().replies == 0U);
+    const Bytes rst = segment(static_cast<std::uint8_t>(trace::kTcpRst | trace::kTcpAck));
+    tcp.on_tcp(rst.data(), rst.size(), now + Ms(4), std::nullopt);
+    CHECK(tcp.counters().replies == 1U && tcp.reached());
+}
+
+void late_replies() {
+    // A reply after expiry but before release is counted; after release it
+    // only shows up as `late` in the final rows.
+    trace::CoreConfig cfg = core_config(trace::kProtoUdp);
+    cfg.probes = 1;
+    cfg.max_hops = 2;
+    cfg.timeout = Ms(1000);
+    trace::TraceCore core(cfg);
+    const TimePoint t{};
+    auto p1 = core.next_probe(t);
+    CHECK(p1 && p1->ttl == 1);
+    core.on_sent(p1->index, t, std::nullopt);
+    auto p2 = core.next_probe(t + Ms(40));
+    CHECK(p2 && p2->ttl == 2);
+    core.on_sent(p2->index, t + Ms(40), std::nullopt);
+    core.on_timer(t + Ms(1001));  // TTL 1 lost (final), TTL 2 still pending until 1040
+    CHECK(core.take_completed_rows().size() == 1U);
+    Bytes q1(p1->packet.bytes.begin(), p1->packet.bytes.begin() + 28);
+    Bytes late = icmp_message(router_addr(1), 11, 0, q1);
+    core.on_icmp(late.data(), late.size(), t + Ms(1002), std::nullopt);
+    CHECK(core.counters().late == 1U);
+    // TTL 2: expired, then answered before its row is released.
+    core.on_timer(t + Ms(1041));
+    Bytes q2(p2->packet.bytes.begin(), p2->packet.bytes.begin() + 28);
+    Bytes target = icmp_message(kTarget, 3, 3, q2);
+    core.on_icmp(target.data(), target.size(), t + Ms(1042), std::nullopt);
+    auto rows = core.take_completed_rows();
+    CHECK(rows.size() == 1U && rows[0].ttl == 2 && rows[0].received == 1 && rows[0].reached);
+    CHECK(core.finished() && core.stop_reason() == trace::StopReason::Destination);
+    const auto finals = core.final_rows();
+    CHECK(finals.size() == 2U && finals[0].late == 1 && finals[0].received == 0);
+
+    // A provisionally lost probe (adaptive deadline) keeps its row open until
+    // the full timeout and is upgraded by a reply in between.
+    cfg = core_config(trace::kProtoIcmp);
+    cfg.probes = 2;
+    cfg.max_hops = 1;
+    cfg.probe_interval = Ms(0);
+    trace::TraceCore hold(cfg);
+    auto a = hold.next_probe(t);
+    CHECK(a);
+    hold.on_sent(a->index, t, std::nullopt);
+    Bytes qa(a->packet.bytes.begin(), a->packet.bytes.begin() + 28);
+    Bytes fast = icmp_message(router_addr(1), 11, 0, qa);
+    hold.on_icmp(fast.data(), fast.size(), t + Ms(10), std::nullopt);  // HERE = 50 ms -> 500 ms
+    auto b = hold.next_probe(t + Ms(40));
+    CHECK(b);
+    hold.on_sent(b->index, t + Ms(40), std::nullopt);
+    hold.on_timer(t + Ms(600));  // past the adaptive deadline (540)
+    CHECK(hold.take_completed_rows().empty());
+    CHECK(hold.next_wakeup(t + Ms(600)) <= t + Ms(2040));
+    Bytes qb(b->packet.bytes.begin(), b->packet.bytes.begin() + 28);
+    Bytes slow = icmp_message(router_addr(1), 11, 0, qb);
+    hold.on_icmp(slow.data(), slow.size(), t + Ms(1500), std::nullopt);
+    auto held = hold.take_completed_rows();
+    CHECK(held.size() == 1U && held[0].received == 2 && held[0].sent == 2 && held[0].loss_pct == 0.0);
+    CHECK(hold.finished() && hold.stop_reason() == trace::StopReason::MaxHops);
+}
+
+// Design review C2: an open UDP port answers with data that names no probe.
+// The ambiguous first wave is voided (neither sent nor lost) and the TTLs
+// above the last router are probed one at a time.
+void open_udp_port_serial_mode() {
+    for (const int probes : {3, 1}) {
+        for (const double per_hop : {2.0, 30.0, 100.0}) {
+            SimConfig s = path(trace::kProtoUdp, 3, per_hop);
+            s.udp_open = true;
+            SimNet net(s);
+            auto cfg = core_config(trace::kProtoUdp);
+            cfg.probes = probes;
+            const auto r = trace_once(trace::kProtoUdp, net, cfg);
+            CHECK(r.reason == trace::StopReason::Destination);
+            CHECK(r.dest_ttl == 4 && r.rows.size() == 4U);
+            CHECK(r.rows[3].responders[0].kind == trace::ReplyKind::UdpReply);
+            for (const auto& row : r.rows) CHECK(row.sent == probes && row.received == probes);
+            // RTTs are those of the probes they belong to.
+            CHECK(std::fabs(r.rows[3].responders[0].min_ms - 4 * per_hop) < 1.0);
+            CHECK(std::fabs(r.rows[3].responders[0].max_ms - 4 * per_hop) < 1.0);
+            CHECK(r.duration_ms < 12000.0);
+        }
+    }
+    // A silent router between the last answering router and the open port.
+    SimConfig s = path(trace::kProtoUdp, 4, 30);
+    s.udp_open = true;
+    s.routers[3].silent = true;
+    SimNet net(s);
+    const auto r = trace_once(trace::kProtoUdp, net, core_config(trace::kProtoUdp));
+    CHECK(r.reason == trace::StopReason::Destination && r.dest_ttl == 5 && r.rows.size() == 5U);
+    CHECK(r.rows[3].received == 0 && r.rows[3].sent == 3);
+    CHECK(r.rows[4].received == 3 && r.rows[4].sent == 3);
+}
+
+void cancel_and_errors() {
+    SimConfig s = path(trace::kProtoUdp, 6, 20);
+    SimNet net(s);
+    trace::TraceCore core(core_config(trace::kProtoUdp));
+    const auto r = run(core, net, 0, [](trace::TraceCore& c, double elapsed) {
+        if (elapsed >= 1500.0) {
+            c.cancel();
+            return true;
+        }
+        return false;
+    });
+    CHECK(r.reason == trace::StopReason::Cancelled);
+    CHECK(!r.rows.empty());
+    for (std::size_t i = 0; i < r.rows.size(); ++i) {
+        CHECK(r.rows[i].ttl == static_cast<int>(i) + 1);
+        CHECK(r.rows[i].loss_pct >= 0.0 && r.rows[i].loss_pct <= 100.0);
+        CHECK(r.rows[i].received <= r.rows[i].sent);
+    }
+    // Transient send failures are retried; a permanent one ends the run.
+    trace::TraceCore retry(core_config(trace::kProtoUdp));
+    TimePoint t{};
+    auto p = retry.next_probe(t);
+    CHECK(p);
+    retry.on_send_failed(p->index, t, true);
+    CHECK(!retry.next_probe(t + Ms(5)));
+    auto again = retry.next_probe(t + Ms(10));
+    CHECK(again && again->ttl == 1 && again->index != p->index);
+    retry.on_send_failed(again->index, t + Ms(10), false);
+    CHECK(retry.finished() && retry.stop_reason() == trace::StopReason::Error);
+    // Invalid configurations are rejected up front.
+    auto bad = core_config(trace::kProtoUdp);
+    bad.key_base = 0xFF00;
+    CHECK(!trace::valid_config(bad));
+    bad = core_config(trace::kProtoUdp);
+    bad.rate = 0;
+    CHECK(!trace::valid_config(bad));
+    bad = core_config(trace::kProtoUdp);
+    bad.sport = 0;
+    CHECK(!trace::valid_config(bad));
+}
+
+void mpls_and_max_hops() {
+    SimConfig s = path(trace::kProtoUdp, 3);
+    s.routers[1].mpls = true;
+    SimNet net(s);
+    const auto r = trace_once(trace::kProtoUdp, net, core_config(trace::kProtoUdp));
+    CHECK(r.rows[1].responders[0].mpls.size() == 1U && r.rows[1].responders[0].mpls[0].label == 24005U);
+    // Longer path than max hops.
+    SimNet long_net(path(trace::kProtoIcmp, 12));
+    auto cfg = core_config(trace::kProtoIcmp);
+    cfg.max_hops = 6;
+    const auto m = trace_once(trace::kProtoIcmp, long_net, cfg);
+    CHECK(m.reason == trace::StopReason::MaxHops && m.rows.size() == 6U && m.dest_ttl == 0);
+    // Window of one TTL still completes.
+    SimNet one(path(trace::kProtoTcp, 3));
+    cfg = core_config(trace::kProtoTcp);
+    cfg.window = 1;
+    expect_clean_path(trace_once(trace::kProtoTcp, one, cfg), 4, 3);
+    // RTT helper: kernel stamps are used only when consistent.
+    const TimePoint tx{};
+    const TimePoint rx = tx + Ms(10);
+    timespec a{100, 0};
+    timespec b{100, 9'000'000};
+    CHECK(trace::TraceCore::choose_rtt_ms(tx, a, rx, b) == 9.0);
+    timespec stepped_back{99, 0};
+    CHECK(trace::TraceCore::choose_rtt_ms(tx, a, rx, stepped_back) == 10.0);
+    timespec stepped_fwd{105, 0};
+    CHECK(trace::TraceCore::choose_rtt_ms(tx, a, rx, stepped_fwd) == 10.0);
+    CHECK(trace::TraceCore::choose_rtt_ms(tx, std::nullopt, rx, b) == 10.0);
+    CHECK(trace::TraceCore::choose_rtt_ms(rx, std::nullopt, tx, std::nullopt) == 0.0);
+}
+
+// Random paths, losses, rate limits, delays and reordering: the trace always
+// terminates, rows are ordered and consistent, and a clean reachable path is
+// always reported exactly.
+void randomized_invariants() {
+    std::mt19937 rng(0x5EEDU);
+    for (int iteration = 0; iteration < 400; ++iteration) {
+        const std::uint8_t protocols[] = {trace::kProtoIcmp, trace::kProtoUdp, trace::kProtoTcp};
+        const std::uint8_t protocol = protocols[rng() % 3U];
+        const int routers = static_cast<int>(rng() % 20U);
+        SimConfig s = path(protocol, routers, 1.0 + static_cast<double>(rng() % 60U));
+        s.seed = static_cast<std::uint32_t>(rng());
+        bool clean = true;
+        for (auto& n : s.routers) {
+            if (rng() % 8U == 0U) { n.silent = true; clean = false; }
+            if (rng() % 10U == 0U) { n.loss = 0.3; clean = false; }
+            if (rng() % 10U == 0U) n.extra_ms = static_cast<double>(rng() % 900U);
+            if (rng() % 15U == 0U) { n.unreachable_code = static_cast<int>(rng() % 16U); clean = false; }
+        }
+        if (rng() % 8U == 0U) { s.target_silent = true; clean = false; }
+        if (rng() % 10U == 0U) { s.reorder_ms = 30; }
+        if (rng() % 10U == 0U) s.duplicate_every = 3;
+        if (protocol == trace::kProtoUdp && rng() % 10U == 0U) { s.udp_open = true; clean = false; }
+        if (rng() % 10U == 0U) s.scrub_ip_id = true;
+        for (const auto& n : s.routers) if (n.extra_ms > 0) clean = clean && n.extra_ms < 1500;
+        auto cfg = core_config(protocol);
+        cfg.probes = 1 + static_cast<int>(rng() % 5U);
+        cfg.window = 1 + static_cast<int>(rng() % 20U);
+        cfg.gap_limit = 1 + static_cast<int>(rng() % 6U);
+        cfg.max_hops = 1 + static_cast<int>(rng() % 30U);
+        cfg.probe_interval = Ms(static_cast<int>(rng() % 1500U));
+        cfg.rate = 5.0 + static_cast<double>(rng() % 200U);
+        if (cfg.max_hops <= routers) clean = false;
+        SimNet net(s);
+        trace::TraceCore core(cfg);
+        const auto r = run(core, net);
+        CHECK(r.reason != trace::StopReason::None && r.reason != trace::StopReason::Error);
+        CHECK(static_cast<int>(r.rows.size()) <= cfg.max_hops);
+        for (std::size_t i = 0; i < r.rows.size(); ++i) {
+            const auto& row = r.rows[i];
+            CHECK(row.ttl == static_cast<int>(i) + 1);
+            CHECK(row.sent <= cfg.probes && row.received <= row.sent && row.sent >= 0);
+            CHECK(row.loss_pct >= 0.0 && row.loss_pct <= 100.0);
+            int counted = 0;
+            for (const auto& resp : row.responders) counted += resp.count;
+            CHECK(counted == row.received);
+        }
+        if (r.reason == trace::StopReason::Destination) {
+            CHECK(r.dest_ttl >= 1 && static_cast<int>(r.rows.size()) == r.dest_ttl);
+        }
+        if (clean && s.duplicate_every == 0 && s.reorder_ms == 0) {
+            // Every router answers (limiter permitting) and the target is reachable.
+            CHECK(r.reason == trace::StopReason::Destination || r.reason == trace::StopReason::Unreachable);
+            if (r.reason == trace::StopReason::Destination) CHECK(r.dest_ttl == routers + 1);
+        }
+    }
+}
+
+}  // namespace
+
+// Phase locking (lab finding): a firewall router's drained ICMP bucket refills
+// once per second; without interval jitter the same overshoot TTL wins every
+// token and the reject shows up hops too far.
+void drained_firewall_attribution() {
+    for (const std::uint8_t protocol : {trace::kProtoIcmp, trace::kProtoUdp, trace::kProtoTcp}) {
+        SimConfig s = path(protocol, 4, 2);
+        s.firewall_hop = 2;
+        SimNet net(s);
+        auto cfg = core_config(protocol);
+        cfg.probes = 5;
+        cfg.timeout = Ms(1000);
+        double at = 0;
+        std::map<int, int> stops;
+        for (int run_index = 0; run_index < 12; ++run_index) {
+            cfg.seed = 0x1234U + static_cast<std::uint64_t>(run_index);
+            const auto r = trace_once(protocol, net, cfg, at);
+            CHECK_RUN(r, r.reason == trace::StopReason::Unreachable || r.reason == trace::StopReason::GapLimit);
+            const int stop = r.reason == trace::StopReason::Unreachable ? static_cast<int>(r.rows.size()) : 0;
+            if (run_index == 0) CHECK_RUN(r, stop == 3 && r.rows[2].annotation == "!X" && r.rows[1].received == 5);
+            ++stops[stop];
+            at += r.duration_ms + 50.0;
+        }
+        if (std::getenv("TRACE_DUMP") != nullptr) {
+            std::fprintf(stderr, "protocol %u stops:", static_cast<unsigned>(protocol));
+            for (const auto& [ttl, count] : stops) std::fprintf(stderr, " ttl%d=%d", ttl, count);
+            std::fputc('\n', stderr);
+        }
+        // Measured with fixed seeds: 6..8 of 12 (2..3 without jitter, the
+        // rest is the router's one token a second shared by four TTLs).
+        CHECK(stops[3] >= 5);
+    }
+}
+
+int main() {
+    basic_paths();
+    scheduling_rules();
+    rate_limited_routers_no_false_loss();
+    destination_overshoot();
+    unreachable_stops();
+    silent_target_gap_limit();
+    silent_and_slow_hops();
+    gap_rows_finish();
+    drained_firewall_attribution();
+    ecmp_paris();
+    matching_robustness();
+    late_replies();
+    open_udp_port_serial_mode();
+    cancel_and_errors();
+    mpls_and_max_hops();
+    randomized_invariants();
+    std::puts("trace_core_tests: ok");
+    return 0;
+}

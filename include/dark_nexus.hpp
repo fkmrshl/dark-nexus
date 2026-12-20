@@ -147,13 +147,69 @@ struct SubEntry {
     std::vector<SubdomainHttpObservation> http_observations;
 };
 
-struct TraceHop {
+// One MPLS label stack entry quoted in an ICMP extension (RFC 4950).
+struct TraceMplsLabel {
+    uint32_t label = 0;
+    int tc = 0;
+    bool bottom = false;
     int ttl = 0;
+};
+
+// One address that answered probes of a hop. Several appear when a router
+// balances per packet or answers from different interfaces.
+struct TraceResponder {
     std::string addr;
     std::string hostname;
-    double avg_rtt_ms = -1.0;
+    std::string asn;
+    int replies = 0;
+    std::vector<double> rtts_ms;  // in probe send order
+    double min_rtt_ms = 0.0;
+    double avg_rtt_ms = 0.0;
+    double max_rtt_ms = 0.0;
+    double stddev_ms = 0.0;
+    double jitter_ms = 0.0;
+    std::string reply;            // time-exceeded, echo-reply, port-unreachable, ...
+    int icmp_type = -1;
+    int icmp_code = -1;
+    std::vector<TraceMplsLabel> mpls;
+};
+
+struct TraceHop {
+    int ttl = 0;
+    std::string addr;             // primary responder (most replies); "" without replies
+    std::string hostname;
+    double avg_rtt_ms = -1.0;     // of the primary responder; -1 without replies
     double loss_pct = 0.0;
     std::string asn;
+    int sent = 0;                 // probes that were answered or timed out
+    int received = 0;
+    int late = 0;                 // replies after the hop was reported
+    int duplicates = 0;
+    double min_rtt_ms = -1.0;     // primary responder; -1 without replies
+    double max_rtt_ms = -1.0;
+    double jitter_ms = -1.0;
+    bool reached = false;         // the destination answered at this hop
+    std::string annotation;       // "!H", "!N", "!X", ... (Destination Unreachable)
+    int mtu = 0;                  // next-hop MTU from Fragmentation Needed
+    std::vector<TraceResponder> responders;
+};
+
+// How a traceroute ran and why it stopped.
+struct TraceReport {
+    std::string address;          // resolved target
+    std::string protocol;         // icmp, udp, tcp
+    int port = 0;                 // destination port (UDP/TCP)
+    int max_hops = 0, probes = 0, parallel_hops = 0, probe_interval_ms = 0, timeout_ms = 0, gap_limit = 0;
+    int rate = 0;
+    std::string stop_reason;      // destination, unreachable, gap_limit, max_hops, cancelled, error
+    std::string error;
+    bool reached = false;
+    int destination_ttl = 0;      // 0 when not reached
+    double duration_ms = 0.0;
+    uint64_t probes_sent = 0, send_retries = 0, replies = 0, unmatched = 0, duplicates = 0, late = 0,
+             udp_unattributed = 0;
+    bool serial_mode = false;     // open UDP port: probes above the last router sent one at a time
+    std::string enrichment_error;
 };
 
 // Generated candidates skipped before any candidate DNS query, by reason.
@@ -244,6 +300,7 @@ struct ScanResult {
     std::vector<SubEntry> subdomain_candidates;
     SubdomainDnsStats subdomain_dns;
     std::vector<TraceHop> trace;
+    std::optional<TraceReport> trace_info;
     std::vector<std::string> dns_records;
     std::vector<std::string> whois_records;
 

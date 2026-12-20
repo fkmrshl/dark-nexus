@@ -1,0 +1,389 @@
+#include "../include/trace_runner.hpp"
+
+#include <arpa/inet.h>
+#include <linux/filter.h>
+#include <linux/icmp.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstring>
+#include <ctime>
+#include <deque>
+#include <random>
+#include <stdexcept>
+
+namespace trace {
+namespace {
+
+// Owning file descriptor.
+class Fd {
+public:
+    explicit Fd(int fd = -1) : fd_(fd) {}
+    ~Fd() {
+        if (fd_ >= 0) ::close(fd_);
+    }
+    Fd(const Fd&) = delete;
+    Fd& operator=(const Fd&) = delete;
+    Fd(Fd&& other) noexcept : fd_(other.fd_) { other.fd_ = -1; }
+    Fd& operator=(Fd&& other) noexcept {
+        if (this != &other) {
+            if (fd_ >= 0) ::close(fd_);
+            fd_ = other.fd_;
+            other.fd_ = -1;
+        }
+        return *this;
+    }
+    int get() const { return fd_; }
+
+private:
+    int fd_;
+};
+
+[[noreturn]] void throw_errno(const std::string& what, int err) {
+    throw std::runtime_error(what + ": " + std::strerror(err));
+}
+
+Fd open_socket(int domain, int type, int protocol, const char* what) {
+    Fd fd(::socket(domain, type | SOCK_CLOEXEC, protocol));
+    if (fd.get() < 0) {
+        const int err = errno;
+        if (err == EPERM || err == EACCES)
+            throw_errno("traceroute requires raw socket access (CAP_NET_RAW)", err);
+        throw_errno(what, err);
+    }
+    return fd;
+}
+
+sockaddr_in endpoint(std::uint32_t addr, std::uint16_t port) {
+    sockaddr_in sa{};
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(port);
+    sa.sin_addr.s_addr = htonl(addr);
+    return sa;
+}
+
+// Source address the kernel would use for the target (no packet is sent).
+std::uint32_t route_source(std::uint32_t target, std::uint16_t port) {
+    Fd fd = open_socket(AF_INET, SOCK_DGRAM, 0, "cannot open a UDP socket");
+    const sockaddr_in dst = endpoint(target, port);
+    if (::connect(fd.get(), reinterpret_cast<const sockaddr*>(&dst), sizeof(dst)) != 0)
+        throw_errno("no route to the traceroute target", errno);
+    sockaddr_in local{};
+    socklen_t length = sizeof(local);
+    if (::getsockname(fd.get(), reinterpret_cast<sockaddr*>(&local), &length) != 0)
+        throw_errno("cannot determine the source address", errno);
+    return ntohl(local.sin_addr.s_addr);
+}
+
+// Binds a socket to source:0 for the whole run; its port is the probe source
+// port, so no other local socket receives (or sends from) the same port.
+Fd reserve_port(int type, std::uint32_t source, std::uint16_t& port) {
+    Fd fd = open_socket(AF_INET, type | SOCK_NONBLOCK, 0, "cannot reserve a source port");
+    const sockaddr_in local = endpoint(source, 0);
+    if (::bind(fd.get(), reinterpret_cast<const sockaddr*>(&local), sizeof(local)) != 0)
+        throw_errno("cannot reserve a source port", errno);
+    sockaddr_in bound{};
+    socklen_t length = sizeof(bound);
+    if (::getsockname(fd.get(), reinterpret_cast<sockaddr*>(&bound), &length) != 0)
+        throw_errno("cannot read the reserved source port", errno);
+    port = ntohs(bound.sin_port);
+    return fd;
+}
+
+void enable_timestamps(int fd) {
+    const int on = 1;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_TIMESTAMPNS, &on, sizeof(on));
+}
+
+void enlarge_receive_buffer(int fd) {
+    const int size = 256 * 1024;  // capped by net.core.rmem_max without CAP_NET_ADMIN
+    (void)::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof(size));
+}
+
+// ICMP_FILTER takes the set of types to DROP.
+void set_icmp_filter(int fd, std::uint8_t protocol) {
+    std::uint32_t pass = (1U << kIcmpDestUnreachable) | (1U << kIcmpTimeExceeded);
+    if (protocol == kProtoIcmp) pass |= 1U << kIcmpEchoReply;
+    icmp_filter filter{};
+    filter.data = ~pass;
+    (void)::setsockopt(fd, SOL_RAW, ICMP_FILTER, &filter, sizeof(filter));
+}
+
+// Classic BPF over the IPv4 datagram seen by a raw TCP socket: keep only
+// segments from target:remote_port to our local_port.
+void attach_tcp_filter(int fd, std::uint32_t target, std::uint16_t remote_port, std::uint16_t local_port) {
+    sock_filter code[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 12),             // source address
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, target, 0, 6),
+        BPF_STMT(BPF_LDX | BPF_B | BPF_MSH, 0),             // X = IPv4 header length
+        BPF_STMT(BPF_LD | BPF_H | BPF_IND, 0),              // TCP source port
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, remote_port, 0, 3),
+        BPF_STMT(BPF_LD | BPF_H | BPF_IND, 2),              // TCP destination port
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, local_port, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, 0xFFFF),
+        BPF_STMT(BPF_RET | BPF_K, 0),
+    };
+    sock_fprog program{};
+    program.len = static_cast<unsigned short>(sizeof(code) / sizeof(code[0]));
+    program.filter = code;
+    // Without the filter the socket still works; user space filters too.
+    (void)::setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, &program, sizeof(program));
+}
+
+struct Datagram {
+    ssize_t length = 0;  // > 0 data, 0 nothing more to read, < 0 skip this one
+    std::optional<timespec> stamp;
+    sockaddr_in from{};
+};
+
+Datagram receive(int fd, std::uint8_t* buffer, std::size_t capacity) {
+    Datagram d;
+    iovec iov{};
+    iov.iov_base = buffer;
+    iov.iov_len = capacity;
+    alignas(cmsghdr) unsigned char control[CMSG_SPACE(sizeof(timespec)) + 64];
+    msghdr msg{};
+    msg.msg_name = &d.from;
+    msg.msg_namelen = sizeof(d.from);
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control;
+    msg.msg_controllen = sizeof(control);
+    ssize_t n = 0;
+    do {
+        n = ::recvmsg(fd, &msg, MSG_DONTWAIT);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) {
+        d.length = (errno == EAGAIN || errno == EWOULDBLOCK) ? 0 : -1;
+        return d;
+    }
+    if ((msg.msg_flags & MSG_TRUNC) != 0) {
+        d.length = -1;  // larger than any reply we care about
+        return d;
+    }
+    for (cmsghdr* c = CMSG_FIRSTHDR(&msg); c != nullptr; c = CMSG_NXTHDR(&msg, c)) {
+        if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_TIMESTAMPNS &&
+            c->cmsg_len >= CMSG_LEN(sizeof(timespec))) {
+            timespec ts{};
+            std::memcpy(&ts, CMSG_DATA(c), sizeof(ts));
+            d.stamp = ts;
+        }
+    }
+    d.length = n == 0 ? -1 : n;  // an empty datagram is not "no data"
+    return d;
+}
+
+void clear_socket_error(int fd) {
+    int err = 0;
+    socklen_t length = sizeof(err);
+    (void)::getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &length);
+}
+
+std::string send_error_text(int err) {
+    switch (err) {
+        case EPERM:
+        case EACCES:
+            return std::string("probe rejected by the local firewall: ") + std::strerror(err);
+        case ENETUNREACH:
+        case EHOSTUNREACH:
+            return std::string("no route to the target: ") + std::strerror(err);
+        default:
+            return std::string("cannot send probe: ") + std::strerror(err);
+    }
+}
+
+RowReport decorate(const HopRow& row, const Enricher& enricher) {
+    RowReport report;
+    report.row = row;
+    for (const auto& responder : row.responders) {
+        ResponderInfo info;
+        info.hostname = enricher.hostname(responder.addr);
+        info.asn = enricher.asn_label(responder.addr);
+        report.info.push_back(std::move(info));
+    }
+    return report;
+}
+
+bool enrichment_ready(const HopRow& row, const Enricher& enricher, TimePoint now) {
+    for (const auto& responder : row.responders)
+        if (!enricher.ready(responder.addr, now)) return false;
+    return true;
+}
+
+constexpr std::size_t kDrainLimit = 256;
+constexpr std::size_t kBufferSize = 4096;
+
+}  // namespace
+
+TraceOutcome run_trace(const TraceRequest& request, const RowSink& sink, const std::atomic<bool>& cancelled) {
+    TraceOutcome outcome;
+    const TimePoint started = Clock::now();
+
+    CoreConfig cfg;
+    cfg.protocol = request.protocol;
+    cfg.target = request.target;
+    cfg.dport = request.dport;
+    cfg.max_hops = request.max_hops;
+    cfg.probes = request.probes;
+    cfg.window = request.window;
+    cfg.probe_interval = request.probe_interval;
+    cfg.rate = request.rate;
+    cfg.timeout = request.timeout;
+    cfg.gap_limit = request.gap_limit;
+    cfg.dont_fragment = request.dont_fragment;
+    cfg.source = route_source(request.target, request.dport != 0U ? request.dport : 33434U);
+
+    // Receive sockets first, so no reply can arrive before we listen.
+    Fd send_fd = open_socket(AF_INET, SOCK_RAW | SOCK_NONBLOCK, IPPROTO_RAW, "cannot open the probe socket");
+    Fd icmp_fd = open_socket(AF_INET, SOCK_RAW | SOCK_NONBLOCK, IPPROTO_ICMP, "cannot open the ICMP socket");
+    set_icmp_filter(icmp_fd.get(), request.protocol);
+    enable_timestamps(icmp_fd.get());
+    enlarge_receive_buffer(icmp_fd.get());
+
+    Fd port_fd;
+    Fd tcp_fd;
+    if (request.protocol == kProtoUdp) {
+        port_fd = reserve_port(SOCK_DGRAM, cfg.source, cfg.sport);
+        enable_timestamps(port_fd.get());
+    } else if (request.protocol == kProtoTcp) {
+        port_fd = reserve_port(SOCK_STREAM, cfg.source, cfg.sport);
+        tcp_fd = open_socket(AF_INET, SOCK_RAW | SOCK_NONBLOCK, IPPROTO_TCP, "cannot open the TCP socket");
+        attach_tcp_filter(tcp_fd.get(), request.target, request.dport, cfg.sport);
+        enable_timestamps(tcp_fd.get());
+        enlarge_receive_buffer(tcp_fd.get());
+    }
+
+    // Unpredictable flow identifiers (getrandom via random_device), so an
+    // off-path sender cannot forge replies that match our probes.
+    std::random_device device;
+    auto draw = [&device](std::uint32_t low, std::uint32_t high) {
+        return std::uniform_int_distribution<std::uint32_t>(low, high)(device);
+    };
+    cfg.ident = static_cast<std::uint16_t>(draw(1U, 0xFFFEU));
+    cfg.key_base = static_cast<std::uint16_t>(draw(1U, static_cast<std::uint32_t>(0xFFFEU - kMaxProbeRecords)));
+    cfg.tcp_base = draw(0U, 0xFFFFFFFFU);
+    cfg.icmp_checksum = static_cast<std::uint16_t>(draw(1U, 0xFFFEU));
+    cfg.seed = (static_cast<std::uint64_t>(draw(0U, 0xFFFFFFFFU)) << 32U) | draw(0U, 0xFFFFFFFFU);
+
+    TraceCore core(cfg);
+    Enricher enricher(request.enrich);
+    outcome.enrich_error = enricher.init_error();
+
+    const sockaddr_in destination = endpoint(request.target, 0);
+    std::deque<HopRow> waiting;  // final rows waiting for their enrichment
+    std::vector<pollfd> fds;
+    std::uint8_t buffer[kBufferSize];
+
+    auto deliver_ready = [&](TimePoint now, bool force) {
+        while (!waiting.empty() && (force || enrichment_ready(waiting.front(), enricher, now))) {
+            if (sink) sink(decorate(waiting.front(), enricher));
+            waiting.pop_front();
+        }
+    };
+
+    bool interrupted = false;
+    while (true) {
+        TimePoint now = Clock::now();
+        if (cancelled.load(std::memory_order_relaxed)) {
+            interrupted = true;
+            core.cancel();
+            break;
+        }
+        core.on_timer(now);
+
+        while (auto probe = core.next_probe(now)) {
+            timespec tx_real{};
+            const bool have_real = ::clock_gettime(CLOCK_REALTIME, &tx_real) == 0;
+            const TimePoint tx = Clock::now();
+            ssize_t sent = 0;
+            do {
+                sent = ::sendto(send_fd.get(), probe->packet.bytes.data(), probe->packet.length, 0,
+                                reinterpret_cast<const sockaddr*>(&destination), sizeof(destination));
+            } while (sent < 0 && errno == EINTR);
+            if (sent == static_cast<ssize_t>(probe->packet.length)) {
+                core.on_sent(probe->index, tx, have_real ? std::optional<timespec>(tx_real) : std::nullopt);
+            } else if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS)) {
+                core.on_send_failed(probe->index, Clock::now(), true);
+            } else {
+                const int err = sent < 0 ? errno : EIO;
+                core.fail(send_error_text(err));
+                core.on_send_failed(probe->index, Clock::now(), false);
+            }
+            now = Clock::now();
+        }
+
+        for (const std::uint32_t addr : core.take_new_responders()) enricher.add(addr, now);
+        enricher.pump(now);
+        for (auto& row : core.take_completed_rows()) waiting.push_back(std::move(row));
+        deliver_ready(now, false);
+        if (core.finished()) {
+            if (core.stop_reason() == StopReason::Error) break;
+            if (waiting.empty()) break;
+        }
+
+        TimePoint wake = now + Millis(100);
+        if (!core.finished()) wake = std::min(wake, core.next_wakeup(now));
+        wake = std::min(wake, enricher.next_deadline(now));
+        int timeout_ms = 0;
+        if (wake > now) {
+            const auto delta = std::chrono::ceil<Millis>(wake - now).count();
+            timeout_ms = static_cast<int>(std::min<long long>(delta, 100));
+        }
+
+        fds.clear();
+        fds.push_back(pollfd{icmp_fd.get(), POLLIN, 0});
+        if (tcp_fd.get() >= 0) fds.push_back(pollfd{tcp_fd.get(), POLLIN, 0});
+        if (port_fd.get() >= 0 && request.protocol == kProtoUdp) fds.push_back(pollfd{port_fd.get(), POLLIN, 0});
+        const std::size_t own = fds.size();
+        enricher.append_pollfds(fds);
+
+        const int ready = ::poll(fds.data(), static_cast<nfds_t>(fds.size()), timeout_ms);
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            core.fail(std::string("poll failed: ") + std::strerror(errno));
+            break;
+        }
+
+        for (std::size_t i = 0; i < own; ++i) {
+            const pollfd& p = fds[i];
+            if ((p.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) clear_socket_error(p.fd);
+            if ((p.revents & POLLIN) == 0) continue;
+            for (std::size_t n = 0; n < kDrainLimit; ++n) {
+                const Datagram d = receive(p.fd, buffer, sizeof(buffer));
+                if (d.length == 0) break;
+                if (d.length < 0) continue;
+                const TimePoint rx = Clock::now();
+                const auto length = static_cast<std::size_t>(d.length);
+                if (p.fd == icmp_fd.get()) {
+                    core.on_icmp(buffer, length, rx, d.stamp);
+                } else if (p.fd == tcp_fd.get()) {
+                    core.on_tcp(buffer, length, rx, d.stamp);
+                } else {
+                    core.on_udp_reply(ntohl(d.from.sin_addr.s_addr), ntohs(d.from.sin_port), rx, d.stamp);
+                }
+            }
+        }
+        enricher.process(fds.data() + own, fds.size() - own);
+    }
+
+    // Interrupted or failed: print what exists now, without waiting for names.
+    if (interrupted || core.stop_reason() == StopReason::Error) {
+        for (auto& row : core.take_remaining_rows()) waiting.push_back(std::move(row));
+        deliver_ready(Clock::now(), true);
+    }
+
+    outcome.reason = core.stop_reason();
+    outcome.error = core.error();
+    outcome.reached = core.reached();
+    outcome.dest_ttl = core.dest_ttl();
+    outcome.counters = core.counters();
+    outcome.serial_mode = core.serial_mode();
+    for (const auto& row : core.final_rows()) outcome.rows.push_back(decorate(row, enricher));
+    outcome.duration_ms = std::chrono::duration<double, std::milli>(Clock::now() - started).count();
+    return outcome;
+}
+
+}  // namespace trace
