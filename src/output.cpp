@@ -18,6 +18,35 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+std::vector<std::string> trace_extension_lines(const TraceResponder& r) {
+    std::vector<std::string> lines;
+    if (!r.mpls.empty()) {
+        std::string line = "MPLS ";
+        for (std::size_t i = 0; i < r.mpls.size(); ++i) {
+            const TraceMplsLabel& entry = r.mpls[i];
+            if (i != 0) line += ", ";
+            line += "L=" + std::to_string(entry.label) + " TC=" + std::to_string(entry.tc) +
+                    " S=" + (entry.bottom ? "1" : "0") + " TTL=" + std::to_string(entry.ttl);
+        }
+        lines.push_back(std::move(line));
+    }
+    for (const TraceInterfaceInfo& info : r.interfaces) {
+        std::string role;
+        if (info.role == "incoming") role = "in";
+        else if (info.role == "sub-ip") role = "sub-ip";
+        else if (info.role == "outgoing") role = "out";
+        else if (info.role == "next-hop") role = "next-hop";
+        else role = sanitize_display(info.role);
+        std::string line = "if " + role + ":";
+        if (!info.name.empty()) line += " " + sanitize_display(info.name, 63U);
+        if (info.ifindex >= 0) line += " #" + std::to_string(info.ifindex);
+        if (!info.addr.empty()) line += " " + sanitize_display(info.addr);
+        if (info.mtu >= 0) line += " mtu " + std::to_string(info.mtu);
+        lines.push_back(std::move(line));
+    }
+    return lines;
+}
+
 namespace {
 
 constexpr std::size_t kMaxUnshortenedDomain = 228;
@@ -204,6 +233,10 @@ std::string trace_stop_text(const TraceReport& info, const std::vector<TraceHop>
     return sanitize_display(info.stop_reason);
 }
 
+void write_extension_lines(const TraceResponder& responder, std::ostream& out) {
+    for (const auto& line : trace_extension_lines(responder)) out << "      " << line << '\n';
+}
+
 void write_trace_text(const ScanResult& r, std::ostream& out) {
     out << "\nTrace";
     if (r.trace_info) {
@@ -226,6 +259,7 @@ void write_trace_text(const ScanResult& r, std::ostream& out) {
             if (!hop.annotation.empty()) out << "  " << sanitize_display(hop.annotation);
             if (hop.mtu != 0) out << "  MTU " << hop.mtu;
             out << '\n';
+            if (!hop.responders.empty()) write_extension_lines(hop.responders.front(), out);
         }
         // The hop line shows the primary responder (the first one); list the rest.
         for (std::size_t i = silent ? 0U : 1U; i < hop.responders.size(); ++i) {
@@ -235,6 +269,7 @@ void write_trace_text(const ScanResult& r, std::ostream& out) {
             out << "  " << trace_avg_text(responder.avg_rtt_ms) << " ms";
             if (!responder.asn.empty()) out << "  " << sanitize_display(responder.asn);
             out << '\n';
+            write_extension_lines(responder, out);
         }
     }
 }

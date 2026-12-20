@@ -2,12 +2,14 @@
 
 // Wire layer of the traceroute engine: bounds-checked big-endian reading and
 // writing, Internet checksums, IPv4 probe construction for an IP_HDRINCL raw
-// socket and parsing of ICMP / TCP replies including RFC 4884 extensions and
-// RFC 4950 MPLS label stacks. No sockets, clocks or global state live here.
+// socket and parsing of ICMP / TCP replies including RFC 4884 extensions,
+// RFC 4950 MPLS label stacks and RFC 5837 interface information. No sockets,
+// clocks or global state live here.
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace trace {
@@ -173,11 +175,39 @@ struct MplsEntry {
 
 constexpr std::size_t kMaxMplsEntries = 32;
 
+// RFC 5837 Interface Role (C-Type bits 0-1).
+enum class InterfaceRole : std::uint8_t { Incoming = 0, SubIp = 1, Outgoing = 2, NextHop = 3 };
+
+// RFC 5837 address families (IANA AFI) carried in the IP Address Sub-Object.
+constexpr std::uint16_t kAfiIpv4 = 1;
+constexpr std::uint16_t kAfiIpv6 = 2;
+// Longest interface name: the sub-object is at most 64 bytes incl. its length octet.
+constexpr std::size_t kMaxInterfaceName = 63;
+
+// One RFC 5837 Interface Information Object. Each part is present only when
+// its C-Type flag was set. The name is the raw bytes up to the first NUL,
+// unvalidated: callers sanitize it before display.
+struct InterfaceInfo {
+    InterfaceRole role = InterfaceRole::Incoming;
+    bool has_ifindex = false;
+    std::uint32_t ifindex = 0;
+    std::uint16_t afi = 0;                 // 0 = no address, kAfiIpv4 or kAfiIpv6
+    std::array<std::uint8_t, 16> addr{};   // IPv4 in the first 4 bytes, network order
+    bool has_name = false;
+    std::string name;
+    bool has_mtu = false;
+    std::uint32_t mtu = 0;
+};
+
+// At most one object per role is kept (RFC 5837 section 4.1).
+constexpr std::size_t kMaxInterfaceObjects = 4;
+
 struct IcmpExtensions {
     bool present = false;   // a valid RFC 4884 extension structure was found
     bool compat = false;    // found at offset 128 without the RFC 4884 length field
     std::size_t objects = 0;
     std::vector<MplsEntry> mpls;
+    std::vector<InterfaceInfo> interfaces;  // in received order, unique roles
 };
 
 struct IcmpMessage {
@@ -213,7 +243,12 @@ bool parse_tcp_datagram(const std::uint8_t* data, std::size_t size, TcpSegment& 
 
 // Parses an RFC 4884 extension structure (header + objects) occupying all of
 // `reader`. `strict` (offset-128 compatibility guess) also requires a nonzero
-// checksum, zero reserved bits and at least one object.
+// checksum, zero reserved bits and at least one object. A malformed MPLS
+// object rejects the structure; a malformed RFC 5837 object is skipped alone.
 bool parse_icmp_extensions(ByteReader reader, bool strict, IcmpExtensions& out);
+
+// Parses the payload of one RFC 5837 Interface Information Object (after the
+// 4-byte object header). The flagged sub-objects must fill `payload` exactly.
+bool parse_interface_info(std::uint8_t c_type, ByteReader payload, InterfaceInfo& out);
 
 }  // namespace trace

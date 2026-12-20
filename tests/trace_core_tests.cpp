@@ -103,6 +103,7 @@ struct Node {
     Limiter limiter;
     double loss = 0.0;        // random drop of its replies
     bool mpls = false;
+    bool iface = false;       // adds an RFC 5837 incoming-interface object
     int drop_first = 0;       // its first N replies are lost
     int slow_reply = 0;       // this reply (1-based) gets slow_ms extra delay
     double slow_ms = 0.0;
@@ -268,11 +269,21 @@ private:
         if (cfg_.nat_checksum_shift != 0 && quote[9] == trace::kProtoUdp)
             set16(quote, 26, static_cast<std::uint16_t>(get16(quote, 26) + cfg_.nat_checksum_shift));
         std::uint8_t length_words = 0;
-        if (node.mpls && type == 11) {
+        if ((node.mpls || node.iface) && type == 11) {
             quote.resize(128, 0);
             length_words = 32;
-            Bytes ext = {0x20, 0, 0, 0, 0, 8, 1, 1};
-            put32(ext, (24005U << 12U) | 0x100U | 1U);
+            Bytes ext = {0x20, 0, 0, 0};
+            if (node.mpls) {
+                const Bytes object = {0, 8, 1, 1};
+                ext.insert(ext.end(), object.begin(), object.end());
+                put32(ext, (24005U << 12U) | 0x100U | 1U);
+            }
+            if (node.iface) {
+                // ifIndex 5, name "ge-0/0/1" (12-byte sub-object), MTU 4470.
+                const Bytes object = {0, 24, 2, 0x0B, 0, 0, 0, 5, 12, 'g', 'e', '-', '0', '/', '0', '/', '1', 0, 0, 0};
+                ext.insert(ext.end(), object.begin(), object.end());
+                put32(ext, 4470U);
+            }
             set16(ext, 2, trace::internet_checksum(ext.data(), ext.size()));
             quote.insert(quote.end(), ext.begin(), ext.end());
         }
@@ -1060,9 +1071,19 @@ void cancel_and_errors() {
 void mpls_and_max_hops() {
     SimConfig s = path(trace::kProtoUdp, 3);
     s.routers[1].mpls = true;
+    s.routers[1].iface = true;
+    s.routers[2].iface = true;
     SimNet net(s);
     const auto r = trace_once(trace::kProtoUdp, net, core_config(trace::kProtoUdp));
     CHECK(r.rows[1].responders[0].mpls.size() == 1U && r.rows[1].responders[0].mpls[0].label == 24005U);
+    // RFC 5837 objects reach the responder, alone or next to MPLS labels.
+    CHECK(r.rows[0].responders[0].mpls.empty() && r.rows[0].responders[0].interfaces.empty());
+    for (const std::size_t row : {std::size_t{1}, std::size_t{2}}) {
+        const auto& ifs = r.rows[row].responders[0].interfaces;
+        CHECK(ifs.size() == 1U && ifs[0].role == trace::InterfaceRole::Incoming && ifs[0].ifindex == 5U &&
+              ifs[0].name == "ge-0/0/1" && ifs[0].mtu == 4470U && ifs[0].afi == 0U);
+    }
+    CHECK(r.rows[2].responders[0].mpls.empty());
     // Longer path than max hops.
     SimNet long_net(path(trace::kProtoIcmp, 12));
     auto cfg = core_config(trace::kProtoIcmp);

@@ -390,6 +390,7 @@ void TraceCore::on_icmp(const std::uint8_t* data, std::size_t size, TimePoint rx
             if (m.code == 4U) reply.mtu = m.next_hop_mtu;
         }
         reply.mpls = m.extensions.mpls;
+        reply.interfaces = m.extensions.interfaces;
     } else {
         ++counters_.unmatched;
         return;
@@ -814,6 +815,7 @@ HopRow TraceCore::build_row(int ttl) const {
         it->icmp_type = r.icmp_type;
         it->icmp_code = r.icmp_code;
         if (!r.mpls.empty()) it->mpls = r.mpls;
+        if (!r.interfaces.empty()) it->interfaces = r.interfaces;
     }
     for (auto& responder : row.responders) {
         const auto& v = responder.rtts;

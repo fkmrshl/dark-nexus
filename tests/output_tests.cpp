@@ -389,6 +389,72 @@ bool test_trace_reports() {
               no_rows.str().find("Trace  udp to 192.0.2.1, unreachable\n") != std::string::npos &&
               no_rows.str().find("hop 0") == std::string::npos,
           "text unreachable without rows");
+
+    // MPLS labels and RFC 5837 interfaces.
+    TraceResponder ext;
+    ext.addr = "198.51.100.9"; ext.replies = 1; ext.avg_rtt_ms = 2.0;
+    ext.mpls.push_back({24005, 0, false, 1});
+    ext.mpls.push_back({16, 5, true, 254});
+    TraceInterfaceInfo full;
+    full.role = "incoming"; full.ifindex = 3; full.addr = "192.0.2.6"; full.name = "eth1"; full.mtu = 1500;
+    TraceInterfaceInfo partial;
+    partial.role = "outgoing"; partial.ifindex = 7; partial.mtu = 9000;
+    ext.interfaces = {full, partial};
+    const json ext_json = json(ext);
+    const auto ext_back = ext_json.get<TraceResponder>();
+    check(ext_back.mpls.size() == 2 && ext_back.mpls[1].label == 16 && ext_back.mpls[1].tc == 5 &&
+              ext_back.mpls[1].bottom && ext_back.mpls[1].ttl == 254 && !ext_back.mpls[0].bottom,
+          "ext mpls round trip");
+    check(ext_back.interfaces.size() == 2 && ext_back.interfaces[0].role == "incoming" &&
+              ext_back.interfaces[0].ifindex == 3 && ext_back.interfaces[0].addr == "192.0.2.6" &&
+              ext_back.interfaces[0].name == "eth1" && ext_back.interfaces[0].mtu == 1500 &&
+              ext_back.interfaces[1].role == "outgoing" && ext_back.interfaces[1].ifindex == 7 &&
+              ext_back.interfaces[1].addr.empty() && ext_back.interfaces[1].name.empty() &&
+              ext_back.interfaces[1].mtu == 9000,
+          "ext interfaces round trip");
+    json old_responder = ext_json;
+    old_responder.erase("interfaces");
+    check(old_responder.get<TraceResponder>().interfaces.empty(), "report without interfaces loads");
+
+    const auto ext_lines = trace_extension_lines(ext);
+    check(ext_lines.size() == 3 &&
+              ext_lines[0] == "MPLS L=24005 TC=0 S=0 TTL=1, L=16 TC=5 S=1 TTL=254" &&
+              ext_lines[1] == "if in: eth1 #3 192.0.2.6 mtu 1500" && ext_lines[2] == "if out: #7 mtu 9000",
+          "extension lines exact");
+    check(trace_extension_lines(TraceResponder{}).empty(), "no extension lines");
+    TraceResponder hostile;
+    TraceInterfaceInfo evil;
+    evil.role = "sub-ip"; evil.name = std::string("a\x1b[2J\nb");
+    TraceInterfaceInfo longname;
+    longname.role = "next-hop"; longname.name = std::string(100, 'x');
+    TraceInterfaceInfo bare;
+    bare.role = "incoming";
+    hostile.interfaces = {evil, longname, bare};
+    const auto hostile_lines = trace_extension_lines(hostile);
+    check(hostile_lines.size() == 3, "hostile line count");
+    for (const auto& line : hostile_lines)
+        check(line.find('\x1b') == std::string::npos && line.find('\n') == std::string::npos, "no control bytes");
+    check(hostile_lines.size() == 3 && hostile_lines[1].size() <= std::string("if next-hop: ").size() + 63U,
+          "name truncated");
+    check(hostile_lines.size() == 3 && hostile_lines[2] == "if in:", "empty interface line");
+
+    ScanResult shown = result;
+    shown.trace[2].responders[0] = ext;
+    TraceResponder second;
+    second.addr = "203.0.113.5"; second.replies = 1;
+    TraceInterfaceInfo second_if;
+    second_if.role = "outgoing"; second_if.name = "ge-0/0/1";
+    second.interfaces.push_back(second_if);
+    shown.trace[2].responders[1] = second;
+    std::ostringstream shown_text;
+    check(OutputWriter::write_stream(shown, shown_text, "txt"), "render extension text");
+    const auto shown_str = shown_text.str();
+    const auto primary_pos = shown_str.find("\n3  192.0.2.1");
+    const auto mpls_pos = shown_str.find("\n      MPLS L=24005 TC=0 S=0 TTL=1, L=16 TC=5 S=1 TTL=254\n      if in: eth1 #3 192.0.2.6 mtu 1500\n      if out: #7 mtu 9000\n");
+    const auto second_pos = shown_str.find("    203.0.113.5  0.00 ms\n      if out: ge-0/0/1\n");
+    check(primary_pos != std::string::npos && mpls_pos != std::string::npos && mpls_pos > primary_pos &&
+              second_pos != std::string::npos && second_pos > mpls_pos,
+          "text extension lines placement");
     return ok;
 }
 

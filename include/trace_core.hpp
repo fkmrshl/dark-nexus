@@ -95,6 +95,7 @@ struct Responder {
     int icmp_type = -1;
     int icmp_code = -1;
     std::vector<MplsEntry> mpls;  // from the most recent reply carrying labels
+    std::vector<InterfaceInfo> interfaces;  // RFC 5837, from the most recent reply carrying them
 };
 
 struct HopRow {
@@ -206,6 +207,7 @@ private:
         int icmp_code = -1;
         std::uint16_t mtu = 0;
         std::vector<MplsEntry> mpls;
+        std::vector<InterfaceInfo> interfaces;
         double rtt_ms = 0;
     };
 

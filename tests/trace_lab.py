@@ -47,6 +47,10 @@ class Failure(Exception):
     pass
 
 
+class ScenarioSkip(Exception):
+    """The kernel lacks a feature one scenario needs; the others still run."""
+
+
 def sh(*args, check=True, timeout=20, netns=None, **kw):
     cmd = list(args)
     if netns:
@@ -513,6 +517,33 @@ def sc_rdns_slow(lab):
     expect(run.elapsed < 9.0, run, "bounded by --dns-timeout")
 
 
+def sc_rfc5837(lab, protocol):
+    """Linux >= 6.18 appends an RFC 5837 incoming-interface object (ifIndex,
+    address, name, MTU) to its ICMP errors when icmp_errors_extension_mask
+    has bit 0x01. r1 and r2 send it (r2's a0 with MTU 1400), r3 does not."""
+    mask = "/proc/sys/net/ipv4/icmp_errors_extension_mask"
+    if not os.path.exists(mask):
+        raise ScenarioSkip("kernel without %s" % mask)
+    build_topology()
+    sh("ip", "-n", "r2", "link", "set", "a0", "mtu", "1400")
+    for n in ("r1", "r2"):
+        sh("sysctl", "-qw", "net.ipv4.icmp_errors_extension_mask=1", netns=n)
+    ifindex = {n: json.loads(sh("ip", "-n", n, "-j", "link", "show", "a0").stdout)[0]["ifindex"]
+               for n in ("r1", "r2")}
+    extra = {"icmp": [], "udp": ["--protocol", "udp"]}[protocol]
+    run = lab.trace(*FAST, "--max-hops", "10", *extra)
+    expect_clean(run)
+    for hop, ns, addr, mtu in ((run.hops[0], "r1", R1, 1500), (run.hops[1], "r2", R2, 1400)):
+        got = hop["responders"][0].get("interfaces")
+        want = [{"role": "incoming", "ifindex": ifindex[ns], "addr": addr, "name": "a0", "mtu": mtu}]
+        expect(got == want, run, "hop %d interfaces %r, expected %r" % (hop["ttl"], got, want))
+        line = "if in: a0 #%d %s mtu %d" % (ifindex[ns], addr, mtu)
+        expect(line in run.stdout, run, "terminal line %r missing" % line)
+    for hop in run.hops[2:]:
+        expect(not hop["responders"][0].get("interfaces"), run, "hop %d has no interface object" % hop["ttl"])
+    expect(all(not h["responders"][0].get("mpls") for h in run.hops), run, "no MPLS labels in the lab")
+
+
 def sc_max_hops(lab):
     build_topology()
     run = lab.trace(*FAST, "--max-hops", "2")
@@ -546,6 +577,8 @@ SCENARIOS = {
     "rdns": sc_rdns,
     "rdns-slow": sc_rdns_slow,
     "max-hops": sc_max_hops,
+    "rfc5837-udp": lambda lab: sc_rfc5837(lab, "udp"),
+    "rfc5837-icmp": lambda lab: sc_rfc5837(lab, "icmp"),
 }
 
 
@@ -565,6 +598,10 @@ def inner(binary, name):
     if not (caps >> 13) & 1 or not (caps >> 12) & 1:  # CAP_NET_RAW, CAP_NET_ADMIN
         print("SKIP: no CAP_NET_RAW/CAP_NET_ADMIN in the lab namespace (CapEff=%x)" % caps)
         return SKIP
+    # The new PID namespace needs its own /proc: otherwise /proc/<pid> shows
+    # host processes, and LeakSanitizer (ASan lab runs) stops the wrong task
+    # list or fails with "Can't open /proc/<pid>/task".
+    sh("mount", "-t", "proc", "proc", "/proc")
     sh("mount", "-t", "tmpfs", "tmpfs", "/run")
     os.makedirs("/run/netns", exist_ok=True)
     workdir = tempfile.mkdtemp(prefix="dn-lab-", dir="/run")
@@ -575,6 +612,9 @@ def inner(binary, name):
     lab = Lab(copy, workdir)
     try:
         SCENARIOS[name](lab)
+    except ScenarioSkip as err:
+        print("skip %s: %s" % (name, err))
+        return 0
     except Failure as err:
         print("FAIL %s: %s" % (name, err))
         return 1

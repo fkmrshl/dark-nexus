@@ -7,6 +7,10 @@
 
 using json = nlohmann::json;
 
+// Display lines for the ICMP extensions of one responder (MPLS labels, RFC 5837
+// interfaces): 0..5 lines, no indentation, no newline, safe for a terminal.
+std::vector<std::string> trace_extension_lines(const TraceResponder& r);
+
 struct SubdomainReportPaths {
     std::string prefix;
     std::string json_path;
@@ -119,7 +123,8 @@ inline void from_json(const json& j, SubdomainWordlistStats& stats) {
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(SubdomainDnsStats, candidate_checks, incomplete_checks, partial_checks, ipv4_failed_checks, ipv6_failed_checks, dropped_observations, dropped_addresses, retry_checks, recovered_checks, submitted_queries, unattempted_queries, deadline_queries, temporary_failures, batches, retry_batches, elapsed_ms, concurrency_initial, concurrency_min, concurrency_final, stopped_early, stop_reason, skipped_candidates, wildcard_scopes, transient_failures, wildcard_retries, wordlist)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TraceMplsLabel, label, tc, bottom, ttl)
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TraceResponder, addr, hostname, asn, replies, rtts_ms, min_rtt_ms, avg_rtt_ms, max_rtt_ms, stddev_ms, jitter_ms, reply, icmp_type, icmp_code, mpls)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TraceInterfaceInfo, role, ifindex, addr, name, mtu)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TraceResponder, addr, hostname, asn, replies, rtts_ms, min_rtt_ms, avg_rtt_ms, max_rtt_ms, stddev_ms, jitter_ms, reply, icmp_type, icmp_code, mpls, interfaces)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TraceHop, ttl, addr, hostname, avg_rtt_ms, loss_pct, asn, sent, received, late, duplicates, min_rtt_ms, max_rtt_ms, jitter_ms, reached, annotation, mtu, responders)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TraceReport, address, protocol, port, max_hops, probes, parallel_hops, probe_interval_ms, timeout_ms, gap_limit, rate, stop_reason, error, reached, destination_ttl, duration_ms, probes_sent, send_retries, replies, unmatched, duplicates, late, udp_unattributed, serial_mode, enrichment_error)
 

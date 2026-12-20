@@ -155,6 +155,15 @@ struct TraceMplsLabel {
     int ttl = 0;
 };
 
+// One RFC 5837 interface information object (the router's interface for a role).
+struct TraceInterfaceInfo {
+    std::string role;        // "incoming", "sub-ip", "outgoing", "next-hop"
+    int64_t ifindex = -1;    // -1 when not sent
+    std::string addr;        // "" when not sent; IPv4 dotted or IPv6 text
+    std::string name;        // raw, as received ("" when not sent); sanitize before display
+    int64_t mtu = -1;        // -1 when not sent
+};
+
 // One address that answered probes of a hop. Several appear when a router
 // balances per packet or answers from different interfaces.
 struct TraceResponder {
@@ -172,6 +181,7 @@ struct TraceResponder {
     int icmp_type = -1;
     int icmp_code = -1;
     std::vector<TraceMplsLabel> mpls;
+    std::vector<TraceInterfaceInfo> interfaces;
 };
 
 struct TraceHop {

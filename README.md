@@ -194,7 +194,7 @@ dark-nexus --os-detect 127.0.0.1
 <details>
 <summary><strong>Traceroute</strong> — network paths and hop timing</summary>
 
-Trace IPv4 paths using ICMP, UDP, or TCP probes. Configure hop limits, probes, concurrency, probe interval and rate, gap limit, destination port, and timeouts; optionally disable reverse DNS, ASN lookups, and MTU detection. All protocols require `CAP_NET_RAW` to receive intermediate-hop ICMP replies. Reports hop timing and probe loss; missing replies do not establish packet loss for application traffic.
+Trace IPv4 paths using ICMP, UDP, or TCP probes. Configure hop limits, probes, concurrency, probe interval and rate, gap limit, destination port, and timeouts; optionally disable reverse DNS, ASN lookups, and MTU detection. All protocols require `CAP_NET_RAW` to receive intermediate-hop ICMP replies. Reports hop timing, probe loss, MPLS labels and RFC 5837 interface information when routers send them; missing replies do not establish packet loss for application traffic.
 
 ```sh
 dark-nexus --traceroute 127.0.0.1 --protocol tcp --destination-port 8080 --max-hops 5 --no-asn

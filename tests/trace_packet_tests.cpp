@@ -1,5 +1,5 @@
 // Wire-layer tests for the traceroute engine: probe construction, reply
-// parsing, RFC 4884 / RFC 4950 extensions, every truncation length and a
+// parsing, RFC 4884 / RFC 4950 / RFC 5837 extensions, every truncation length and a
 // seeded mutation fuzz loop. Buffers handed to parsers are heap allocations of
 // exactly the claimed length so sanitizers catch any read past the end.
 #include "../include/trace_packet.hpp"
@@ -9,6 +9,7 @@
 #include <cstring>
 #include <memory>
 #include <random>
+#include <string>
 #include <vector>
 
 namespace {
@@ -94,6 +95,45 @@ Bytes mpls_object(const std::vector<std::uint32_t>& entries) {
 
 std::uint32_t mpls_entry(std::uint32_t label, unsigned tc, bool bottom, unsigned ttl) {
     return (label << 12U) | (tc << 9U) | (bottom ? 0x100U : 0U) | ttl;
+}
+
+// RFC 5837 Interface Information Object with a raw C-Type and payload.
+Bytes iio_object(std::uint8_t c_type, const Bytes& payload) {
+    Bytes obj;
+    put16(obj, static_cast<std::uint16_t>(4U + payload.size()));
+    obj.push_back(2);
+    obj.push_back(c_type);
+    obj.insert(obj.end(), payload.begin(), payload.end());
+    return obj;
+}
+
+// Name sub-object: length octet `length` (counts itself), name, NUL padding.
+Bytes iio_name(const std::string& name, std::size_t length) {
+    Bytes b;
+    b.push_back(static_cast<std::uint8_t>(length));
+    for (const char c : name) b.push_back(static_cast<std::uint8_t>(c));
+    while (b.size() < length) b.push_back(0);
+    return b;
+}
+
+Bytes iio_addr4(std::uint32_t addr) {
+    Bytes b;
+    put16(b, trace::kAfiIpv4);
+    put16(b, 0);
+    put32(b, addr);
+    return b;
+}
+
+Bytes cat(std::initializer_list<Bytes> parts) {
+    Bytes out;
+    for (const auto& part : parts) out.insert(out.end(), part.begin(), part.end());
+    return out;
+}
+
+Bytes u32(std::uint32_t v) {
+    Bytes b;
+    put32(b, v);
+    return b;
 }
 
 // ICMP error from `from` quoting `quoted` (whole bytes), optionally RFC 4884
@@ -407,13 +447,16 @@ void rfc4884_extensions() {
     CHECK(trace::parse_icmp_datagram(msg.data(), msg.size(), m));
     CHECK(m.extensions.present && m.extensions.compat && m.extensions.mpls.size() == 2U && m.has_quote);
 
-    // Unknown classes are counted, MPLS still decoded; RFC 5837-like object.
+    // Unknown classes are counted, MPLS still decoded; an RFC 5837 object
+    // whose name flag has no name is skipped on its own.
     Bytes objects = mpls_object(stack);
     const Bytes unknown = {0, 8, 2, 0x0A, 0, 0, 0, 7};
+    const Bytes other_class = {0, 8, 9, 1, 1, 2, 3, 4};
     objects.insert(objects.end(), unknown.begin(), unknown.end());
+    objects.insert(objects.end(), other_class.begin(), other_class.end());
     msg = icmp_error(3, 1, probe, extension(objects));
-    CHECK(trace::parse_icmp_datagram(msg.data(), msg.size(), m) && m.extensions.objects == 2U &&
-          m.extensions.mpls.size() == 2U);
+    CHECK(trace::parse_icmp_datagram(msg.data(), msg.size(), m) && m.extensions.objects == 3U &&
+          m.extensions.mpls.size() == 2U && m.extensions.interfaces.empty());
 
     // Damaged structures are dropped without losing the message or the quote.
     const std::vector<Bytes> broken = {
@@ -486,6 +529,96 @@ void rfc4884_extensions() {
     CHECK(trace::parse_icmp_datagram(msg.data(), msg.size(), m) && m.extensions.mpls.size() == trace::kMaxMplsEntries);
 }
 
+void rfc5837_interfaces() {
+    const Bytes probe = probe_bytes(spec_for(trace::kProtoUdp, 0x0BAD));
+    const std::vector<std::uint32_t> stack = {mpls_entry(24005, 0, false, 1), mpls_entry(16, 5, true, 254)};
+    trace::IcmpMessage m;
+    auto parse = [&](const Bytes& objects, bool compat = false) {
+        const Bytes msg = icmp_error(11, 0, probe, extension(objects), compat);
+        auto buf = exact_copy(msg, msg.size());
+        CHECK(trace::parse_icmp_datagram(buf.get(), msg.size(), m));
+        CHECK(m.has_quote && m.quote.ip.id == 0x0BADU && m.extensions.present);
+    };
+
+    // Incoming interface with every part (ifIndex, IPv4, name, MTU), as Linux sends it.
+    const Bytes full = iio_object(0x0F, cat({u32(3), iio_addr4(kRouter), iio_name("eth1", 20), u32(1500)}));
+    parse(full);
+    CHECK(m.extensions.objects == 1U && m.extensions.mpls.empty() && m.extensions.interfaces.size() == 1U);
+    {
+        const trace::InterfaceInfo& i = m.extensions.interfaces[0];
+        CHECK(i.role == trace::InterfaceRole::Incoming && i.has_ifindex && i.ifindex == 3U);
+        CHECK(i.afi == trace::kAfiIpv4 && i.addr[0] == 192U && i.addr[1] == 0U && i.addr[2] == 2U && i.addr[3] == 6U);
+        CHECK(i.has_name && i.name == "eth1" && i.has_mtu && i.mtu == 1500U);
+    }
+
+    // Together with MPLS, an outgoing interface (ifIndex + MTU) and an IPv6
+    // sub-IP component; reserved C-Type bits are ignored.
+    Bytes v6;
+    put16(v6, trace::kAfiIpv6);
+    put16(v6, 0);
+    const Bytes doc6 = {0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};  // 2001:db8::1
+    v6.insert(v6.end(), doc6.begin(), doc6.end());
+    parse(cat({mpls_object(stack), full, iio_object(0x89, cat({u32(7), u32(9000)})),
+               iio_object(0x44 | 0x30, v6)}));
+    CHECK(m.extensions.objects == 4U && m.extensions.mpls.size() == 2U && m.extensions.interfaces.size() == 3U);
+    {
+        const trace::InterfaceInfo& out = m.extensions.interfaces[1];
+        CHECK(out.role == trace::InterfaceRole::Outgoing && out.ifindex == 7U && out.mtu == 9000U);
+        CHECK(out.afi == 0U && !out.has_name);
+        const trace::InterfaceInfo& sub = m.extensions.interfaces[2];
+        CHECK(sub.role == trace::InterfaceRole::SubIp && sub.afi == trace::kAfiIpv6 && !sub.has_ifindex);
+        CHECK(sub.addr[0] == 0x20U && sub.addr[3] == 0xb8U && sub.addr[15] == 1U && !sub.has_mtu);
+    }
+
+    // Name sub-object lengths: 4 and 64 are the limits; the name ends at the
+    // first NUL; bytes are kept raw (display code sanitizes them).
+    parse(iio_object(0x02, iio_name("abc", 4)));
+    CHECK(m.extensions.interfaces.size() == 1U && m.extensions.interfaces[0].name == "abc");
+    const std::string longest(trace::kMaxInterfaceName, 'x');
+    parse(iio_object(0x02, iio_name(longest, 64)));
+    CHECK(m.extensions.interfaces.size() == 1U && m.extensions.interfaces[0].name == longest);
+    parse(iio_object(0x02, iio_name(std::string("ge0\0junk", 8), 12)));
+    CHECK(m.extensions.interfaces.size() == 1U && m.extensions.interfaces[0].name == "ge0");
+    parse(iio_object(0x02, iio_name("\x1b[2J", 8)));
+    CHECK(m.extensions.interfaces.size() == 1U && m.extensions.interfaces[0].name == "\x1b[2J");
+    parse(iio_object(0x02, iio_name("", 4)));
+    CHECK(m.extensions.interfaces.size() == 1U && m.extensions.interfaces[0].has_name &&
+          m.extensions.interfaces[0].name.empty());
+
+    // Malformed objects are skipped one by one; MPLS and later objects stay.
+    Bytes long_name = iio_name(std::string(64, 'y'), 68);
+    const std::vector<Bytes> bad = {
+        iio_object(0x08, {}),                                        // ifIndex flag, no data
+        iio_object(0x08, cat({u32(3), u32(4)})),                     // longer than its flags
+        iio_object(0x09, u32(3)),                                    // MTU missing
+        iio_object(0x04, Bytes{0, 3, 0, 0, 1, 2, 3, 4}),             // unknown AFI
+        iio_object(0x04, Bytes{0, 2, 0, 0, 1, 2, 3, 4}),             // IPv6 cut short
+        iio_object(0x02, iio_name("ab", 0)),                         // name length 0
+        iio_object(0x02, Bytes{3, 'a', 'b'}),                        // name length not a multiple of 4
+        iio_object(0x02, long_name),                                 // name length 68 > 64
+        iio_object(0x02, Bytes{8, 'e', 't', 'h'}),                   // name past the object
+        iio_object(0x00, {}),                                        // no flags at all
+        iio_object(0xC0, u32(1)),                                    // no flags, stray data
+    };
+    for (const auto& object : bad) {
+        parse(cat({mpls_object(stack), object, iio_object(0x89, cat({u32(7), u32(9000)}))}));
+        CHECK(m.extensions.objects == 3U && m.extensions.mpls.size() == 2U);
+        CHECK(m.extensions.interfaces.size() == 1U &&
+              m.extensions.interfaces[0].role == trace::InterfaceRole::Outgoing);
+    }
+
+    // One object per role: a repeated role is ignored, so at most four remain.
+    parse(cat({iio_object(0x08, u32(1)), iio_object(0x48, u32(2)), iio_object(0x88, u32(3)),
+               iio_object(0xC8, u32(4)), iio_object(0x08, u32(5)), iio_object(0x88, u32(6))}));
+    CHECK(m.extensions.objects == 6U && m.extensions.interfaces.size() == trace::kMaxInterfaceObjects);
+    for (std::size_t i = 0; i < m.extensions.interfaces.size(); ++i)
+        CHECK(m.extensions.interfaces[i].ifindex == i + 1U);
+
+    // Pre-RFC 4884 placement at offset 128 works the same way.
+    parse(full, true);
+    CHECK(m.extensions.compat && m.extensions.interfaces.size() == 1U && m.extensions.interfaces[0].name == "eth1");
+}
+
 Bytes tcp_reply(std::uint8_t flags, std::uint32_t ack, std::uint8_t data_offset_words = 5) {
     Bytes tcp;
     put16(tcp, 33434);
@@ -533,6 +666,10 @@ std::vector<Bytes> golden_packets() {
         icmp_error(3, 4, udp, {}, false, 1400),
         icmp_error(11, 0, udp, extension(mpls_object(stack))),
         icmp_error(11, 0, udp, extension(mpls_object(stack)), true),
+        icmp_error(11, 0, udp,
+                   extension(cat({mpls_object(stack),
+                                  iio_object(0x0F, cat({u32(3), iio_addr4(kRouter), iio_name("eth1", 20), u32(1500)})),
+                                  iio_object(0x89, cat({u32(7), u32(9000)}))}))),
         tcp_reply(trace::kTcpSyn | trace::kTcpAck, 0x10000BAEU, 8),
     };
 }
@@ -543,6 +680,10 @@ void parse_any(const std::uint8_t* data, std::size_t size) {
         CHECK(m.ip.header_length >= 20U && m.ip.header_length <= 60U);
         if (m.has_quote) CHECK(m.quote.transport_bytes >= 8U && m.quote.transport_bytes < size);
         CHECK(m.extensions.mpls.size() <= trace::kMaxMplsEntries);
+        CHECK(m.extensions.interfaces.size() <= trace::kMaxInterfaceObjects);
+        for (const auto& i : m.extensions.interfaces)
+            CHECK(i.name.size() <= trace::kMaxInterfaceName && (i.afi == 0U || i.afi == trace::kAfiIpv4 ||
+                                                               i.afi == trace::kAfiIpv6));
     }
     trace::TcpSegment s;
     if (trace::parse_tcp_datagram(data, size, s)) CHECK(s.ip.protocol == trace::kProtoTcp);
@@ -584,6 +725,39 @@ void mutation_fuzz() {
 
 }  // namespace
 
+// Mutations inside the extension structure with the checksum zeroed (allowed
+// with the RFC 4884 length), so the object walk and the RFC 5837 parser see
+// the damaged bytes instead of a checksum failure.
+void extension_fuzz() {
+    std::mt19937 rng(0x5837A1B2U);
+    const Bytes seed = cat({mpls_object({mpls_entry(24005, 0, true, 1)}),
+                            iio_object(0x0F, cat({u32(3), iio_addr4(kRouter), iio_name("eth1", 20), u32(1500)})),
+                            iio_object(0x89, cat({u32(7), u32(9000)})),
+                            iio_object(0x46, cat({Bytes{0, 2, 0, 0}, Bytes(16, 0xAB), iio_name("lo", 4)}))});
+    for (int iteration = 0; iteration < 300000; ++iteration) {
+        Bytes ext = extension(seed);
+        const auto mutations = static_cast<unsigned>(1U + rng() % 4U);
+        for (unsigned i = 0; i < mutations; ++i) {
+            switch (rng() % 3U) {
+                case 0: ext[4U + rng() % (ext.size() - 4U)] = static_cast<std::uint8_t>(rng()); break;
+                case 1: ext.resize(4U + rng() % (ext.size() - 3U)); break;
+                default: ext.resize(ext.size() + rng() % 40U, static_cast<std::uint8_t>(rng()));
+            }
+            if (ext.size() <= 4U) ext.resize(5U, 0);
+        }
+        set16(ext, 2, 0);
+        auto buf = exact_copy(ext, ext.size());
+        trace::IcmpExtensions out;
+        if (trace::parse_icmp_extensions(trace::ByteReader(buf.get(), ext.size()), false, out)) {
+            CHECK(out.present && out.interfaces.size() <= trace::kMaxInterfaceObjects);
+            for (const auto& i : out.interfaces) CHECK(i.name.size() <= trace::kMaxInterfaceName);
+        }
+        trace::InterfaceInfo info;
+        const std::size_t payload = ext.size() - 4U;
+        trace::parse_interface_info(static_cast<std::uint8_t>(rng()), trace::ByteReader(buf.get() + 4, payload), info);
+    }
+}
+
 int main() {
     reader_bounds();
     checksum_basics();
@@ -594,9 +768,11 @@ int main() {
     quote_rejections();
     outer_header_rules();
     rfc4884_extensions();
+    rfc5837_interfaces();
     tcp_segments();
     every_truncation();
     mutation_fuzz();
+    extension_fuzz();
     std::puts("trace_packet_tests: ok");
     return 0;
 }

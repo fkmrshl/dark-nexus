@@ -1,5 +1,8 @@
 #include "../include/trace_packet.hpp"
 
+#include <algorithm>
+#include <utility>
+
 namespace trace {
 
 bool ByteReader::u8(std::uint8_t& out) {
@@ -151,6 +154,8 @@ constexpr std::size_t kRfc4884MinimumOriginal = 128;
 // IPv4 header + 8 transport bytes (RFC 792): a smaller RFC 4884 length cannot
 // describe our quote, so it is treated as garbage in the unused byte.
 constexpr std::size_t kMinimumQuote = 28;
+// RFC 5837 Interface Information Object class.
+constexpr std::uint8_t kClassInterfaceInfo = 2;
 
 std::uint32_t pseudo_header_sum(std::uint32_t src, std::uint32_t dst, std::uint8_t protocol,
                                 std::size_t length) {
@@ -317,6 +322,58 @@ bool build_probe(const ProbeSpec& spec, ProbePacket& out) {
     return true;
 }
 
+bool parse_interface_info(std::uint8_t c_type, ByteReader payload, InterfaceInfo& out) {
+    // C-Type (RFC 5837 section 4.1): role in bits 0-1 (most significant),
+    // two reserved bits (ignored on receipt), then the ifIndex, IP address,
+    // name and MTU flags. Sub-objects follow in that order.
+    constexpr std::uint8_t kFlagIfIndex = 0x08U;
+    constexpr std::uint8_t kFlagAddress = 0x04U;
+    constexpr std::uint8_t kFlagName = 0x02U;
+    constexpr std::uint8_t kFlagMtu = 0x01U;
+    InterfaceInfo info;
+    info.role = static_cast<InterfaceRole>((static_cast<unsigned>(c_type) >> 6U) & 0x3U);
+    if ((c_type & 0x0FU) == 0U) return false;  // nothing to report
+
+    if ((c_type & kFlagIfIndex) != 0U) {
+        if (!payload.be32(info.ifindex)) return false;
+        info.has_ifindex = true;
+    }
+    if ((c_type & kFlagAddress) != 0U) {
+        std::uint16_t afi = 0;
+        std::uint16_t reserved = 0;
+        if (!payload.be16(afi) || !payload.be16(reserved)) return false;
+        std::size_t length = 0;
+        if (afi == kAfiIpv4) {
+            length = 4U;
+        } else if (afi == kAfiIpv6) {
+            length = 16U;
+        } else {
+            return false;  // unknown family: the sub-object length is unknown
+        }
+        for (std::size_t i = 0; i < length; ++i)
+            if (!payload.u8(info.addr[i])) return false;
+        info.afi = afi;
+    }
+    if ((c_type & kFlagName) != 0U) {
+        // The length octet counts itself; a multiple of 4, at most 64.
+        std::uint8_t length = 0;
+        if (!payload.u8(length)) return false;
+        if (length < 4U || length > kMaxInterfaceName + 1U || (length % 4U) != 0U) return false;
+        ByteReader name;
+        if (!payload.sub(static_cast<std::size_t>(length) - 1U, name)) return false;
+        std::uint8_t byte = 0;
+        while (name.u8(byte) && byte != 0U) info.name.push_back(static_cast<char>(byte));
+        info.has_name = true;
+    }
+    if ((c_type & kFlagMtu) != 0U) {
+        if (!payload.be32(info.mtu)) return false;
+        info.has_mtu = true;
+    }
+    if (payload.remaining() != 0U) return false;  // object longer than its flags say
+    out = std::move(info);
+    return true;
+}
+
 bool parse_icmp_extensions(ByteReader reader, bool strict, IcmpExtensions& out) {
     IcmpExtensions ext;
     const std::size_t total = reader.size();
@@ -371,6 +428,14 @@ bool parse_icmp_extensions(ByteReader reader, bool strict, IcmpExtensions& out) 
                 mpls.ttl = static_cast<std::uint8_t>(entry & 0xFFU);
                 ext.mpls.push_back(mpls);
             }
+        } else if (class_num == kClassInterfaceInfo) {
+            // A damaged or repeated-role object is skipped on its own: its
+            // length is known from the object header, so the walk stays aligned.
+            InterfaceInfo info;
+            if (parse_interface_info(c_type, object, info) &&
+                std::none_of(ext.interfaces.begin(), ext.interfaces.end(),
+                             [&](const InterfaceInfo& seen) { return seen.role == info.role; }))
+                ext.interfaces.push_back(std::move(info));
         }
     }
     if (strict && ext.objects == 0) return false;

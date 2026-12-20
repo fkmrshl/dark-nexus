@@ -2,6 +2,10 @@
 #include "../include/security.hpp"
 #include "../include/trace_runner.hpp"
 
+#include "../include/output.hpp"
+
+#include <arpa/inet.h>
+#include <cstring>
 #include <stdexcept>
 
 namespace {
@@ -39,6 +43,33 @@ std::string ipv4_text(std::uint32_t host_order) {
     char text[INET_ADDRSTRLEN] = {};
     if (inet_ntop(AF_INET, &addr, text, sizeof(text)) == nullptr) return "";
     return text;
+}
+
+std::string interface_addr_text(const trace::InterfaceInfo& info) {
+    char text[INET6_ADDRSTRLEN] = {};
+    if (info.afi == trace::kAfiIpv4) {
+        in_addr addr{};
+        std::memcpy(&addr, info.addr.data(), sizeof(addr));
+        if (inet_ntop(AF_INET, &addr, text, sizeof(text)) == nullptr) return "";
+        return text;
+    }
+    if (info.afi == trace::kAfiIpv6) {
+        in6_addr addr{};
+        std::memcpy(&addr, info.addr.data(), sizeof(addr));
+        if (inet_ntop(AF_INET6, &addr, text, sizeof(text)) == nullptr) return "";
+        return text;
+    }
+    return "";
+}
+
+const char* interface_role_name(trace::InterfaceRole role) {
+    switch (role) {
+        case trace::InterfaceRole::Incoming: return "incoming";
+        case trace::InterfaceRole::SubIp: return "sub-ip";
+        case trace::InterfaceRole::Outgoing: return "outgoing";
+        case trace::InterfaceRole::NextHop: return "next-hop";
+    }
+    return "unknown";
 }
 
 std::string ms(double value) {
@@ -84,6 +115,15 @@ TraceHop to_trace_hop(const trace::RowReport& report, bool detect_mtu) {
         responder.icmp_code = source.icmp_code;
         for (const auto& entry : source.mpls)
             responder.mpls.push_back(TraceMplsLabel{entry.label, entry.tc, entry.bottom, entry.ttl});
+        for (const auto& entry : source.interfaces) {
+            TraceInterfaceInfo info;
+            info.role = interface_role_name(entry.role);
+            if (entry.has_ifindex) info.ifindex = static_cast<int64_t>(entry.ifindex);
+            info.addr = interface_addr_text(entry);
+            if (entry.has_name) info.name = entry.name;
+            if (entry.has_mtu) info.mtu = static_cast<int64_t>(entry.mtu);
+            responder.interfaces.push_back(std::move(info));
+        }
         hop.responders.push_back(std::move(responder));
     }
     if (!hop.responders.empty()) {
@@ -136,6 +176,7 @@ void print_hop(const TraceConfig& cfg, const TraceHop& hop) {
             if (hop.mtu > 0) line << "  MTU " << hop.mtu;
         }
         line << '\n';
+        for (const auto& extra : trace_extension_lines(r)) line << "       " << extra << '\n';
     }
     std::cout << line.str() << std::flush;
 }
