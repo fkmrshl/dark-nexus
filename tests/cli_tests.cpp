@@ -238,11 +238,28 @@ void valid_cases() {
 
     const auto trace = cli::parse({"--traceroute", "192.0.2.1", "--protocol=udp", "--max-hops=255",
                                   "--probes=10", "--parallel-hops=32", "--destination-port=65535",
-                                  "--timeout=60000", "--no-rdns", "--no-asn", "--no-mtu"});
+                                  "--timeout=60000", "--no-rdns", "--no-asn", "--no-mtu",
+                                  "--probe-interval=60000", "--gap-limit=255", "--rate=1000",
+                                  "--dns-timeout=5000"});
     check(trace.protocol == "udp" && trace.max_hops == 255 && trace.probes == 10 &&
               trace.parallel_hops == 32 && trace.destination_port == 65535 &&
-              trace.timeout_ms == 60000 && trace.no_rdns && trace.no_asn && trace.no_mtu,
+              trace.timeout_ms == 60000 && trace.no_rdns && trace.no_asn && trace.no_mtu &&
+              trace.probe_interval_ms == 60000 && trace.gap_limit == 255 &&
+              trace.rate == 1000 && trace.dns_timeout_ms == 5000,
           "traceroute options");
+    const auto trace_defaults = cli::parse({"--traceroute", "192.0.2.1"});
+    check(trace_defaults.probes == 3 && trace_defaults.parallel_hops == 16 &&
+              trace_defaults.probe_interval_ms == 1000 && trace_defaults.gap_limit == 5 &&
+              trace_defaults.rate == 0 && trace_defaults.dns_timeout_ms == 2000 &&
+              trace_defaults.destination_port == 33434,
+          "traceroute defaults");
+    check(cli::parse({"--traceroute", "192.0.2.1", "--protocol", "tcp"}).destination_port == 80 &&
+              cli::parse({"--traceroute", "192.0.2.1", "--protocol", "tcp",
+                          "--destination-port", "33434"}).destination_port == 33434 &&
+              cli::parse({"--traceroute", "192.0.2.1", "--protocol", "udp"}).destination_port == 33434,
+          "traceroute protocol default port");
+    check(cli::parse({"--traceroute", "192.0.2.1", "--probe-interval=0"}).probe_interval_ms == 0,
+          "traceroute accepts --probe-interval=0");
     check(cli::help().find('\033') == std::string::npos &&
               cli::modules().find('\033') == std::string::npos, "plain help and catalog");
     check(cli::help("portscan").find("--retries") != std::string::npos &&
@@ -281,6 +298,8 @@ void valid_cases() {
         {"traceroute", "--timeout", "10"}, {"traceroute", "--destination-port", "80"},
         {"traceroute", "--no-rdns", nullptr}, {"traceroute", "--no-asn", nullptr},
         {"traceroute", "--no-mtu", nullptr},
+        {"traceroute", "--probe-interval", "0"}, {"traceroute", "--gap-limit", "1"},
+        {"traceroute", "--rate", "10"}, {"traceroute", "--dns-timeout", "100"},
         {"dns", "--timeout", "10"}, {"whois", "--timeout", "10"},
     };
     for (const auto& item : module_options) {
@@ -442,9 +461,17 @@ void invalid_cases() {
     for (const auto& item : std::vector<std::pair<std::string, std::string>> {
             {"--max-hops", "0"}, {"--max-hops", "256"}, {"--probes", "0"}, {"--probes", "11"},
             {"--parallel-hops", "0"}, {"--parallel-hops", "33"},
-            {"--destination-port", "0"}, {"--destination-port", "65536"}}) {
+            {"--destination-port", "0"}, {"--destination-port", "65536"},
+            {"--probe-interval", "-1"}, {"--probe-interval", "60001"},
+            {"--gap-limit", "0"}, {"--gap-limit", "256"},
+            {"--rate", "0"}, {"--rate", "1001"},
+            {"--dns-timeout", "99"}, {"--dns-timeout", "5001"}}) {
         rejects({"--traceroute", "x", item.first + "=" + item.second}, "trace range " + item.first);
     }
+    rejects({"--subdomain", "x", "--rate", "10"}, "--rate scope subdomain");
+    rejects({"--portscan", "x", "--dns-timeout", "100"}, "--dns-timeout scope portscan");
+    check(cli::parse({"--portscan", "x", "--rate", "100000"}).rate == 100000,
+          "portscan --rate 100000 still accepted");
     const std::vector<std::pair<std::string, std::string>> port_flags = {
         {"--ports", "80"}, {"--top-ports", "100"}, {"--exclude", "80"}, {"--timing", "3"},
         {"--retries", "0"}, {"--banner-timeout", "10"}, {"--udp", ""}, {"--connect", ""},
@@ -461,7 +488,8 @@ void invalid_cases() {
             {"--no-permutations", ""}, {"--no-enrich", ""}, {"--no-deep-passive", ""},
             {"--protocol", "tcp"}, {"--max-hops", "2"}, {"--probes", "2"},
             {"--parallel-hops", "2"}, {"--destination-port", "80"},
-            {"--no-rdns", ""}, {"--no-asn", ""}, {"--no-mtu", ""}}) {
+            {"--no-rdns", ""}, {"--no-asn", ""}, {"--no-mtu", ""},
+            {"--probe-interval", "10"}, {"--gap-limit", "2"}}) {
         std::vector<std::string> args {"--whois", "x", item.first};
         if (!item.second.empty()) args.push_back(item.second);
         rejects(args, "module scope " + item.first);

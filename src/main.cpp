@@ -262,6 +262,10 @@ void run_module(const cli::Options& options) {
         config.timeout_ms = options.timeout_ms ? options.timeout_ms : 2000;
         config.parallel_hops = options.parallel_hops;
         config.dst_port = options.destination_port;
+        config.probe_interval_ms = options.probe_interval_ms;
+        config.gap_limit = options.gap_limit;
+        if (options.rate > 0) config.rate = options.rate;
+        config.dns_timeout_ms = options.dns_timeout_ms;
         config.resolve_dns = !options.no_rdns;
         config.as_lookup = !options.no_asn;
         config.detect_mtu = !options.no_mtu;

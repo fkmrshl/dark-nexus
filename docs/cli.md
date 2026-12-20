@@ -307,17 +307,37 @@ dark-nexus --traceroute 127.0.0.1 --protocol tcp --destination-port 8080 \
 | --- | --- |
 | `--protocol icmp\|udp\|tcp` | Probe protocol; default `icmp` |
 | `--max-hops N` | `1..255`; default `40` |
-| `--probes N` | Probes per hop, `1..10`; default `5` |
-| `--parallel-hops N` | Concurrent hops, `1..32`; default `8` |
-| `--destination-port N` | TCP destination port / UDP base destination port, `1..65535`; default `33434` |
+| `--probes N` | Probes per hop, `1..10`; default `3` |
+| `--parallel-hops N` | Hops probed at the same time, `1..32`; default `16` |
+| `--probe-interval MS` | Pause between probes to the same hop, `0..60000`; default `1000` |
+| `--rate N` | Maximum probes per second for the whole trace, `1..1000`; default `25` |
+| `--gap-limit N` | Stop after this many silent hops in a row, `1..255`; default `5` |
+| `--destination-port N` | UDP/TCP destination port, `1..65535`; default `33434` for UDP, `80` for TCP |
 | `--timeout MS` | Per-probe timeout, `1..60000`; default `2000` |
+| `--dns-timeout MS` | Deadline of one reverse DNS or ASN lookup, `100..5000`; default `2000` |
 | `--no-rdns` | Skip all reverse DNS requests and omit the hostname column |
 | `--no-asn` | Skip all ASN requests and omit the ASN column |
-| `--no-mtu` | Disable MTU detection |
+| `--no-mtu` | Do not set the DF bit and skip MTU reporting |
 
-All traceroute protocols require raw socket access through effective `CAP_NET_RAW` to receive intermediate-hop ICMP replies. Run the installed executable as a regular user with the file capability for this workflow. Traceroute also keeps raw socket access when started with `sudo`. TCP may use connect probes when raw TCP sending is unavailable, but still requires raw ICMP reception. The current traceroute engine is IPv4 and port-scan address-family flags do not apply here.
+All traceroute protocols require raw socket access through effective `CAP_NET_RAW` to receive intermediate-hop ICMP replies. Run the installed executable as a regular user with the file capability for this workflow. Traceroute also keeps raw socket access when started with `sudo`. TCP probes are sent and their replies received on raw sockets as well. The current traceroute engine is IPv4 and port-scan address-family flags do not apply here.
 
-TCP probes use the specified destination port. UDP probes vary the port by hop and probe number, starting from the configured base and wrapping within `1..65535`. ICMP probes do not use the destination port.
+UDP and TCP probes keep one flow for the whole trace: the destination port is fixed and so is the source port, so routers that balance per flow (ECMP) keep every probe on the same path. ICMP probes keep a fixed identifier and checksum for the same reason. ICMP probes do not use the destination port.
+
+Probing runs in one thread. Up to `--parallel-hops` hops are probed at the same time, the probes of one hop are `--probe-interval` apart (plus a random jitter of up to one eighth of the interval), and `--rate` caps the probes per second for the whole trace. Only a few hops beyond the last answering hop are started (three; two for UDP, whose destination replies are rate limited too). Linux routers send about one ICMP error per second per destination after a burst of six; sending all probes of a hop at once would show this as loss that the path does not have.
+
+A probe without a reply first counts as lost after an adaptive wait derived from the RTTs measured so far (at least 500 ms, at most `--timeout`), so that later hops can start. The row is final only after every unanswered probe has waited the full `--timeout`; a reply before that still counts. Rows are printed in hop order as soon as they are final and their names are resolved, or `--dns-timeout` has passed. A reply that arrives after its row was printed is counted as `late` in the report.
+
+The trace stops when:
+- the destination answers (ICMP echo reply, UDP port unreachable or data, TCP SYN-ACK or RST);
+- a router or the target reports Destination Unreachable. The row shows `!N` (network), `!H` (host), `!P` (protocol), `!F` (fragmentation needed), `!S` (source route failed), `!X` (administratively prohibited), `!V`, `!C` or `!<code>`. Port unreachable means the destination in UDP mode; in ICMP and TCP mode a router sends it as a firewall reject (`!3`);
+- `--gap-limit` hops in a row stay silent (the silent rows are printed and then the trace ends);
+- `--max-hops` is reached, Ctrl-C is pressed (rows measured so far are printed) or a probe cannot be sent.
+
+JSON reports record the reason in `trace_info.stop_reason`. Routers limit Destination Unreachable messages too, and Linux charges a routing error twice against that limit, so repeated traces to an unreachable network can show loss on the last row.
+
+When the target answers UDP probes with data (an open UDP port), the reply does not identify the probe. Hops above the last router are then probed one probe at a time (serial mode). The result stays exact but takes longer; the summary and `trace_info.serial_mode` say so.
+
+Reverse DNS and ASN lookups run while probing continues, through the system resolver configuration. ASN lookups use the Team Cymru DNS service (`origin.asn.cymru.com`, `asn.cymru.com`).
 
 The ASN column shows the AS number and name (for example `AS15169 GOOGLE - Google LLC, US`), or only the number when the name lookup fails. Only public hop addresses are sent to the DNS lookup; private and reserved hops are never queried and show an empty ASN.
 

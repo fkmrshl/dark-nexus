@@ -24,7 +24,7 @@ struct Options {
     Family family = Family::Auto;
     int timing = 3, threads = 0, timeout_ms = 0, retries = -1;
     int banner_timeout_ms = 0;
-    // Discovery probes per second; 0 keeps the timing profile default.
+    // Discovery probes per second (also caps traceroute probes per second); 0 keeps the module default.
     int rate = 0;
     int dns_concurrency = 0;
     int dns_retries = subdomain_profile::FAST_DNS_DEFAULTS.retries;
@@ -43,7 +43,8 @@ struct Options {
     bool no_js = false, no_cname = false, no_tech = false, no_service_hints = false;
     bool full_addresses = false;
     std::string protocol = "icmp";
-    int max_hops = 40, probes = 5, parallel_hops = 8;
+    int max_hops = 40, probes = 3, parallel_hops = 16;
+    int probe_interval_ms = 1000, gap_limit = 5;
     int destination_port = 33434;
     bool no_rdns = false, no_asn = false, no_mtu = false;
 };

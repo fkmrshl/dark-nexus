@@ -265,7 +265,7 @@ Options parse(const std::vector<std::string>& args) {
         } else if (flag == "--rate") {
             once("rate", flag);
             options.rate = integer(value(), 1, 100000, flag);
-            scope("portscan");
+            scope("portscan traceroute");
         } else if (flag == "--retries") {
             once("retries", flag);
             options.retries = integer(value(), 0, 10, flag);
@@ -306,7 +306,7 @@ Options parse(const std::vector<std::string>& args) {
         } else if (flag == "--dns-timeout") {
             once("dns-timeout", flag);
             options.dns_timeout_ms = integer(value(), 100, 5000, flag);
-            scope("subdomain");
+            scope("subdomain traceroute");
         } else if (flag == "--js-workers") {
             once("js-workers", flag);
             options.js_workers = integer(value(), 1, 8, flag);
@@ -367,6 +367,14 @@ Options parse(const std::vector<std::string>& args) {
         } else if (flag == "--parallel-hops") {
             once("parallel-hops", flag);
             options.parallel_hops = integer(value(), 1, 32, flag);
+            scope("traceroute");
+        } else if (flag == "--probe-interval") {
+            once("probe-interval", flag);
+            options.probe_interval_ms = integer(value(), 0, 60000, flag);
+            scope("traceroute");
+        } else if (flag == "--gap-limit") {
+            once("gap-limit", flag);
+            options.gap_limit = integer(value(), 1, 255, flag);
             scope("traceroute");
         } else if (flag == "--destination-port") {
             once("destination-port", flag);
@@ -469,6 +477,11 @@ Options parse(const std::vector<std::string>& args) {
         bool allowed = false;
         while (names >> name) allowed = allowed || options.module == name;
         if (!allowed) throw Error(item.first + " is only available for " + item.second);
+    }
+    if (options.module == "traceroute") {
+        if (options.rate > 1000) throw Error("--rate must be from 1 to 1000 for traceroute");
+        if (!seen.count("dns-timeout")) options.dns_timeout_ms = 2000;
+        if (options.protocol == "tcp" && !seen.count("destination-port")) options.destination_port = 80;
     }
     if (options.module == "subdomain" && options.deep) {
         const auto defaults = subdomain_profile::dns_defaults(true);
@@ -603,13 +616,18 @@ std::string help(const std::string& module) {
         out << "\nTraceroute options\n"
             << "      --protocol MODE      icmp (default), udp or tcp\n"
             << "      --max-hops N         Hop limit, 1..255 (default: 40)\n"
-            << "      --probes N           Probes per hop, 1..10 (default: 5)\n"
-            << "      --parallel-hops N    Concurrent hops, 1..32 (default: 8)\n"
+            << "      --probes N           Probes per hop, 1..10 (default: 3)\n"
+            << "      --parallel-hops N    Hops probed at the same time, 1..32 (default: 16)\n"
+            << "      --probe-interval MS  Pause between probes to one hop, 0..60000 (default: 1000)\n"
+            << "      --rate N             Max probes per second, 1..1000 (default: 25)\n"
+            << "      --gap-limit N        Stop after N silent hops in a row, 1..255 (default: 5)\n"
             << "      --timeout MS         Probe timeout, 1..60000 (default: 2000)\n"
-            << "      --destination-port N TCP port / UDP base port, 1..65535 (default: 33434)\n"
+            << "      --destination-port N UDP/TCP destination port, 1..65535\n"
+            << "                         (default: 33434 for UDP, 80 for TCP)\n"
+            << "      --dns-timeout MS     Reverse DNS / ASN lookup deadline, 100..5000 (default: 2000)\n"
             << "      --no-rdns            Skip reverse DNS lookups\n"
             << "      --no-asn             Skip ASN lookups\n"
-            << "      --no-mtu             Skip MTU detection\n"
+            << "      --no-mtu             Do not set DF; skip MTU reporting\n"
             << "\nExample: dark-nexus --traceroute 192.0.2.1 --protocol udp --max-hops 20\n";
     } else if (module.empty()) {
         out << "\nExamples\n"
