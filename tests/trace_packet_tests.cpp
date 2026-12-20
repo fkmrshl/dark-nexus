@@ -360,6 +360,19 @@ void outer_header_rules() {
     bad = msg;
     set16(bad, 6, 0x0001);
     CHECK(!trace::parse_icmp_datagram(bad.data(), bad.size(), m));
+    // An outer first fragment (MF, offset 0) is incomplete; DF alone is fine.
+    bad = msg;
+    set16(bad, 6, 0x2000);
+    CHECK(!trace::parse_icmp_datagram(bad.data(), bad.size(), m));
+    bad = msg;
+    set16(bad, 6, 0x4000);
+    CHECK(trace::parse_icmp_datagram(bad.data(), bad.size(), m) && m.has_quote);
+    // A quoted first fragment still carries the transport header we need.
+    Bytes first = probe;
+    set16(first, 6, 0x2000);
+    msg = icmp_error(11, 0, first);
+    CHECK(trace::parse_icmp_datagram(msg.data(), msg.size(), m) && m.has_quote);
+    msg = icmp_error(11, 0, probe);
     // Outer options are skipped.
     Bytes icmp(msg.begin() + 20, msg.end());
     Bytes opt = ipv4_header(kRouter, kSource, trace::kProtoIcmp, icmp.size(), 3);

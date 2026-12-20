@@ -114,7 +114,10 @@ void print_hop(const TraceConfig& cfg, const TraceHop& hop) {
     std::ostringstream line;
     line << std::left;
     if (hop.responders.empty()) {
-        line << "  " << std::setw(5) << hop.ttl << "*  request timeout\n";
+        // sent counts finished probes only: 0 after Ctrl-C or an error.
+        line << "  " << std::setw(5) << hop.ttl << (hop.sent > 0 ? "*  request timeout" : "*  not measured");
+        if (!hop.annotation.empty()) line << "  " << hop.annotation;
+        line << '\n';
         std::cout << line.str() << std::flush;
         return;
     }
@@ -143,7 +146,9 @@ std::string outcome_text(const trace::TraceOutcome& outcome, const std::vector<T
         case trace::StopReason::Destination: return "destination reached";
         case trace::StopReason::Unreachable: {
             std::string text = "destination not reached (unreachable";
-            for (const auto& hop : hops) {
+            // The stop row is the last one; scan from there.
+            for (auto it = hops.rbegin(); it != hops.rend(); ++it) {
+                const TraceHop& hop = *it;
                 if (hop.annotation.empty()) continue;
                 text += " " + hop.annotation + " at hop " + std::to_string(hop.ttl);
                 break;
@@ -208,7 +213,7 @@ void traceroute(const std::string& target, const TraceConfig& config) {
     request.enrich.lookup_timeout = trace::Millis(cfg.dns_timeout_ms);
     request.enrich.resolver_timeout_ms = std::min(1000, cfg.dns_timeout_ms);
 
-    print_header("Traceroute · " + target);
+    print_header("Traceroute · " + sanitize(target));
     std::cout << "  " << target_ip << "  " << proto_label(cfg.protocol);
     if (cfg.protocol != TraceConfig::ICMP) std::cout << "  port " << cfg.dst_port;
     std::cout << "  " << cfg.max_hops << " hops  " << cfg.queries_per_hop << " probes/hop  " << cfg.timeout_ms
@@ -221,7 +226,7 @@ void traceroute(const std::string& target, const TraceConfig& config) {
         const TraceHop hop = to_trace_hop(report, cfg.detect_mtu);
         print_hop(cfg, hop);
         ++printed;
-        if (hop.responders.empty()) ++timeouts;
+        if (hop.responders.empty() && hop.sent > 0) ++timeouts;
     };
     const trace::TraceOutcome outcome = trace::run_trace(request, sink, g_cancel_token.cancelled);
 
@@ -272,10 +277,10 @@ void traceroute(const std::string& target, const TraceConfig& config) {
     if (!outcome.enrich_error.empty())
         std::cout << "  name and AS lookups unavailable: " << sanitize(outcome.enrich_error) << '\n';
     std::cout << std::flush;
-    LOG_INFO("traceroute", "done target=" + target + " hops=" + std::to_string(printed) +
+    LOG_INFO("traceroute", "done target=" + sanitize(target) + " hops=" + std::to_string(printed) +
                                " stop=" + trace::stop_reason_name(outcome.reason));
     if (outcome.reason == trace::StopReason::Error)
-        throw std::runtime_error("traceroute stopped: " + outcome.error);
+        throw std::runtime_error("traceroute stopped: " + sanitize(outcome.error));
 }
 
 void full_recon(const std::string& ip) {

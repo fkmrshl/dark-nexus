@@ -66,7 +66,8 @@ bool valid_config(const CoreConfig& c, std::string* why) {
     if (c.window < 1 || c.window > 32) return bad("window must be 1..32");
     if (c.probe_interval.count() < 0 || c.probe_interval.count() > 60000)
         return bad("probe interval must be 0..60000 ms");
-    if (!(c.rate > 0.0) || !std::isfinite(c.rate) || c.rate > kMaxRate) return bad("rate must be 0 < rate <= 1000");
+    if (!(c.rate >= kMinRate) || !std::isfinite(c.rate) || c.rate > kMaxRate)
+        return bad("rate must be 0.01 <= rate <= 1000");
     if (c.timeout.count() < 1 || c.timeout.count() > 600000) return bad("timeout must be 1..600000 ms");
     if (c.gap_limit < 1 || c.gap_limit > 255) return bad("gap limit must be 1..255");
     if (c.here_factor < 1 || c.near_factor < 1 || c.min_wait.count() < 1) return bad("bad adaptive wait");
@@ -533,8 +534,9 @@ void TraceCore::resolve(std::size_t index, Reply reply, TimePoint rx,
                 ++released_[static_cast<std::size_t>(p.ttl)]->duplicates;
             return;
         case ProbeState::Expired:
-            if (h.emitted) {
-                // Too late for a released row: visible in the report only.
+            // Too late for a released row, or for a row above the stop that is
+            // never shown: visible in the report counters only.
+            if (h.emitted || p.ttl > bound()) {
                 ++h.late;
                 ++counters_.late;
                 if (released_[static_cast<std::size_t>(p.ttl)]) ++released_[static_cast<std::size_t>(p.ttl)]->late;

@@ -851,6 +851,79 @@ void late_replies() {
     CHECK(hold.finished() && hold.stop_reason() == trace::StopReason::MaxHops);
 }
 
+// Net review r2: replies for TTLs above a lowered stop never count, and a
+// destination reply above a lower Unreachable is not "reached".
+void replies_above_the_stop() {
+    trace::CoreConfig cfg = core_config(trace::kProtoIcmp);
+    cfg.probes = 1;
+    cfg.max_hops = 5;
+    cfg.timeout = Ms(1000);
+    const TimePoint t{};
+    auto echo_for = [](const trace::OutgoingProbe& probe) {
+        const Bytes p(probe.packet.bytes.begin(),
+                      probe.packet.bytes.begin() + static_cast<std::ptrdiff_t>(probe.packet.length));
+        Bytes body(p.begin() + 28, p.end());
+        return icmp_message(kTarget, 0, 0, body, get16(p, 24), get16(p, 26));
+    };
+    auto quote = [](const trace::OutgoingProbe& probe) {
+        return Bytes(probe.packet.bytes.begin(), probe.packet.bytes.begin() + 28);
+    };
+    {
+        // TTL 3 expired; TTL 2 then gets !H (bound 2); TTL 3's echo reply comes late.
+        trace::TraceCore core(cfg);
+        std::vector<trace::OutgoingProbe> sent;
+        for (int i = 0; i < 3; ++i) {
+            const TimePoint at = t + Ms(40 * i);
+            auto probe = core.next_probe(at);
+            CHECK(probe && probe->ttl == i + 1);
+            if (!probe) return;
+            core.on_sent(probe->index, at, std::nullopt);
+            sent.push_back(*probe);
+        }
+        core.on_timer(t + Ms(1081));  // all three expired, no row taken yet
+        Bytes host_unreachable = icmp_message(router_addr(2), 3, 1, quote(sent[1]));
+        core.on_icmp(host_unreachable.data(), host_unreachable.size(), t + Ms(1082), std::nullopt);
+        Bytes echo = echo_for(sent[2]);
+        core.on_icmp(echo.data(), echo.size(), t + Ms(1083), std::nullopt);
+        CHECK(core.counters().late == 1U && core.counters().replies == 1U);
+        CHECK(!core.reached() && core.dest_ttl() == 0);
+        const auto responders = core.take_new_responders();
+        CHECK(std::find(responders.begin(), responders.end(), kTarget) == responders.end());
+        const auto rows = core.take_completed_rows();
+        CHECK(rows.size() == 2U && rows[1].annotation == "!H" && !rows[1].reached);
+        CHECK(core.finished() && core.stop_reason() == trace::StopReason::Unreachable);
+    }
+    {
+        // The echo reply for TTL 3 arrives first; TTL 2 then gets !N from a router.
+        trace::TraceCore core(cfg);
+        std::vector<trace::OutgoingProbe> sent;
+        for (int i = 0; i < 3; ++i) {
+            const TimePoint at = t + Ms(40 * i);
+            auto probe = core.next_probe(at);
+            CHECK(probe && probe->ttl == i + 1);
+            if (!probe) return;
+            core.on_sent(probe->index, at, std::nullopt);
+            sent.push_back(*probe);
+        }
+        Bytes echo = echo_for(sent[2]);
+        core.on_icmp(echo.data(), echo.size(), t + Ms(90), std::nullopt);
+        CHECK(core.reached() && core.dest_ttl() == 3);
+        Bytes net_unreachable = icmp_message(router_addr(2), 3, 0, quote(sent[1]));
+        core.on_icmp(net_unreachable.data(), net_unreachable.size(), t + Ms(95), std::nullopt);
+        CHECK(!core.reached() && core.dest_ttl() == 0);
+        core.on_timer(t + Ms(1001));
+        const auto rows = core.take_completed_rows();
+        CHECK(rows.size() == 2U && rows[1].annotation == "!N" && !rows[1].reached);
+        CHECK(core.finished() && core.stop_reason() == trace::StopReason::Unreachable);
+    }
+    // A rate below kMinRate would overflow the pacing interval.
+    trace::CoreConfig slow = core_config(trace::kProtoIcmp);
+    slow.rate = 0.001;
+    CHECK(!trace::valid_config(slow));
+    slow.rate = trace::kMinRate;
+    CHECK(trace::valid_config(slow));
+}
+
 // Design review C2: an open UDP port answers with data that names no probe.
 // The ambiguous first wave is voided (neither sent nor lost) and the TTLs
 // above the last router are probed one at a time.
@@ -1061,6 +1134,7 @@ int main() {
     ecmp_paris();
     matching_robustness();
     late_replies();
+    replies_above_the_stop();
     open_udp_port_serial_mode();
     cancel_and_errors();
     mpls_and_max_hops();

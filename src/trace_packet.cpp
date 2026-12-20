@@ -143,6 +143,7 @@ bool parse_ipv4_header(ByteReader& reader, Ipv4Header& out) {
 namespace {
 
 constexpr std::uint16_t kFragmentOffsetMask = 0x1FFFU;
+constexpr std::uint16_t kMoreFragments = 0x2000U;
 constexpr std::size_t kIpHeaderLength = 20;
 constexpr std::size_t kIcmpHeaderLength = 8;
 constexpr std::size_t kRfc4884MinimumOriginal = 128;
@@ -213,7 +214,8 @@ bool datagram_payload(const std::uint8_t* data, std::size_t size, std::uint8_t p
     ByteReader reader(data, size);
     if (!parse_ipv4_header(reader, ip)) return false;
     if (ip.protocol != protocol) return false;
-    if ((ip.flags_fragment & kFragmentOffsetMask) != 0U) return false;
+    // Raw sockets see reassembled datagrams; a fragment here is not ours to parse.
+    if ((ip.flags_fragment & (kFragmentOffsetMask | kMoreFragments)) != 0U) return false;
     if (ip.total_length < ip.header_length) return false;
     std::size_t end = reader.size();
     if (ip.total_length < end) end = ip.total_length;

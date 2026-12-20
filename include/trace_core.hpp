@@ -58,7 +58,7 @@ struct CoreConfig {
     int probes = 3;                    // per TTL, 1..10
     int window = 16;                   // TTLs in flight, 1..32
     Millis probe_interval{1000};       // between probes of one TTL, 0..60000, plus 0..1/8 jitter
-    double rate = 25.0;                // probes per second overall, (0, kMaxRate]
+    double rate = 25.0;                // probes per second overall, [kMinRate, kMaxRate]
     Millis timeout{2000};              // wait before a probe counts as lost, > 0
     int gap_limit = 5;                 // consecutive silent TTLs, >= 1
     bool dont_fragment = true;
@@ -79,6 +79,7 @@ struct CoreConfig {
 // [1, 0xFFFE]. Validate configs with valid_config().
 constexpr std::size_t kMaxProbeRecords = 8192;
 constexpr double kMaxRate = 1000.0;
+constexpr double kMinRate = 0.01;  // keeps 1e9 / rate nanoseconds far inside int64
 bool valid_config(const CoreConfig& config, std::string* why = nullptr);
 
 struct Responder {
@@ -158,8 +159,10 @@ public:
     bool finished() const;
     StopReason stop_reason() const;
     const std::string& error() const { return error_; }
-    bool reached() const { return dest_ttl_ != kNoTtl; }
-    int dest_ttl() const { return dest_ttl_ == kNoTtl ? 0 : dest_ttl_; }
+    // The destination answered at or below every Unreachable: the same rule as
+    // stop_reason(), so a target reply above a lower !N/!X/... is not "reached".
+    bool reached() const { return dest_ttl_ != kNoTtl && dest_ttl_ <= unreach_ttl_; }
+    int dest_ttl() const { return reached() ? dest_ttl_ : 0; }
     const CoreCounters& counters() const { return counters_; }
 
     // Rows that are final, strictly in TTL order without gaps.

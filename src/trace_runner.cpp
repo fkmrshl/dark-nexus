@@ -134,7 +134,9 @@ void attach_tcp_filter(int fd, std::uint32_t target, std::uint16_t remote_port, 
 }
 
 struct Datagram {
-    ssize_t length = 0;  // > 0 data, 0 nothing more to read, < 0 skip this one
+    enum class Status { Data, Empty, Skip };  // Empty: nothing more to read now
+    Status status = Status::Empty;
+    std::size_t length = 0;  // may be 0 for Data (an empty UDP reply)
     std::optional<timespec> stamp;
     sockaddr_in from{};
 };
@@ -157,11 +159,11 @@ Datagram receive(int fd, std::uint8_t* buffer, std::size_t capacity) {
         n = ::recvmsg(fd, &msg, MSG_DONTWAIT);
     } while (n < 0 && errno == EINTR);
     if (n < 0) {
-        d.length = (errno == EAGAIN || errno == EWOULDBLOCK) ? 0 : -1;
+        d.status = (errno == EAGAIN || errno == EWOULDBLOCK) ? Datagram::Status::Empty : Datagram::Status::Skip;
         return d;
     }
     if ((msg.msg_flags & MSG_TRUNC) != 0) {
-        d.length = -1;  // larger than any reply we care about
+        d.status = Datagram::Status::Skip;  // larger than any reply we care about
         return d;
     }
     for (cmsghdr* c = CMSG_FIRSTHDR(&msg); c != nullptr; c = CMSG_NXTHDR(&msg, c)) {
@@ -172,7 +174,8 @@ Datagram receive(int fd, std::uint8_t* buffer, std::size_t capacity) {
             d.stamp = ts;
         }
     }
-    d.length = n == 0 ? -1 : n;  // an empty datagram is not "no data"
+    d.status = Datagram::Status::Data;
+    d.length = static_cast<std::size_t>(n);
     return d;
 }
 
@@ -353,10 +356,10 @@ TraceOutcome run_trace(const TraceRequest& request, const RowSink& sink, const s
             if ((p.revents & POLLIN) == 0) continue;
             for (std::size_t n = 0; n < kDrainLimit; ++n) {
                 const Datagram d = receive(p.fd, buffer, sizeof(buffer));
-                if (d.length == 0) break;
-                if (d.length < 0) continue;
+                if (d.status == Datagram::Status::Empty) break;
+                if (d.status == Datagram::Status::Skip) continue;
                 const TimePoint rx = Clock::now();
-                const auto length = static_cast<std::size_t>(d.length);
+                const std::size_t length = d.length;  // 0 only on the UDP socket: still a reply
                 if (p.fd == icmp_fd.get()) {
                     core.on_icmp(buffer, length, rx, d.stamp);
                 } else if (p.fd == tcp_fd.get()) {
