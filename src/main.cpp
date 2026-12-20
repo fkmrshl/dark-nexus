@@ -311,9 +311,8 @@ int main(int argc, char** argv) {
                            [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
             if (!options.target.empty() && options.target.back() == '.') options.target.pop_back();
         }
-        const bool needs_raw_discovery = options.module == "recon" ||
-            (options.module == "portscan" && !options.udp && !options.connect &&
-             options.family != cli::Family::IPv6 && !InputGuard::is_valid_ipv6(options.target));
+        const bool needs_raw_discovery =
+            cli::needs_raw_socket(options, InputGuard::is_valid_ipv6(options.target));
         if (!drop_privileges(needs_raw_discovery)) throw std::runtime_error("failed to drop privileges");
         if (options.module == "subdomain" && options.wordlist.empty() && !options.passive_only &&
             (options.deep || options.bruteforce))

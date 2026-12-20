@@ -52,5 +52,8 @@ struct Options {
 Options parse(const std::vector<std::string>& args);
 std::string help(const std::string& module = "");
 std::string modules();
+// True when the selected module needs CAP_NET_RAW after startup, so the privilege
+// drop must keep it. Pure decision; no I/O.
+bool needs_raw_socket(const Options& options, bool target_is_ipv6);
 
 } // namespace cli

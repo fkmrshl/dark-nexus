@@ -473,12 +473,30 @@ void invalid_cases() {
         check(true, "invalid help module");
     }
 }
+
+void raw_socket_policy() {
+    auto raw = [](std::vector<std::string> args, bool ipv6_target = false) {
+        return cli::needs_raw_socket(cli::parse(args), ipv6_target);
+    };
+    check(raw({"--traceroute", "192.0.2.1"}), "raw socket: traceroute");
+    check(raw({"--recon", "example.test"}), "raw socket: recon");
+    check(raw({"--portscan", "192.0.2.1"}), "raw socket: portscan default");
+    check(!raw({"--portscan", "192.0.2.1", "--udp"}), "raw socket: portscan udp");
+    check(!raw({"--portscan", "192.0.2.1", "--connect"}), "raw socket: portscan connect");
+    check(!raw({"--portscan", "192.0.2.1", "--ipv6"}), "raw socket: portscan --ipv6");
+    check(!raw({"--portscan", "2001:db8::1"}, true), "raw socket: portscan IPv6 target");
+    check(!raw({"--dns", "example.test"}), "raw socket: dns");
+    check(!raw({"--whois", "example.test"}), "raw socket: whois");
+    check(!raw({"--subdomain", "example.test"}), "raw socket: subdomain");
+    check(!raw({"--ip-intel", "192.0.2.1"}), "raw socket: ip-intel");
+}
 } // namespace
 
 int main() {
     try {
         valid_cases();
         invalid_cases();
+        raw_socket_policy();
     } catch (const std::exception& error) {
         std::cerr << "Unexpected exception: " << error.what() << '\n';
         return 1;

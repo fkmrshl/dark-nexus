@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cassert>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 
@@ -75,9 +76,97 @@ void jitter_preserves_probe_order() {
     missing.compute();
     assert(missing.loss_pct == 100);
 }
+
+void cymru_origin_parsing() {
+    using E = TracerouteEngine;
+    assert(E::parse_cymru_origin("15169 | 8.8.8.0/24 | US | arin | 2023-12-28") == "15169");
+    assert(E::parse_cymru_origin("\"15169 | 8.8.8.0/24 | US | arin | 2023-12-28\"\r\n") == "15169");
+    // The most specific prefix wins regardless of line order.
+    assert(E::parse_cymru_origin("\"100 | 8.0.0.0/9 | US | arin | x\"\n"
+                                 "\"300 | 8.8.8.0/24 | US | arin | x\"\n"
+                                 "\"200 | 8.8.0.0/16 | US | arin | x\"\n") == "300");
+    // Multi-origin: first ASN of the line.
+    assert(E::parse_cymru_origin("\"13335 209242 | 104.16.0.0/13 | US | arin | x\"") == "13335");
+    assert(E::parse_cymru_origin("").empty());
+    assert(E::parse_cymru_origin("\n\n").empty());
+    assert(E::parse_cymru_origin("garbage").empty());
+    assert(E::parse_cymru_origin(";; connection timed out; no servers could be reached").empty());
+    assert(E::parse_cymru_origin("AS15169 | 8.8.8.0/24 | US | arin | x").empty());
+    assert(E::parse_cymru_origin("15x | 8.8.8.0/24 | US | arin | x").empty());
+    assert(E::parse_cymru_origin("0 | 8.8.8.0/24 | US | arin | x").empty());
+    assert(E::parse_cymru_origin("-5 | 8.8.8.0/24 | US | arin | x").empty());
+    assert(E::parse_cymru_origin("4294967295 | 8.8.8.0/24 | US | arin | x") == "4294967295");
+    assert(E::parse_cymru_origin("4294967296 | 8.8.8.0/24 | US | arin | x").empty());
+    assert(E::parse_cymru_origin("99999999999999999999 | 8.8.8.0/24 | US | arin | x").empty());
+    assert(E::parse_cymru_origin("1 | 8.8.8.0/33 | US | arin | x").empty());
+    assert(E::parse_cymru_origin("1 | 8.8.8.0/ | US | arin | x").empty());
+    assert(E::parse_cymru_origin("1 | 8.8.8.0 | US | arin | x").empty());
+    // A malformed line does not hide a valid one.
+    assert(E::parse_cymru_origin("junk\n7 | 8.8.8.0/24 | US | arin | x") == "7");
+}
+
+void cymru_name_parsing() {
+    using E = TracerouteEngine;
+    assert(E::parse_cymru_as_name("15169 | US | arin | 2000-03-30 | GOOGLE, US") == "GOOGLE, US");
+    assert(E::parse_cymru_as_name("\"15169 | US | arin | 2000-03-30 | GOOGLE - Google LLC, US \"\r\n")
+           == "GOOGLE - Google LLC, US");
+    assert(E::parse_cymru_as_name("").empty());
+    assert(E::parse_cymru_as_name("garbage").empty());
+    assert(E::parse_cymru_as_name("15169 | US | arin | NAME").empty());
+    assert(E::parse_cymru_as_name("15169 | US | arin | 2000 | A | B").empty());
+    assert(E::parse_cymru_as_name("x | US | arin | 2000-03-30 | NAME").empty());
+    assert(E::parse_cymru_as_name("bad\n1 | US | arin | 2000-03-30 | OK") == "OK");
+    assert(E::format_asn("15169", "GOOGLE - Google LLC, US") == "AS15169 GOOGLE - Google LLC, US");
+    assert(E::format_asn("15169", "") == "AS15169");
+    assert(E::format_asn("", "NAME").empty());
+}
+
+void private_hops_skip_lookup() {
+    // The safe_exec stub above throws, so any call here would abort the test.
+    for (const char* ip : {"10.0.0.1", "192.168.1.1", "192.0.2.1", "127.0.0.1", "100.64.0.1",
+                           "172.16.0.1", "169.254.0.1", "198.18.0.1", "198.51.100.1", "203.0.113.1",
+                           "224.0.0.1", "not-an-ip", ""}) {
+        assert(TracerouteEngine::cymru_origin_query(ip).empty());
+        assert(TracerouteEngine::as_origin_lookup(ip).empty());
+    }
+}
+
+void cymru_query_names() {
+    using E = TracerouteEngine;
+    // Octets are reversed for the origin zone; a wrong shift order would query the wrong name.
+    assert(E::cymru_origin_query("8.8.4.1") == "1.4.8.8.origin.asn.cymru.com");
+    assert(E::cymru_origin_query("1.2.3.4") == "4.3.2.1.origin.asn.cymru.com");
+    assert(E::cymru_name_query("15169") == "AS15169.asn.cymru.com");
+    assert(E::cymru_name_query("4294967295") == "AS4294967295.asn.cymru.com");
+    for (const char* bad : {"", "0", "AS15169", "15169 13335", "-1", "4294967296", "15a"})
+        assert(E::cymru_name_query(bad).empty());
+    assert(E::as_name_lookup("bad").empty());  // the throwing safe_exec stub proves no query ran
+}
+
+void loss_is_rounded() {
+    using E = TracerouteEngine;
+    assert(E::loss_label(0) == "0%");
+    assert(E::loss_label(100) == "100%");
+    assert(E::loss_label(20) == "20%");
+    assert(E::loss_label(19.999999) == "20%");
+    assert(E::loss_label(9.99999) == "10%");
+    assert(E::loss_label(33.4) == "33%");
+    assert(E::loss_label(-1) == "0%");
+    assert(E::loss_label(101) == "100%");
+    assert(E::loss_label(66.666667) == "67%");
+    assert(E::loss_label(std::numeric_limits<double>::quiet_NaN()) == "0%");
+    assert(E::loss_label(std::numeric_limits<double>::infinity()) == "100%");
+    assert(E::loss_label(-std::numeric_limits<double>::infinity()) == "0%");
+    assert(E::loss_label(1e300) == "100%");
+}
 } // namespace
 
 int main() {
     packet_boundaries_and_correlation();
     jitter_preserves_probe_order();
+    cymru_origin_parsing();
+    cymru_name_parsing();
+    private_hops_skip_lookup();
+    cymru_query_names();
+    loss_is_rounded();
 }

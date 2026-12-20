@@ -625,4 +625,10 @@ std::string help(const std::string& module) {
     return out.str();
 }
 
+bool needs_raw_socket(const Options& options, bool target_is_ipv6) {
+    if (options.module == "recon" || options.module == "traceroute") return true;
+    return options.module == "portscan" && !options.udp && !options.connect &&
+           options.family != Family::IPv6 && !target_is_ipv6;
+}
+
 } // namespace cli

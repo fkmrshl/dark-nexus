@@ -315,9 +315,11 @@ dark-nexus --traceroute 127.0.0.1 --protocol tcp --destination-port 8080 \
 | `--no-asn` | Skip all ASN requests and omit the ASN column |
 | `--no-mtu` | Disable MTU detection |
 
-All traceroute protocols require raw socket access through effective `CAP_NET_RAW` to receive intermediate-hop ICMP replies. Run the installed executable as a regular user with the file capability for this workflow. TCP may use connect probes when raw TCP sending is unavailable, but still requires raw ICMP reception. The current traceroute engine is IPv4 and port-scan address-family flags do not apply here.
+All traceroute protocols require raw socket access through effective `CAP_NET_RAW` to receive intermediate-hop ICMP replies. Run the installed executable as a regular user with the file capability for this workflow. Traceroute also keeps raw socket access when started with `sudo`. TCP may use connect probes when raw TCP sending is unavailable, but still requires raw ICMP reception. The current traceroute engine is IPv4 and port-scan address-family flags do not apply here.
 
 TCP probes use the specified destination port. UDP probes vary the port by hop and probe number, starting from the configured base and wrapping within `1..65535`. ICMP probes do not use the destination port.
+
+The ASN column shows the AS number and name (for example `AS15169 GOOGLE - Google LLC, US`), or only the number when the name lookup fails. Only public hop addresses are sent to the DNS lookup; private and reserved hops are never queried and show an empty ASN.
 
 `--no-rdns` and `--no-asn` bypass the corresponding lookup work entirely; they do more than hide columns. Resolving a hostname supplied as the target is still necessary. Use a numeric IPv4 target with both flags to avoid hostname and ASN enrichment requests. Intermediate routers may suppress or rate limit responses, so probe loss is not a measurement of end-to-end application loss.
 

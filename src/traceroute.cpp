@@ -1,5 +1,6 @@
 #include "../include/dark_nexus.hpp"
 #include "../include/security.hpp"
+#include <charconv>
 #include <limits>
 
 static std::atomic<uint16_t> g_probe_counter{1};
@@ -117,34 +118,147 @@ public:
         return "";
     }
 
-    static std::string as_lookup(const std::string& ip) {
-        struct in_addr addr;
-        if (inet_pton(AF_INET, ip.c_str(), &addr) != 1) return "";
+    // Team Cymru TXT answers arrive as raw dig output, one quoted record per
+    // line. The parsers below work on that raw text; it must be split on '\n'
+    // before any sanitize_output, which would flatten the line structure.
+    static std::vector<std::string> split_lines(const std::string& raw) {
+        std::vector<std::string> lines;
+        std::size_t start = 0;
+        while (start <= raw.size()) {
+            std::size_t end = raw.find('\n', start);
+            if (end == std::string::npos) end = raw.size();
+            lines.push_back(raw.substr(start, end - start));
+            start = end + 1;
+        }
+        return lines;
+    }
 
-        uint8_t* o = reinterpret_cast<uint8_t*>(&addr.s_addr);
-        std::string q = std::to_string((int)o[3]) + "." + std::to_string((int)o[2]) + "."
-        + std::to_string((int)o[1]) + "." + std::to_string((int)o[0])
-        + ".origin.asn.cymru.com";
+    static std::string trim_field(const std::string& text) {
+        const char* ws = " \t\r\"";
+        const std::size_t first = text.find_first_not_of(ws);
+        if (first == std::string::npos) return "";
+        const std::size_t last = text.find_last_not_of(ws);
+        return text.substr(first, last - first + 1);
+    }
 
-        std::string result = safe_exec({"dig", "+short", "+time=1", "+tries=1", q, "TXT"}, 3);
-        result = InputGuard::sanitize_output(result);
-        result.erase(std::remove(result.begin(), result.end(), '"'), result.end());
-        while (!result.empty() && (result.back() == '\n' || result.back() == ' '))
-            result.pop_back();
+    static std::vector<std::string> split_fields(const std::string& line) {
+        std::vector<std::string> fields;
+        std::size_t start = 0;
+        while (true) {
+            const std::size_t bar = line.find('|', start);
+            if (bar == std::string::npos) {
+                fields.push_back(trim_field(line.substr(start)));
+                break;
+            }
+            fields.push_back(trim_field(line.substr(start, bar - start)));
+            start = bar + 1;
+        }
+        return fields;
+    }
 
-        auto pipe_pos = result.find('|');
-        if (pipe_pos != std::string::npos) {
-            std::string asn = result.substr(0, pipe_pos);
-            while (!asn.empty() && asn.back() == ' ') asn.pop_back();
+    // First whitespace-delimited token of a field, digits only, 1..4294967295.
+    static bool parse_asn_token(const std::string& field, std::uint32_t& asn) {
+        const std::size_t end = field.find_first_of(" \t");
+        const std::string token = field.substr(0, end);
+        if (token.empty() ||
+            token.find_first_not_of("0123456789") != std::string::npos) return false;
+        std::uint32_t value = 0;
+        const char* first = token.data();
+        const char* last = first + token.size();
+        const auto res = std::from_chars(first, last, value);
+        if (res.ec != std::errc() || res.ptr != last || value == 0) return false;
+        asn = value;
+        return true;
+    }
 
-            auto desc_pos = result.rfind('|');
-            std::string desc = (desc_pos != std::string::npos && desc_pos != pipe_pos)
-            ? result.substr(desc_pos + 1) : "";
+    // "ASN [ASN...] | prefix | CC | RIR | date" -> first ASN of the line with the
+    // longest valid prefix; empty when no line is well formed.
+    static std::string parse_cymru_origin(const std::string& raw) {
+        std::string best;
+        int best_len = -1;
+        for (const auto& line : split_lines(raw)) {
+            const auto fields = split_fields(line);
+            if (fields.size() < 2) continue;
+            std::uint32_t asn = 0;
+            if (!parse_asn_token(fields[0], asn)) continue;
+            const std::string& prefix = fields[1];
+            const std::size_t slash = prefix.find('/');
+            if (slash == std::string::npos || slash == 0) continue;
+            struct in_addr addr;
+            if (inet_pton(AF_INET, prefix.substr(0, slash).c_str(), &addr) != 1) continue;
+            const std::string len_text = prefix.substr(slash + 1);
+            if (len_text.empty() || len_text.size() > 2 ||
+                len_text.find_first_not_of("0123456789") != std::string::npos) continue;
+            unsigned int len = 0;
+            const char* lfirst = len_text.data();
+            const char* llast = lfirst + len_text.size();
+            const auto lres = std::from_chars(lfirst, llast, len);
+            if (lres.ec != std::errc() || lres.ptr != llast || len > 32U) continue;
+            if (static_cast<int>(len) > best_len) {
+                best_len = static_cast<int>(len);
+                best = std::to_string(asn);
+            }
+        }
+        return best;
+    }
 
-            while (!desc.empty() && desc.front() == ' ') desc.erase(desc.begin());
-            if (!asn.empty()) return "AS" + asn + (desc.empty() ? "" : " " + desc.substr(0, 30));
+    // "ASN | CC | RIR | date | NAME" (exactly five fields) -> trimmed NAME.
+    static std::string parse_cymru_as_name(const std::string& raw) {
+        for (const auto& line : split_lines(raw)) {
+            const auto fields = split_fields(line);
+            if (fields.size() != 5) continue;
+            std::uint32_t asn = 0;
+            if (!parse_asn_token(fields[0], asn)) continue;
+            return fields[4];
         }
         return "";
+    }
+
+    // "d.c.b.a.origin.asn.cymru.com" for public IPv4 a.b.c.d; empty for private,
+    // reserved or malformed addresses, which are never sent to an external resolver.
+    static std::string cymru_origin_query(const std::string& ip) {
+        if (!InputGuard::is_public_ip(ip)) return "";
+        struct in_addr addr;
+        if (inet_pton(AF_INET, ip.c_str(), &addr) != 1) return "";
+        const std::uint32_t h = ntohl(addr.s_addr);
+        return std::to_string(h & 0xFFU) + "." + std::to_string((h >> 8U) & 0xFFU) + "." +
+            std::to_string((h >> 16U) & 0xFFU) + "." + std::to_string((h >> 24U) & 0xFFU) +
+            ".origin.asn.cymru.com";
+    }
+
+    static std::string cymru_name_query(const std::string& asn) {
+        std::uint32_t value = 0;
+        if (asn.find_first_of(" \t") != std::string::npos || !parse_asn_token(asn, value)) return "";
+        return "AS" + std::to_string(value) + ".asn.cymru.com";
+    }
+
+    // Origin ASN (digits) of a public IPv4 hop; no query is made for private or
+    // reserved addresses.
+    static std::string as_origin_lookup(const std::string& ip) {
+        const std::string q = cymru_origin_query(ip);
+        if (q.empty()) return "";
+        return parse_cymru_origin(safe_exec({"dig", "+short", "+time=1", "+tries=1", q, "TXT"}, 3));
+    }
+
+    static std::string as_name_lookup(const std::string& asn) {
+        const std::string q = cymru_name_query(asn);
+        if (q.empty()) return "";
+        return parse_cymru_as_name(safe_exec({"dig", "+short", "+time=1", "+tries=1", q, "TXT"}, 3));
+    }
+
+    static std::string format_asn(const std::string& asn, const std::string& name) {
+        if (asn.empty()) return "";
+        std::string label = "AS" + asn;
+        const std::string clean = InputGuard::sanitize_output(name.substr(0, 30));
+        if (!clean.empty()) label += " " + clean;
+        return InputGuard::sanitize_output(label);
+    }
+
+    static std::string loss_label(double pct) {
+        // Clamp before rounding: lround is unspecified for NaN and out-of-range values.
+        if (!(pct > 0.0)) return "0%";
+        if (pct >= 100.0) return "100%";
+        return std::to_string(std::lround(pct)) + "%";
     }
 
     ProbeResult probe_icmp(int ttl, int _probe_id, const std::string& target_ip) {
@@ -179,7 +293,7 @@ public:
 
         if (cancel_token_.cancelled) { close(sock_send); close(sock_recv); return pr; }
 
-        auto t_start = std::chrono::high_resolution_clock::now();
+        auto t_start = std::chrono::steady_clock::now();
         ssize_t sent = sendto(sock_send, &packet, sizeof(packet), 0,
                               (struct sockaddr*)&dest, sizeof(dest));
         if (sent <= 0) { close(sock_send); close(sock_recv); return pr; }
@@ -190,10 +304,10 @@ public:
 
         auto deadline = t_start + std::chrono::milliseconds(cfg_.timeout_ms);
 
-        while (std::chrono::high_resolution_clock::now() < deadline) {
+        while (std::chrono::steady_clock::now() < deadline) {
             if (cancel_token_.cancelled) break;
 
-            auto now = std::chrono::high_resolution_clock::now();
+            auto now = std::chrono::steady_clock::now();
             auto remaining_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
             if (remaining_ms < 1) break;
             remaining_ms = std::min<decltype(remaining_ms)>(remaining_ms, 100);
@@ -207,13 +321,13 @@ public:
                                  (struct sockaddr*)&from, &fromlen);
             if (n <= 0) {
                 if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                    if (std::chrono::high_resolution_clock::now() >= deadline) break;
+                    if (std::chrono::steady_clock::now() >= deadline) break;
                     continue;
                 }
                 break;
             }
 
-            auto t_end = std::chrono::high_resolution_clock::now();
+            auto t_end = std::chrono::steady_clock::now();
             double rtt = std::chrono::duration<double, std::milli>(t_end - t_start).count();
 
             if (n < 20) continue;
@@ -290,7 +404,7 @@ public:
 
         if (cancel_token_.cancelled) { close(sock_send); close(sock_recv); return pr; }
 
-        auto t_start = std::chrono::high_resolution_clock::now();
+        auto t_start = std::chrono::steady_clock::now();
         ssize_t sent = sendto(sock_send, payload, sizeof(payload), 0,
                               (struct sockaddr*)&dest, sizeof(dest));
         if (sent <= 0) { close(sock_send); close(sock_recv); return pr; }
@@ -307,10 +421,10 @@ public:
 
         auto deadline = t_start + std::chrono::milliseconds(cfg_.timeout_ms);
 
-        while (std::chrono::high_resolution_clock::now() < deadline) {
+        while (std::chrono::steady_clock::now() < deadline) {
             if (cancel_token_.cancelled) break;
 
-            auto now = std::chrono::high_resolution_clock::now();
+            auto now = std::chrono::steady_clock::now();
             auto remaining_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
             if (remaining_ms < 1) break;
             remaining_ms = std::min<decltype(remaining_ms)>(remaining_ms, 100);
@@ -324,13 +438,13 @@ public:
                                  (struct sockaddr*)&from, &fromlen);
             if (n <= 0) {
                 if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                    if (std::chrono::high_resolution_clock::now() >= deadline) break;
+                    if (std::chrono::steady_clock::now() >= deadline) break;
                     continue;
                 }
                 break;
             }
 
-            auto t_end = std::chrono::high_resolution_clock::now();
+            auto t_end = std::chrono::steady_clock::now();
             double rtt = std::chrono::duration<double, std::milli>(t_end - t_start).count();
 
             if (n < 20) continue;
@@ -425,7 +539,7 @@ public:
 
         if (cancel_token_.cancelled) { close(sock_send); close(sock_recv); return pr; }
 
-        auto t_start = std::chrono::high_resolution_clock::now();
+        auto t_start = std::chrono::steady_clock::now();
         ssize_t sent = sendto(sock_send, &tcph_only, sizeof(tcph_only), 0,
                               (struct sockaddr*)&dest, sizeof(dest));
 
@@ -443,7 +557,7 @@ public:
         bool response_received = false;
 
         while (!cancel_token_.cancelled) {
-            auto now = std::chrono::high_resolution_clock::now();
+            auto now = std::chrono::steady_clock::now();
             const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
             if (rem <= 0) break;
             const int remaining_ms = static_cast<int>(std::min<long long>(rem, std::numeric_limits<int>::max()));
@@ -466,7 +580,7 @@ public:
                 ssize_t n = recvfrom(sock_recv, buf, sizeof(buf), 0,
                                      (struct sockaddr*)&from, &fromlen);
                 if (n >= 20) {
-                    auto t_end = std::chrono::high_resolution_clock::now();
+                    auto t_end = std::chrono::steady_clock::now();
                     double rtt = std::chrono::duration<double, std::milli>(t_end - t_start).count();
 
                     struct iphdr* ip_hdr = (struct iphdr*)buf;
@@ -508,7 +622,7 @@ public:
                         struct tcphdr* tcph = (struct tcphdr*)(buf + ip_hdr_len);
                         if (ntohs(tcph->dest) == src_port && ntohs(tcph->source) == cfg_.dst_port &&
                             from.sin_addr.s_addr == dest.sin_addr.s_addr && (tcph->rst || (tcph->syn && tcph->ack))) {
-                            auto t_end = std::chrono::high_resolution_clock::now();
+                            auto t_end = std::chrono::steady_clock::now();
                             double rtt = std::chrono::duration<double, std::milli>(t_end - t_start).count();
 
                             char addr_str[INET_ADDRSTRLEN];
@@ -552,7 +666,7 @@ public:
 
         if (cancel_token_.cancelled) { close(sock_send); close(sock_recv); return pr; }
 
-        auto t_start = std::chrono::high_resolution_clock::now();
+        auto t_start = std::chrono::steady_clock::now();
         connect(sock_send, (struct sockaddr*)&dest, sizeof(dest));
 
         struct sockaddr_in local{};
@@ -566,7 +680,7 @@ public:
         auto deadline = t_start + std::chrono::milliseconds(cfg_.timeout_ms);
 
         while (!cancel_token_.cancelled) {
-            auto now = std::chrono::high_resolution_clock::now();
+            auto now = std::chrono::steady_clock::now();
             const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
             if (rem <= 0) break;
             const int remaining_ms = static_cast<int>(std::min<long long>(rem, std::numeric_limits<int>::max()));
@@ -589,7 +703,7 @@ public:
                 ssize_t n = recvfrom(sock_recv, buf, sizeof(buf), 0,
                                      (struct sockaddr*)&from, &fromlen);
                 if (n >= 20) {
-                    auto t_end = std::chrono::high_resolution_clock::now();
+                    auto t_end = std::chrono::steady_clock::now();
                     double rtt = std::chrono::duration<double, std::milli>(t_end - t_start).count();
 
                     struct iphdr* ip_hdr = (struct iphdr*)buf;
@@ -621,7 +735,7 @@ public:
                 socklen_t len = sizeof(err);
                 if (getsockopt(sock_send, SOL_SOCKET, SO_ERROR, &err, &len) == 0) {
                     if (err == 0 || err == EISCONN || err == ECONNREFUSED) {
-                        auto t_end = std::chrono::high_resolution_clock::now();
+                        auto t_end = std::chrono::steady_clock::now();
                         double rtt = std::chrono::duration<double, std::milli>(t_end - t_start).count();
                         pr.addr = target_ip; pr.rtt_ms = rtt; pr.reached_target = true;
                         break;
@@ -713,36 +827,72 @@ public:
         }
 
         if (cfg_.as_lookup && !cancel_token_.cancelled) {
-            std::unordered_map<std::string, std::string> asn_cache;
+            std::unordered_map<std::string, std::string> origin_cache;
             std::vector<std::string> unique_ips;
             for (const auto& hs : hops) {
-                if (!hs.addr.empty() && asn_cache.find(hs.addr) == asn_cache.end()) {
-                    asn_cache[hs.addr] = "";
+                if (!hs.addr.empty() && InputGuard::is_public_ip(hs.addr) &&
+                    origin_cache.find(hs.addr) == origin_cache.end()) {
+                    origin_cache[hs.addr] = "";
                     unique_ips.push_back(hs.addr);
                 }
             }
 
+            // Each phase shares one deadline and stops waiting on cancellation.
+            // Queued lookups skip their dig once cancelled or past the deadline.
+            using Lookup = std::future<std::pair<std::string, std::string>>;
+            const auto phase_budget = std::chrono::seconds(4);
+            CancellationToken* cancel = &cancel_token_;
+            auto collect = [cancel](std::vector<Lookup>& futures,
+                                    std::unordered_map<std::string, std::string>& cache,
+                                    std::chrono::steady_clock::time_point deadline) {
+                for (auto& f : futures) {
+                    while (!cancel->cancelled && std::chrono::steady_clock::now() < deadline &&
+                           f.wait_for(std::chrono::milliseconds(100)) != std::future_status::ready) {}
+                    if (cancel->cancelled || std::chrono::steady_clock::now() >= deadline) return;
+                    auto res = f.get();
+                    cache[res.first] = res.second;
+                }
+            };
             if (!unique_ips.empty()) {
-                std::vector<std::future<std::pair<std::string, std::string>>> asn_futs;
+                const auto deadline = std::chrono::steady_clock::now() + phase_budget;
+                std::vector<Lookup> origin_futs;
                 for (const auto& ip : unique_ips) {
-                    asn_futs.push_back(pool_.submit([ip]() {
-                        return std::make_pair(ip, as_lookup(ip));
+                    origin_futs.push_back(pool_.submit([ip, cancel, deadline]() {
+                        if (cancel->cancelled || std::chrono::steady_clock::now() >= deadline)
+                            return std::make_pair(ip, std::string());
+                        return std::make_pair(ip, as_origin_lookup(ip));
                     }));
                 }
+                collect(origin_futs, origin_cache, deadline);
+            }
 
-                auto asn_timeout = std::chrono::seconds(4);
-                for (auto& f : asn_futs) {
-                    if (f.wait_for(asn_timeout) == std::future_status::ready) {
-                        auto res = f.get();
-                        asn_cache[res.first] = res.second;
-                    }
+            std::unordered_map<std::string, std::string> name_cache;
+            std::vector<std::string> unique_asns;
+            for (const auto& ip : unique_ips) {
+                const std::string& asn = origin_cache[ip];
+                if (!asn.empty() && name_cache.find(asn) == name_cache.end()) {
+                    name_cache[asn] = "";
+                    unique_asns.push_back(asn);
                 }
+            }
+            if (!unique_asns.empty() && !cancel_token_.cancelled) {
+                const auto deadline = std::chrono::steady_clock::now() + phase_budget;
+                std::vector<Lookup> name_futs;
+                for (const auto& asn : unique_asns) {
+                    name_futs.push_back(pool_.submit([asn, cancel, deadline]() {
+                        if (cancel->cancelled || std::chrono::steady_clock::now() >= deadline)
+                            return std::make_pair(asn, std::string());
+                        return std::make_pair(asn, as_name_lookup(asn));
+                    }));
+                }
+                collect(name_futs, name_cache, deadline);
+            }
 
-                for (auto& hs : hops) {
-                    if (!hs.addr.empty()) {
-                        hs.asn_info = asn_cache[hs.addr];
-                    }
-                }
+            for (auto& hs : hops) {
+                if (hs.addr.empty()) continue;
+                auto origin = origin_cache.find(hs.addr);
+                if (origin == origin_cache.end() || origin->second.empty()) continue;
+                hs.asn_info = format_asn(origin->second, name_cache[origin->second]);
             }
         }
         return hops;
@@ -847,7 +997,7 @@ void traceroute(const std::string& target, const TraceConfig& config) {
                   << std::setw(10) << ms(hop.min_rtt)
                   << std::setw(10) << ms(hop.max_rtt);
         if (cfg.show_jitter) std::cout << std::setw(11) << ms(hop.jitter);
-        if (cfg.show_loss) std::cout << std::setw(8) << (std::to_string(static_cast<int>(hop.loss_pct)) + "%");
+        if (cfg.show_loss) std::cout << std::setw(8) << TracerouteEngine::loss_label(hop.loss_pct);
         if (cfg.as_lookup) std::cout << sanitize(hop.asn_info);
         if (cfg.detect_mtu && hop.mtu > 0) std::cout << "  MTU " << hop.mtu;
         std::cout << '\n';
