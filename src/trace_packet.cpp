@@ -144,6 +144,25 @@ bool parse_ipv4_header(ByteReader& reader, Ipv4Header& out) {
     return true;
 }
 
+bool parse_ipv6_header(ByteReader& reader, Ipv6Header& out) {
+    Ipv6Header h;
+    std::uint32_t first = 0;
+    Address::Bytes src{};
+    Address::Bytes dst{};
+    if (!reader.be32(first) || (first >> 28U) != 6U) return false;
+    if (!reader.be16(h.payload_length) || !reader.u8(h.next_header) || !reader.u8(h.hop_limit)) return false;
+    for (std::uint8_t& byte : src)
+        if (!reader.u8(byte)) return false;
+    for (std::uint8_t& byte : dst)
+        if (!reader.u8(byte)) return false;
+    h.traffic_class = static_cast<std::uint8_t>((first >> 20U) & 0xFFU);
+    h.flow_label = first & kMaxFlowLabel;
+    h.src = Address::v6(src);
+    h.dst = Address::v6(dst);
+    out = h;
+    return true;
+}
+
 namespace {
 
 constexpr std::uint16_t kFragmentOffsetMask = 0x1FFFU;
@@ -154,16 +173,19 @@ constexpr std::size_t kRfc4884MinimumOriginal = 128;
 // IPv4 header + 8 transport bytes (RFC 792): a smaller RFC 4884 length cannot
 // describe our quote, so it is treated as garbage in the unused byte.
 constexpr std::size_t kMinimumQuote = 28;
+constexpr std::size_t kMinimumQuote6 = kIpv6HeaderLength + 8;
+// IPv6 ICMP / UDP probes: the second probe key follows the checksum
+// compensation word, counted from the transport header.
+constexpr std::size_t kPayloadKeyOffset = 10;
 // RFC 5837 Interface Information Object class.
 constexpr std::uint8_t kClassInterfaceInfo = 2;
 
-std::uint32_t pseudo_header_sum(std::uint32_t src, std::uint32_t dst, std::uint8_t protocol,
+// Pseudo header of either family: addresses, protocol and transport length
+// (RFC 768 / RFC 9293 and RFC 8200 section 8.1 add up to the same sum).
+std::uint32_t pseudo_header_sum(const Address& src, const Address& dst, std::uint8_t protocol,
                                 std::size_t length) {
-    std::uint32_t sum = 0;
-    sum += src >> 16U;
-    sum += src & 0xFFFFU;
-    sum += dst >> 16U;
-    sum += dst & 0xFFFFU;
+    std::uint32_t sum = ones_sum(src.bytes().data(), src.size());
+    sum = ones_sum(dst.bytes().data(), dst.size(), sum);
     sum += protocol;
     sum += static_cast<std::uint32_t>(length & 0xFFFFU);
     return sum;
@@ -188,14 +210,27 @@ void write_payload_pattern(ByteWriter& writer, std::size_t count) {
         writer.u8(static_cast<std::uint8_t>(0x40U + (i & 0x3FU)));
 }
 
-bool parse_quote(ByteReader reader, QuotedProbe& out) {
+bool parse_quote(ByteReader reader, bool v6, QuotedProbe& out) {
     QuotedProbe q;
-    if (!parse_ipv4_header(reader, q.ip)) return false;
-    // A non-first fragment carries no transport header.
-    if ((q.ip.flags_fragment & kFragmentOffsetMask) != 0U) return false;
+    if (v6) {
+        // Our probes carry no extension headers, so another next header means
+        // another datagram.
+        if (!parse_ipv6_header(reader, q.ip6)) return false;
+        if (q.ip6.next_header == kProtoIcmp) return false;  // ICMP does not exist over IPv6
+        q.protocol = q.ip6.next_header == kProtoIcmp6 ? std::uint8_t{kProtoIcmp} : q.ip6.next_header;
+        q.dst = q.ip6.dst;
+    } else {
+        if (!parse_ipv4_header(reader, q.ip)) return false;
+        // A non-first fragment carries no transport header.
+        if ((q.ip.flags_fragment & kFragmentOffsetMask) != 0U) return false;
+        q.protocol = q.ip.protocol;
+        q.dst = Address::v4(q.ip.dst);
+        q.second_key = q.ip.id;
+    }
     if (reader.remaining() < 8U) return false;
     q.transport_bytes = reader.remaining();
-    switch (q.ip.protocol) {
+    const std::size_t transport = reader.position();
+    switch (q.protocol) {
         case kProtoUdp:
             if (!reader.be16(q.sport) || !reader.be16(q.dport) || !reader.be16(q.udp_length) ||
                 !reader.be16(q.udp_checksum))
@@ -212,8 +247,62 @@ bool parse_quote(ByteReader reader, QuotedProbe& out) {
         default:
             return false;
     }
+    if (v6 && q.protocol != kProtoTcp) {
+        std::uint16_t key = 0;
+        if (reader.seek(transport + kPayloadKeyOffset) && reader.be16(key)) q.second_key = key;
+    }
     out = q;
     return true;
+}
+
+// The part of an ICMP / ICMPv6 error after its 8-byte header: the quote and
+// RFC 4884 extensions. `original` is the RFC 4884 length in bytes, 0 when unset.
+void parse_error_body(ByteReader body, std::size_t original, bool v6, IcmpMessage& msg) {
+    const std::size_t rest = body.remaining();
+    std::size_t quote_length = rest;
+    if (original >= (v6 ? kMinimumQuote6 : kMinimumQuote)) {
+        if (original <= rest) {
+            quote_length = original;
+            if (original >= kRfc4884MinimumOriginal && original < rest) {
+                ByteReader ext_reader;
+                ByteReader cursor = body;
+                if (cursor.skip(original) && cursor.sub(rest - original, ext_reader)) {
+                    IcmpExtensions ext;
+                    if (parse_icmp_extensions(ext_reader, false, ext)) msg.extensions = std::move(ext);
+                }
+            }
+        }
+        // A length beyond the message is inconsistent: treat it as absent.
+    } else if (rest > kRfc4884MinimumOriginal + 4U) {
+        // Routers predating RFC 4884 place MPLS extensions at offset 128
+        // without setting the length; accept only a checksummed structure.
+        ByteReader ext_reader;
+        ByteReader cursor = body;
+        if (cursor.skip(kRfc4884MinimumOriginal) &&
+            cursor.sub(rest - kRfc4884MinimumOriginal, ext_reader)) {
+            IcmpExtensions ext;
+            if (parse_icmp_extensions(ext_reader, true, ext)) {
+                ext.compat = true;
+                msg.extensions = std::move(ext);
+                quote_length = kRfc4884MinimumOriginal;
+            }
+        }
+    }
+    ByteReader quote_reader;
+    if (body.sub(quote_length, quote_reader)) msg.has_quote = parse_quote(quote_reader, v6, msg.quote);
+}
+
+// Fields of a TCP header that must be complete, options included.
+bool parse_tcp_header(ByteReader tcp, TcpSegment& seg) {
+    std::uint8_t offset_byte = 0;
+    std::uint16_t checksum = 0;
+    std::uint16_t urgent = 0;
+    if (!tcp.be16(seg.sport) || !tcp.be16(seg.dport) || !tcp.be32(seg.seq) || !tcp.be32(seg.ack) ||
+        !tcp.u8(offset_byte) || !tcp.u8(seg.flags) || !tcp.be16(seg.window) || !tcp.be16(checksum) ||
+        !tcp.be16(urgent))
+        return false;
+    const std::size_t header_length = (static_cast<std::size_t>(offset_byte) >> 4U) * 4U;
+    return header_length >= 20U && tcp.skip(header_length - 20U);
 }
 
 // The datagram as delivered, trimmed to the IPv4 total length when that is
@@ -235,10 +324,10 @@ bool datagram_payload(const std::uint8_t* data, std::size_t size, std::uint8_t p
 }  // namespace
 
 bool build_probe(const ProbeSpec& spec, ProbePacket& out) {
-    if (!spec.src.is_v4() || !spec.dst.is_v4()) return false;
-    if (spec.ttl == 0U) return false;
-    const std::uint32_t src = spec.src.v4_host();
-    const std::uint32_t dst = spec.dst.v4_host();
+    if (spec.src.empty() || spec.src.family() != spec.dst.family()) return false;
+    if (spec.ttl == 0U || spec.flow_label > kMaxFlowLabel) return false;
+    const bool v6 = spec.src.is_v6();
+    const std::size_t header_length = v6 ? kIpv6HeaderLength : kIpHeaderLength;
     std::size_t total = 0;
     switch (spec.protocol) {
         case kProtoIcmp:
@@ -255,35 +344,50 @@ bool build_probe(const ProbeSpec& spec, ProbePacket& out) {
         default:
             return false;
     }
+    if (v6) total += kIpv6ProbeExtra;
+    const std::size_t transport_length = total - header_length;
+    const std::uint8_t wire_protocol = v6 && spec.protocol == kProtoIcmp ? std::uint8_t{kProtoIcmp6} : spec.protocol;
 
     ProbePacket packet;
     std::uint8_t* bytes = packet.bytes.data();
     ByteWriter w(bytes, packet.bytes.size());
-    w.u8(0x45U);
-    w.u8(0U);
-    w.be16(static_cast<std::uint16_t>(total));
-    w.be16(spec.ip_id);
-    w.be16(spec.dont_fragment ? 0x4000U : 0U);
-    w.u8(spec.ttl);
-    w.u8(spec.protocol);
-    w.be16(0U);
-    w.be32(src);
-    w.be32(dst);
-    if (!w.ok()) return false;
-    w.be16_at(10U, internet_checksum(bytes, kIpHeaderLength));
+    if (v6) {
+        w.be32((6U << 28U) | spec.flow_label);  // traffic class 0
+        w.be16(static_cast<std::uint16_t>(transport_length));
+        w.u8(wire_protocol);
+        w.u8(spec.ttl);
+        for (const std::uint8_t byte : spec.src.bytes()) w.u8(byte);
+        for (const std::uint8_t byte : spec.dst.bytes()) w.u8(byte);
+        if (!w.ok()) return false;
+    } else {
+        w.u8(0x45U);
+        w.u8(0U);
+        w.be16(static_cast<std::uint16_t>(total));
+        w.be16(spec.ip_id);
+        w.be16(spec.dont_fragment ? 0x4000U : 0U);
+        w.u8(spec.ttl);
+        w.u8(wire_protocol);
+        w.be16(0U);
+        w.be32(spec.src.v4_host());
+        w.be32(spec.dst.v4_host());
+        if (!w.ok()) return false;
+        w.be16_at(10U, internet_checksum(bytes, kIpHeaderLength));
+    }
 
-    const std::size_t transport_length = total - kIpHeaderLength;
-    std::uint8_t* transport = bytes + kIpHeaderLength;
+    std::uint8_t* transport = bytes + header_length;
+    const std::uint32_t pseudo = pseudo_header_sum(spec.src, spec.dst, wire_protocol, transport_length);
     switch (spec.protocol) {
         case kProtoIcmp: {
-            w.u8(kIcmpEchoRequest);
+            w.u8(v6 ? std::uint8_t{kIcmp6EchoRequest} : std::uint8_t{kIcmpEchoRequest});
             w.u8(0U);
             w.be16(spec.icmp_checksum);
             w.be16(spec.echo_id);
             w.be16(spec.echo_seq);
             write_payload_pattern(w, transport_length - kIcmpHeaderLength);
+            if (v6) w.be16_at(header_length + kPayloadKeyOffset, spec.payload_key);
             if (!w.ok() || w.size() != total) return false;
-            if (!compensate(transport, transport_length, kIcmpHeaderLength, 0U)) return false;
+            // Only the ICMPv6 checksum covers a pseudo header.
+            if (!compensate(transport, transport_length, kIcmpHeaderLength, v6 ? pseudo : 0U)) return false;
             break;
         }
         case kProtoUdp: {
@@ -292,9 +396,9 @@ bool build_probe(const ProbeSpec& spec, ProbePacket& out) {
             w.be16(static_cast<std::uint16_t>(transport_length));
             w.be16(spec.udp_checksum);
             write_payload_pattern(w, transport_length - 8U);
+            if (v6) w.be16_at(header_length + kPayloadKeyOffset, spec.payload_key);
             if (!w.ok() || w.size() != total) return false;
-            const std::uint32_t seed = pseudo_header_sum(src, dst, kProtoUdp, transport_length);
-            if (!compensate(transport, transport_length, 8U, seed)) return false;
+            if (!compensate(transport, transport_length, 8U, pseudo)) return false;
             break;
         }
         case kProtoTcp: {
@@ -307,13 +411,13 @@ bool build_probe(const ProbeSpec& spec, ProbePacket& out) {
             w.be16(64240U);
             w.be16(0U);  // checksum
             w.be16(0U);  // urgent pointer
-            // MSS 1460, NOP, NOP, SACK permitted, NOP, window scale 7.
-            static constexpr std::array<std::uint8_t, 12> options{
-                {2U, 4U, 0x05U, 0xB4U, 1U, 1U, 4U, 2U, 1U, 3U, 3U, 7U}};
+            // MSS (MTU 1500 less the headers: 1460 or 1440), NOP, NOP, SACK
+            // permitted, NOP, window scale 7.
+            const std::array<std::uint8_t, 12> options{
+                {2U, 4U, 0x05U, v6 ? std::uint8_t{0xA0U} : std::uint8_t{0xB4U}, 1U, 1U, 4U, 2U, 1U, 3U, 3U, 7U}};
             for (const std::uint8_t option : options) w.u8(option);
             if (!w.ok() || w.size() != total) return false;
-            const std::uint32_t seed = pseudo_header_sum(src, dst, kProtoTcp, transport_length);
-            w.be16_at(kIpHeaderLength + 16U, internet_checksum(transport, transport_length, seed));
+            w.be16_at(header_length + 16U, internet_checksum(transport, transport_length, pseudo));
             if (!w.ok()) return false;
             break;
         }
@@ -461,46 +565,53 @@ bool parse_icmp_datagram(const std::uint8_t* data, std::size_t size, IcmpMessage
         return false;
 
     if (msg.type == kIcmpEchoReply) {
+        msg.meaning = msg.code == 0U ? IcmpClass::EchoReply : IcmpClass::Other;
         msg.echo_id = static_cast<std::uint16_t>((static_cast<unsigned>(byte4) << 8U) | byte5);
         msg.echo_seq = word67;
     } else if (msg.type == kIcmpDestUnreachable || msg.type == kIcmpTimeExceeded) {
-        if (msg.type == kIcmpDestUnreachable && msg.code == 4U) msg.next_hop_mtu = word67;
-        const std::size_t rest = icmp.remaining();
-        std::size_t quote_length = rest;
-        const std::size_t original = static_cast<std::size_t>(byte5) * 4U;  // RFC 4884 length
-        ByteReader body;
-        icmp.sub(rest, body);
-        if (original >= kMinimumQuote) {
-            if (original <= rest) {
-                quote_length = original;
-                if (original >= kRfc4884MinimumOriginal && original < rest) {
-                    ByteReader ext_reader;
-                    ByteReader cursor = body;
-                    if (cursor.skip(original) && cursor.sub(rest - original, ext_reader)) {
-                        IcmpExtensions ext;
-                        if (parse_icmp_extensions(ext_reader, false, ext)) msg.extensions = std::move(ext);
-                    }
-                }
-            }
-            // A length beyond the message is inconsistent: treat it as absent.
-        } else if (rest > kRfc4884MinimumOriginal + 4U) {
-            // Routers predating RFC 4884 place MPLS extensions at offset 128
-            // without setting the length; accept only a checksummed structure.
-            ByteReader ext_reader;
-            ByteReader cursor = body;
-            if (cursor.skip(kRfc4884MinimumOriginal) &&
-                cursor.sub(rest - kRfc4884MinimumOriginal, ext_reader)) {
-                IcmpExtensions ext;
-                if (parse_icmp_extensions(ext_reader, true, ext)) {
-                    ext.compat = true;
-                    msg.extensions = std::move(ext);
-                    quote_length = kRfc4884MinimumOriginal;
-                }
-            }
+        if (msg.type == kIcmpDestUnreachable) {
+            msg.meaning = IcmpClass::Unreachable;
+            msg.port_unreachable = msg.code == 3U;
+            if (msg.code == 4U) msg.next_hop_mtu = word67;
+        } else if (msg.code == 0U) {
+            msg.meaning = IcmpClass::TimeExceeded;
         }
-        ByteReader quote_reader;
-        ByteReader cursor = body;
-        if (cursor.sub(quote_length, quote_reader)) msg.has_quote = parse_quote(quote_reader, msg.quote);
+        ByteReader body;
+        icmp.sub(icmp.remaining(), body);
+        parse_error_body(body, static_cast<std::size_t>(byte5) * 4U, false, msg);  // length in 32-bit words
+    }
+    msg.from = Address::v4(msg.ip.src);
+    out = std::move(msg);
+    return true;
+}
+
+bool parse_icmp6_message(const std::uint8_t* data, std::size_t size, const Address& from, IcmpMessage& out) {
+    if (!from.is_v6()) return false;
+    IcmpMessage msg;
+    msg.from = from;
+    ByteReader icmp(data, size);
+    std::uint16_t checksum = 0;
+    std::uint8_t byte4 = 0;
+    std::uint8_t byte5 = 0;
+    std::uint16_t word67 = 0;
+    if (!icmp.u8(msg.type) || !icmp.u8(msg.code) || !icmp.be16(checksum) || !icmp.u8(byte4) ||
+        !icmp.u8(byte5) || !icmp.be16(word67))
+        return false;
+
+    if (msg.type == kIcmp6EchoReply) {
+        msg.meaning = msg.code == 0U ? IcmpClass::EchoReply : IcmpClass::Other;
+        msg.echo_id = static_cast<std::uint16_t>((static_cast<unsigned>(byte4) << 8U) | byte5);
+        msg.echo_seq = word67;
+    } else if (msg.type == kIcmp6DestUnreachable || msg.type == kIcmp6TimeExceeded) {
+        if (msg.type == kIcmp6DestUnreachable) {
+            msg.meaning = IcmpClass::Unreachable;
+            msg.port_unreachable = msg.code == 4U;
+        } else if (msg.code == 0U) {
+            msg.meaning = IcmpClass::TimeExceeded;
+        }
+        ByteReader body;
+        icmp.sub(icmp.remaining(), body);
+        parse_error_body(body, static_cast<std::size_t>(byte4) * 8U, true, msg);  // length in 64-bit words
     }
     out = std::move(msg);
     return true;
@@ -510,15 +621,17 @@ bool parse_tcp_datagram(const std::uint8_t* data, std::size_t size, TcpSegment& 
     TcpSegment seg;
     ByteReader tcp;
     if (!datagram_payload(data, size, kProtoTcp, seg.ip, tcp)) return false;
-    std::uint8_t offset_byte = 0;
-    std::uint16_t checksum = 0;
-    std::uint16_t urgent = 0;
-    if (!tcp.be16(seg.sport) || !tcp.be16(seg.dport) || !tcp.be32(seg.seq) || !tcp.be32(seg.ack) ||
-        !tcp.u8(offset_byte) || !tcp.u8(seg.flags) || !tcp.be16(seg.window) || !tcp.be16(checksum) ||
-        !tcp.be16(urgent))
-        return false;
-    const std::size_t header_length = (static_cast<std::size_t>(offset_byte) >> 4U) * 4U;
-    if (header_length < 20U || !tcp.skip(header_length - 20U)) return false;
+    if (!parse_tcp_header(tcp, seg)) return false;
+    seg.from = Address::v4(seg.ip.src);
+    out = seg;
+    return true;
+}
+
+bool parse_tcp6_segment(const std::uint8_t* data, std::size_t size, const Address& from, TcpSegment& out) {
+    if (!from.is_v6()) return false;
+    TcpSegment seg;
+    if (!parse_tcp_header(ByteReader(data, size), seg)) return false;
+    seg.from = from;
     out = seg;
     return true;
 }

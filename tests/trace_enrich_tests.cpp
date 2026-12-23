@@ -110,10 +110,12 @@ void display_helpers() {
     CHECK(loss_label(std::numeric_limits<double>::infinity()) == "100%");
     CHECK(loss_label(-std::numeric_limits<double>::infinity()) == "0%");
     CHECK(loss_label(1e300) == "100%");
-    CHECK(unreachable_annotation(0) == "!N" && unreachable_annotation(1) == "!H" &&
-          unreachable_annotation(2) == "!P" && unreachable_annotation(3) == "!3" &&
-          unreachable_annotation(4) == "!F" && unreachable_annotation(13) == "!X" &&
-          unreachable_annotation(255) == "!255");
+    const auto four = [](std::uint8_t code) { return unreachable_annotation(Family::V4, code); };
+    CHECK(four(0) == "!N" && four(1) == "!H" && four(2) == "!P" && four(3) == "!3" && four(4) == "!F" &&
+          four(13) == "!X" && four(255) == "!255");
+    const auto six = [](std::uint8_t code) { return unreachable_annotation(Family::V6, code); };
+    CHECK(six(0) == "!N" && six(1) == "!X" && six(2) == "!S" && six(3) == "!H" && six(4) == "!4" &&
+          six(5) == "!X" && six(6) == "!X" && six(13) == "!13" && six(255) == "!255");
 }
 
 void disabled_enricher() {

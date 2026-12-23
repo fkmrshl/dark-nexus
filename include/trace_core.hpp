@@ -37,22 +37,24 @@ enum class ReplyKind : std::uint8_t {
     UdpReply,
 };
 const char* reply_kind_name(ReplyKind kind);
-// Linux traceroute style annotation for a Destination Unreachable code:
-// "!N", "!H", "!X", "!P", "!F", "!S", "!V", "!C" or "!<code>".
-std::string unreachable_annotation(std::uint8_t code);
+// Linux traceroute style annotation for a Destination Unreachable code of the
+// given family: "!N", "!H", "!X", "!P", "!F", "!S", "!V", "!C" or "!<code>".
+// Port unreachable is "!3" in IPv4 and "!4" in IPv6.
+std::string unreachable_annotation(Family family, std::uint8_t code);
 // Loss percentage for display, rounded to a whole number and clamped to
 // 0..100 ("0%" for NaN).
 std::string loss_label(double pct);
 
 struct CoreConfig {
     std::uint8_t protocol = kProtoIcmp;
-    Address source;            // required: not empty, not 0.0.0.0
-    Address target;            // required, as above
+    Address source;            // required: not empty, not 0.0.0.0 or ::
+    Address target;            // required, as above, same family as source
     std::uint16_t sport = 0;   // UDP/TCP, reserved by the caller
     std::uint16_t dport = 33434;
     std::uint16_t ident = 1;           // ICMP Echo identifier
     std::uint16_t key_base = 1;        // first probe key, see kMaxProbeRecords
     std::uint32_t tcp_base = 0;        // TCP sequence = tcp_base + key
+    std::uint32_t flow_label = 0;      // IPv6: constant for the run, 20 bits
     std::uint16_t icmp_checksum = 0x5A5A;  // constant ICMP checksum (Paris); not 0/0xFFFF
     int max_hops = 40;                 // 1..255
     int probes = 3;                    // per TTL, 1..10
@@ -145,6 +147,12 @@ public:
                  std::optional<timespec> rx_real);
     void on_tcp(const std::uint8_t* data, std::size_t size, TimePoint rx,
                 std::optional<timespec> rx_real);
+    // The same from raw IPv6 sockets, which deliver no IPv6 header: `from` is
+    // the sender reported by recvmsg.
+    void on_icmp6(const std::uint8_t* data, std::size_t size, const Address& from, TimePoint rx,
+                  std::optional<timespec> rx_real);
+    void on_tcp6(const std::uint8_t* data, std::size_t size, const Address& from, TimePoint rx,
+                 std::optional<timespec> rx_real);
     // A UDP datagram received on the reserved source port.
     void on_udp_reply(const Address& from, std::uint16_t from_port, TimePoint rx,
                       std::optional<timespec> rx_real);
@@ -239,6 +247,8 @@ private:
         std::vector<std::size_t> probes;  // indices in send order
     };
 
+    void handle_icmp(const IcmpMessage& message, TimePoint rx, std::optional<timespec> rx_real);
+    void handle_tcp(const TcpSegment& segment, TimePoint rx, std::optional<timespec> rx_real);
     int bound() const;
     bool complete(int ttl) const;
     bool eligible(int ttl) const;          // may receive another probe now (ignoring time)

@@ -197,7 +197,8 @@ void not_reached() {
     a = unreach("!X");
     CHECK(a.verdict == "filtered" && contains(a.summary, "Hop 3 rejects") && contains(a.summary, "(!X)") &&
           contains(a.summary, "UDP probes"));
-    CHECK(unreach("!C").verdict == "filtered" && unreach("!3").verdict == "filtered");
+    CHECK(unreach("!C").verdict == "filtered" && unreach("!3").verdict == "filtered" &&
+          unreach("!4").verdict == "filtered" && unreach("!4").summary.find("(!4)") != std::string::npos);
     a = unreach("!N");
     CHECK(a.verdict == "unreachable" && contains(a.summary, "no route to the destination network (!N)"));
     CHECK(contains(unreach("!H").summary, "(!H)"));

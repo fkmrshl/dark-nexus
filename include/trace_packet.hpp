@@ -1,16 +1,17 @@
 #pragma once
 
 // Wire layer of the traceroute engine: bounds-checked big-endian reading and
-// writing, Internet checksums, IPv4 probe construction for an IP_HDRINCL raw
-// socket and parsing of ICMP / TCP replies including RFC 4884 extensions,
-// RFC 4950 MPLS label stacks and RFC 5837 interface information. No sockets,
-// clocks or global state live here.
+// writing, Internet checksums, IPv4 and IPv6 probe construction for an
+// IPPROTO_RAW socket and parsing of ICMP / ICMPv6 / TCP replies including
+// RFC 4884 extensions, RFC 4950 MPLS label stacks and RFC 5837 interface
+// information. No sockets, clocks or global state live here.
 
 #include "trace_address.hpp"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -82,6 +83,7 @@ enum : std::uint8_t {
     kProtoIcmp = 1,
     kProtoTcp = 6,
     kProtoUdp = 17,
+    kProtoIcmp6 = 58,  // on the wire only: ProbeSpec uses kProtoIcmp for both families
 };
 
 enum : std::uint8_t {
@@ -89,6 +91,15 @@ enum : std::uint8_t {
     kIcmpDestUnreachable = 3,
     kIcmpEchoRequest = 8,
     kIcmpTimeExceeded = 11,
+};
+
+// ICMPv6 numbers (RFC 4443). The same code means different things in the two
+// families: 4 is "fragmentation needed" in ICMP and "port unreachable" here.
+enum : std::uint8_t {
+    kIcmp6DestUnreachable = 1,
+    kIcmp6TimeExceeded = 3,
+    kIcmp6EchoRequest = 128,
+    kIcmp6EchoReply = 129,
 };
 
 enum : std::uint8_t {
@@ -115,19 +126,41 @@ struct Ipv4Header {
 // success the reader is positioned on the first payload byte.
 bool parse_ipv4_header(ByteReader& reader, Ipv4Header& out);
 
-// Size of every probe this engine sends.
+struct Ipv6Header {
+    std::uint8_t traffic_class = 0;
+    std::uint32_t flow_label = 0;  // 20 bits
+    std::uint16_t payload_length = 0;
+    std::uint8_t next_header = 0;
+    std::uint8_t hop_limit = 0;
+    Address src;
+    Address dst;
+};
+constexpr std::size_t kIpv6HeaderLength = 40;
+constexpr std::uint32_t kMaxFlowLabel = 0xFFFFFU;
+
+// Parses a fixed IPv6 header; extension headers are not walked.
+bool parse_ipv6_header(ByteReader& reader, Ipv6Header& out);
+
+// Size of every IPv4 probe this engine sends; an IPv6 probe carries the same
+// transport part behind a 40-byte header and is kIpv6ProbeExtra bytes longer.
 constexpr std::size_t kIcmpProbeLength = 60;
 constexpr std::size_t kUdpProbeLength = 60;
 constexpr std::size_t kTcpProbeLength = 52;
-constexpr std::size_t kMaxProbeLength = 64;
+constexpr std::size_t kIpv6ProbeExtra = 20;
+constexpr std::size_t kMaxProbeLength = 80;
 
 struct ProbeSpec {
     std::uint8_t protocol = kProtoIcmp;
     Address src;
     Address dst;
     std::uint8_t ttl = 1;
-    std::uint16_t ip_id = 0;
-    bool dont_fragment = true;
+    std::uint16_t ip_id = 0;     // IPv4: a second identifier of the probe
+    bool dont_fragment = true;   // IPv4 (IPv6 routers never fragment)
+    // IPv6 has no IP ID: the second identifier travels in the ICMP / UDP
+    // payload, which ICMPv6 errors quote. The flow label is fixed for a run,
+    // because routers hash it for load balancing.
+    std::uint16_t payload_key = 0;
+    std::uint32_t flow_label = 0;
     // UDP and TCP: the whole flow is fixed for a run (Paris traceroute).
     std::uint16_t sport = 0;
     std::uint16_t dport = 0;
@@ -146,16 +179,22 @@ struct ProbePacket {
     std::size_t length = 0;
 };
 
-// Builds a complete IPv4 datagram (header included) for an IPPROTO_RAW socket.
-// Returns false for an invalid spec: a source or destination that is not IPv4,
-// unknown protocol, TTL 0, or an ICMP / UDP checksum target of 0 or 0xFFFF (not
-// representable by every receiver).
+// Builds a complete IPv4 or IPv6 datagram (header included) for an IPPROTO_RAW
+// socket. Returns false for an invalid spec: no address or addresses of two
+// families, unknown protocol, TTL 0, a flow label above 20 bits, or an ICMP /
+// UDP checksum target of 0 or 0xFFFF (not representable by every receiver).
 bool build_probe(const ProbeSpec& spec, ProbePacket& out);
 
 // The first eight transport bytes of the datagram quoted in an ICMP error,
 // decoded according to the quoted IP protocol.
 struct QuotedProbe {
-    Ipv4Header ip;
+    Ipv4Header ip;    // IPv4 quote only
+    Ipv6Header ip6;   // IPv6 quote only
+    Address dst;                 // quoted destination, either family
+    std::uint8_t protocol = 0;   // kProtoIcmp (also for ICMPv6), kProtoTcp or kProtoUdp
+    // Second identifier of the probe: the IP ID, or the payload key of an IPv6
+    // ICMP / UDP probe when the quote reaches that far.
+    std::optional<std::uint16_t> second_key;
     std::size_t transport_bytes = 0;  // quoted transport bytes available (>= 8)
     std::uint16_t sport = 0;
     std::uint16_t dport = 0;
@@ -213,14 +252,20 @@ struct IcmpExtensions {
     std::vector<InterfaceInfo> interfaces;  // in received order, unique roles
 };
 
+// What a message means, independent of the address family.
+enum class IcmpClass : std::uint8_t { Other, EchoReply, TimeExceeded, Unreachable };
+
 struct IcmpMessage {
-    Ipv4Header ip;  // outer header
+    Ipv4Header ip;  // outer header, IPv4 only
+    Address from;   // sender, either family
+    IcmpClass meaning = IcmpClass::Other;  // TimeExceeded only for TTL / hop limit, not reassembly
+    bool port_unreachable = false;         // Unreachable: code 3 in ICMP, 4 in ICMPv6
     std::uint8_t type = 0;
     std::uint8_t code = 0;
     std::uint16_t echo_id = 0;        // Echo Reply
     std::uint16_t echo_seq = 0;       // Echo Reply
     std::uint16_t next_hop_mtu = 0;   // Destination Unreachable, code 4
-    bool has_quote = false;           // type 3 or 11 with a usable quoted probe
+    bool has_quote = false;           // an error with a usable quoted probe
     QuotedProbe quote;
     IcmpExtensions extensions;
 };
@@ -231,8 +276,14 @@ struct IcmpMessage {
 // false, or the extensions are dropped.
 bool parse_icmp_datagram(const std::uint8_t* data, std::size_t size, IcmpMessage& out);
 
+// Parses an ICMPv6 message, as read from a raw ICMPv6 socket: the kernel strips
+// the IPv6 header and verifies the checksum, so `from` comes from recvmsg.
+// False without an IPv6 sender or the 8-byte header; otherwise as above.
+bool parse_icmp6_message(const std::uint8_t* data, std::size_t size, const Address& from, IcmpMessage& out);
+
 struct TcpSegment {
-    Ipv4Header ip;
+    Ipv4Header ip;  // IPv4 only
+    Address from;   // sender, either family
     std::uint16_t sport = 0;
     std::uint16_t dport = 0;
     std::uint32_t seq = 0;
@@ -243,6 +294,9 @@ struct TcpSegment {
 
 // Parses a whole IPv4 datagram carrying TCP, as read from a raw TCP socket.
 bool parse_tcp_datagram(const std::uint8_t* data, std::size_t size, TcpSegment& out);
+
+// Parses a TCP segment as read from a raw IPv6 TCP socket (no IPv6 header).
+bool parse_tcp6_segment(const std::uint8_t* data, std::size_t size, const Address& from, TcpSegment& out);
 
 // Parses an RFC 4884 extension structure (header + objects) occupying all of
 // `reader`. `strict` (offset-128 compatibility guess) also requires a nonzero

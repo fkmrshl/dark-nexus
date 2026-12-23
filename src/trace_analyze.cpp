@@ -260,9 +260,9 @@ TraceAnalysis analyze_trace(const TraceReport& info, const std::vector<TraceHop>
             a.verdict = "filtered";
             a.summary = where_cap + " rejects the probes as administratively prohibited (" + code + "): a firewall filters " +
                         proto + " probes there." + retry_hint(info.protocol);
-        } else if (code == "!3") {
+        } else if (code == "!3" || code == "!4") {  // ICMP code 3, ICMPv6 code 4 (ICMP code 4 is !F)
             a.verdict = "filtered";
-            a.summary = where_cap + " answers with port unreachable (!3) instead of the destination: a firewall reject "
+            a.summary = where_cap + " answers with port unreachable (" + code + ") instead of the destination: a firewall reject "
                         "rule." + retry_hint(info.protocol);
         } else if (code == "!N") {
             a.verdict = "unreachable";

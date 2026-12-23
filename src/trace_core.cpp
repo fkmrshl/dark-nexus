@@ -33,7 +33,16 @@ const char* reply_kind_name(ReplyKind kind) {
     return "none";
 }
 
-std::string unreachable_annotation(std::uint8_t code) {
+std::string unreachable_annotation(Family family, std::uint8_t code) {
+    if (family == Family::V6) {
+        switch (code) {  // RFC 4443 section 3.1; 5 and 6 are subsets of 1
+            case 0: return "!N";
+            case 1: case 5: case 6: return "!X";
+            case 2: return "!S";
+            case 3: return "!H";
+            default: return "!" + std::to_string(static_cast<unsigned>(code));
+        }
+    }
     switch (code) {
         case 0: case 6: case 8: case 11: return "!N";
         case 1: case 7: case 12: return "!H";
@@ -75,8 +84,10 @@ bool valid_config(const CoreConfig& c, std::string* why) {
         return bad("key base out of range");
     if (c.icmp_checksum == 0U || c.icmp_checksum == 0xFFFFU) return bad("bad ICMP checksum");
     if (c.protocol != kProtoIcmp && (c.sport == 0U || c.dport == 0U)) return bad("ports required");
-    const auto unset = [](const Address& a) { return a.empty() || a == Address::v4(0U); };
+    const auto unset = [](const Address& a) { return a.bytes() == Address::Bytes{}; };  // also no address
     if (unset(c.target) || unset(c.source)) return bad("addresses required");
+    if (c.target.family() != c.source.family()) return bad("source and target families differ");
+    if (c.flow_label > kMaxFlowLabel) return bad("flow label must fit 20 bits");
     return true;
 }
 
@@ -244,6 +255,8 @@ std::optional<OutgoingProbe> TraceCore::next_probe(TimePoint now) {
     spec.dst = cfg_.target;
     spec.ttl = static_cast<std::uint8_t>(*ttl);
     spec.ip_id = key;
+    spec.payload_key = key;
+    spec.flow_label = cfg_.flow_label;
     spec.dont_fragment = cfg_.dont_fragment;
     spec.sport = cfg_.sport;
     spec.dport = cfg_.dport;
@@ -324,31 +337,48 @@ void TraceCore::on_icmp(const std::uint8_t* data, std::size_t size, TimePoint rx
         ++counters_.unmatched;
         return;
     }
+    handle_icmp(m, rx, rx_real);
+}
+
+void TraceCore::on_icmp6(const std::uint8_t* data, std::size_t size, const Address& from, TimePoint rx,
+                         std::optional<timespec> rx_real) {
+    if (stopped_) return;
+    IcmpMessage m;
+    if (!parse_icmp6_message(data, size, from, m)) {
+        ++counters_.unmatched;
+        return;
+    }
+    handle_icmp(m, rx, rx_real);
+}
+
+void TraceCore::handle_icmp(const IcmpMessage& m, TimePoint rx, std::optional<timespec> rx_real) {
     Reply reply;
-    reply.from = Address::v4(m.ip.src);
+    reply.from = m.from;
     reply.icmp_type = m.type;
     reply.icmp_code = m.code;
     std::optional<std::size_t> index;
 
-    if (m.type == kIcmpEchoReply) {
+    if (m.meaning == IcmpClass::EchoReply) {
         // Only the target answers our echo requests; a raw ICMP socket also sees
         // every other host's echo replies (other pings, other traces).
-        if (cfg_.protocol != kProtoIcmp || m.code != 0U || m.echo_id != cfg_.ident || Address::v4(m.ip.src) != cfg_.target) {
+        if (cfg_.protocol != kProtoIcmp || m.echo_id != cfg_.ident || m.from != cfg_.target) {
             ++counters_.unmatched;
             return;
         }
         reply.kind = ReplyKind::EchoReply;
         index = find_probe(m.echo_seq);
-    } else if ((m.type == kIcmpTimeExceeded && m.code == 0U) || m.type == kIcmpDestUnreachable) {
+    } else if (m.meaning == IcmpClass::TimeExceeded || m.meaning == IcmpClass::Unreachable) {
         const QuotedProbe& q = m.quote;
-        if (!m.has_quote || q.ip.protocol != cfg_.protocol || Address::v4(q.ip.dst) != cfg_.target) {
+        if (!m.has_quote || q.protocol != cfg_.protocol || q.dst != cfg_.target) {
             ++counters_.unmatched;
             return;
         }
+        const std::uint8_t echo_request =
+            cfg_.target.is_v6() ? std::uint8_t{kIcmp6EchoRequest} : std::uint8_t{kIcmpEchoRequest};
         std::optional<std::size_t> by_transport;
         switch (cfg_.protocol) {
             case kProtoIcmp:
-                if (q.icmp_type != kIcmpEchoRequest || q.icmp_code != 0U || q.echo_id != cfg_.ident) {
+                if (q.icmp_type != echo_request || q.icmp_code != 0U || q.echo_id != cfg_.ident) {
                     ++counters_.unmatched;
                     return;
                 }
@@ -371,16 +401,17 @@ void TraceCore::on_icmp(const std::uint8_t* data, std::size_t size, TimePoint rx
                 break;
             }
         }
-        const auto by_ip_id = find_probe(q.ip.id);
-        if (by_transport && by_ip_id && *by_transport != *by_ip_id) {
+        // The IP ID, or the key in the payload of an IPv6 probe.
+        const auto by_second = q.second_key ? find_probe(*q.second_key) : std::nullopt;
+        if (by_transport && by_second && *by_transport != *by_second) {
             // NATs rewrite UDP checksums; ICMP sequence and TCP sequence survive.
-            index = cfg_.protocol == kProtoUdp ? by_ip_id : by_transport;
+            index = cfg_.protocol == kProtoUdp ? by_second : by_transport;
         } else {
-            index = by_transport ? by_transport : by_ip_id;
+            index = by_transport ? by_transport : by_second;
         }
-        if (m.type == kIcmpTimeExceeded) {
+        if (m.meaning == IcmpClass::TimeExceeded) {
             reply.kind = ReplyKind::TimeExceeded;
-        } else if (m.code == 3U && cfg_.protocol == kProtoUdp) {
+        } else if (m.port_unreachable && cfg_.protocol == kProtoUdp) {
             // The normal end of a UDP trace, also when a NAT or a multi-homed
             // target answers from another address.
             reply.kind = ReplyKind::PortUnreachable;
@@ -388,7 +419,7 @@ void TraceCore::on_icmp(const std::uint8_t* data, std::size_t size, TimePoint rx
             // In ICMP and TCP mode a port unreachable is a filter's reject
             // (iptables/nft default); it is "reached" only from the target.
             reply.kind = ReplyKind::Unreachable;
-            if (m.code == 4U) reply.mtu = m.next_hop_mtu;
+            reply.mtu = m.next_hop_mtu;
         }
         reply.mpls = m.extensions.mpls;
         reply.interfaces = m.extensions.interfaces;
@@ -408,12 +439,24 @@ void TraceCore::on_tcp(const std::uint8_t* data, std::size_t size, TimePoint rx,
     if (stopped_ || cfg_.protocol != kProtoTcp) return;
     TcpSegment s;
     if (!parse_tcp_datagram(data, size, s)) return;
+    handle_tcp(s, rx, rx_real);
+}
+
+void TraceCore::on_tcp6(const std::uint8_t* data, std::size_t size, const Address& from, TimePoint rx,
+                        std::optional<timespec> rx_real) {
+    if (stopped_ || cfg_.protocol != kProtoTcp) return;
+    TcpSegment s;
+    if (!parse_tcp6_segment(data, size, from, s)) return;
+    handle_tcp(s, rx, rx_real);
+}
+
+void TraceCore::handle_tcp(const TcpSegment& s, TimePoint rx, std::optional<timespec> rx_real) {
     // The raw TCP socket sees all inbound TCP: only our flow is relevant.
-    if (Address::v4(s.ip.src) != cfg_.target || s.sport != cfg_.dport || s.dport != cfg_.sport) return;
+    if (s.from != cfg_.target || s.sport != cfg_.dport || s.dport != cfg_.sport) return;
     if ((s.flags & kTcpAck) == 0U) return;
     if ((s.flags & kTcpSyn) != 0U && (s.flags & kTcpRst) != 0U) return;  // invalid
     Reply reply;
-    reply.from = Address::v4(s.ip.src);
+    reply.from = s.from;
     if ((s.flags & (kTcpSyn | kTcpAck)) == (kTcpSyn | kTcpAck)) {
         reply.kind = ReplyKind::TcpSynAck;
     } else if ((s.flags & kTcpRst) != 0U) {
@@ -796,7 +839,7 @@ HopRow TraceCore::build_row(int ttl) const {
                 row.reached = true;
                 break;
             case ReplyKind::Unreachable:
-                if (row.annotation.empty()) row.annotation = unreachable_annotation(static_cast<std::uint8_t>(r.icmp_code));
+                if (row.annotation.empty()) row.annotation = unreachable_annotation(r.from.family(), static_cast<std::uint8_t>(r.icmp_code));
                 if (r.from == cfg_.target) row.reached = true;
                 break;
             default:

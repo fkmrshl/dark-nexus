@@ -163,6 +163,27 @@ Bytes icmp_error(std::uint8_t type, std::uint8_t code, const Bytes& quoted, cons
     return packet;
 }
 
+const trace::Address kSource6 = trace::Address::parse("2001:db8::1");
+const trace::Address kTarget6 = trace::Address::parse("2001:db8:ffff::a");
+const trace::Address kRouter6 = trace::Address::parse("2001:db8:0:1::6");
+
+// ICMPv6 message without its IPv6 header, as a raw socket delivers it. The
+// RFC 4884 length is byte 4, in 64-bit words.
+Bytes icmp6_error(std::uint8_t type, std::uint8_t code, const Bytes& quoted, const Bytes& ext = {},
+                  bool compat = false) {
+    Bytes body = quoted;
+    std::uint8_t length_words = 0;
+    if (!ext.empty()) {
+        if (body.size() < 128U) body.resize(128U, 0);
+        while (body.size() % 8U != 0U) body.push_back(0);
+        if (!compat) length_words = static_cast<std::uint8_t>(body.size() / 8U);
+        body.insert(body.end(), ext.begin(), ext.end());
+    }
+    Bytes icmp = {type, code, 0x12, 0x34, length_words, 0, 0, 0};  // checksum: verified by the kernel
+    icmp.insert(icmp.end(), body.begin(), body.end());
+    return icmp;
+}
+
 trace::ProbeSpec spec_for(std::uint8_t protocol, std::uint16_t key) {
     trace::ProbeSpec spec;
     spec.protocol = protocol;
@@ -177,6 +198,15 @@ trace::ProbeSpec spec_for(std::uint8_t protocol, std::uint16_t key) {
     spec.icmp_checksum = 0xBEEF;
     spec.udp_checksum = key;
     spec.tcp_seq = 0x10000000U + key;
+    return spec;
+}
+
+trace::ProbeSpec spec6_for(std::uint8_t protocol, std::uint16_t key) {
+    trace::ProbeSpec spec = spec_for(protocol, key);
+    spec.src = kSource6;
+    spec.dst = kTarget6;
+    spec.payload_key = key;
+    spec.flow_label = 0xABCDEU;
     return spec;
 }
 
@@ -310,7 +340,7 @@ void address_values() {
     CHECK(four < Address::v4(kRouter) && !(Address::v4(kRouter) < four) && !(four < four));
     CHECK(four < alias && !(alias < four) && alias < Address::v6(Address::Bytes{{193U}}));
 
-    // The probe builder is IPv4 only.
+    // The probe builder needs two addresses of one family.
     for (const std::uint8_t protocol : {trace::kProtoIcmp, trace::kProtoUdp, trace::kProtoTcp}) {
         for (const Address& other : {none, six}) {
             trace::ProbePacket out;
@@ -715,6 +745,185 @@ void tcp_segments() {
     CHECK(!trace::parse_icmp_datagram(rst.data(), rst.size(), m));
 }
 
+// Pseudo header of RFC 8200 section 8.1, summed independently of the code under test.
+std::uint32_t pseudo6(std::uint8_t protocol, std::size_t length) {
+    Bytes b(kSource6.bytes().begin(), kSource6.bytes().end());
+    b.insert(b.end(), kTarget6.bytes().begin(), kTarget6.bytes().end());
+    put32(b, static_cast<std::uint32_t>(length));
+    put32(b, protocol);
+    std::uint32_t sum = 0;
+    for (std::size_t i = 0; i < b.size(); i += 2U) sum += get16(&b[i]);
+    return sum;
+}
+
+void ipv6_probes() {
+    for (const std::uint8_t protocol : {trace::kProtoIcmp, trace::kProtoUdp, trace::kProtoTcp}) {
+        const Bytes p = probe_bytes(spec6_for(protocol, 0x0102));
+        const std::size_t transport = protocol == trace::kProtoTcp ? 32U : 40U;
+        const std::uint8_t next = protocol == trace::kProtoIcmp ? std::uint8_t{58} : protocol;
+        CHECK(p.size() == 40U + transport);
+        CHECK(p[0] == 0x60U && p[1] == 0x0AU && p[2] == 0xBCU && p[3] == 0xDEU);  // class 0, flow label
+        CHECK(get16(&p[4]) == transport && p[6] == next && p[7] == 3U);
+        CHECK(trace::internet_checksum(&p[40], transport, pseudo6(next, transport)) == 0U);
+        trace::ByteReader r(p.data(), p.size());
+        trace::Ipv6Header h;
+        CHECK(trace::parse_ipv6_header(r, h) && r.position() == 40U);
+        CHECK(h.src == kSource6 && h.dst == kTarget6 && h.flow_label == 0xABCDEU && h.traffic_class == 0U &&
+              h.payload_length == transport && h.next_header == next && h.hop_limit == 3U);
+    }
+    const Bytes icmp = probe_bytes(spec6_for(trace::kProtoIcmp, 7));
+    CHECK(icmp[40] == 128U && icmp[41] == 0U && get16(&icmp[44]) == 0x4242U && get16(&icmp[46]) == 7U);
+    const Bytes tcp = probe_bytes(spec6_for(trace::kProtoTcp, 7));
+    CHECK(get16(&tcp[40]) == 40000U && get16(&tcp[42]) == 33434U && tcp[53] == trace::kTcpSyn);
+    CHECK(tcp[60] == 2U && tcp[61] == 4U && get16(&tcp[62]) == 1440U);
+
+    // Every key: the checksum field is exactly the wanted value and valid.
+    for (std::uint32_t key = 1; key < 0xFFFFU; ++key) {
+        const auto k = static_cast<std::uint16_t>(key);
+        const Bytes echo = probe_bytes(spec6_for(trace::kProtoIcmp, k));
+        CHECK(get16(&echo[42]) == 0xBEEFU && get16(&echo[46]) == k && get16(&echo[50]) == k);
+        CHECK(trace::internet_checksum(&echo[40], 40, pseudo6(58, 40)) == 0U);
+        const Bytes udp = probe_bytes(spec6_for(trace::kProtoUdp, k));
+        CHECK(get16(&udp[46]) == k && get16(&udp[44]) == 40U && get16(&udp[50]) == k);
+        CHECK(trace::internet_checksum(&udp[40], 40, pseudo6(17, 40)) == 0U);
+    }
+
+    trace::ProbePacket out;
+    auto bad = spec6_for(trace::kProtoUdp, 1);
+    bad.flow_label = 0x100000U;
+    CHECK(!trace::build_probe(bad, out));
+    bad = spec6_for(trace::kProtoUdp, 0);
+    CHECK(!trace::build_probe(bad, out));
+    bad = spec6_for(trace::kProtoIcmp, 1);
+    bad.ttl = 0;
+    CHECK(!trace::build_probe(bad, out));
+    // 58 is a wire number, not a probe protocol.
+    bad = spec6_for(trace::kProtoIcmp6, 1);
+    CHECK(!trace::build_probe(bad, out) && out.length == 0U);
+}
+
+void icmp6_messages() {
+    using trace::IcmpClass;
+    for (const std::uint8_t protocol : {trace::kProtoIcmp, trace::kProtoUdp, trace::kProtoTcp}) {
+        const Bytes probe = probe_bytes(spec6_for(protocol, 0x0BAD));
+        for (const std::size_t quoted : {std::size_t{48}, std::size_t{51}, std::size_t{52}, probe.size()}) {
+            const Bytes msg = icmp6_error(trace::kIcmp6TimeExceeded, 0,
+                                          Bytes(probe.begin(), probe.begin() + static_cast<std::ptrdiff_t>(quoted)));
+            auto buf = exact_copy(msg, msg.size());
+            trace::IcmpMessage m;
+            CHECK(trace::parse_icmp6_message(buf.get(), msg.size(), kRouter6, m));
+            CHECK(m.from == kRouter6 && m.meaning == IcmpClass::TimeExceeded && m.has_quote);
+            CHECK(m.quote.dst == kTarget6 && m.quote.protocol == protocol && !m.extensions.present);
+            CHECK(m.quote.transport_bytes == quoted - 40U);
+            // The payload key needs 12 transport bytes; TCP has none.
+            const bool keyed = protocol != trace::kProtoTcp && quoted >= 52U;
+            CHECK(m.quote.second_key.has_value() == keyed && (!keyed || *m.quote.second_key == 0x0BADU));
+            if (protocol == trace::kProtoUdp)
+                CHECK(m.quote.sport == 40000U && m.quote.dport == 33434U && m.quote.udp_checksum == 0x0BADU);
+            if (protocol == trace::kProtoTcp)
+                CHECK(m.quote.sport == 40000U && m.quote.dport == 33434U && m.quote.tcp_seq == 0x10000BADU);
+            if (protocol == trace::kProtoIcmp)
+                CHECK(m.quote.icmp_type == 128U && m.quote.echo_id == 0x4242U && m.quote.echo_seq == 0x0BADU);
+        }
+        const Bytes short_msg = icmp6_error(3, 0, Bytes(probe.begin(), probe.begin() + 47));
+        trace::IcmpMessage m;
+        CHECK(trace::parse_icmp6_message(short_msg.data(), short_msg.size(), kRouter6, m) && !m.has_quote);
+    }
+
+    const Bytes probe = probe_bytes(spec6_for(trace::kProtoUdp, 5));
+    trace::IcmpMessage m;
+    // Only code 4 is a port unreachable; code 3 is "address unreachable".
+    for (std::uint8_t code = 0; code < 8U; ++code) {
+        const Bytes msg = icmp6_error(trace::kIcmp6DestUnreachable, code, probe);
+        CHECK(trace::parse_icmp6_message(msg.data(), msg.size(), kRouter6, m) && m.has_quote);
+        CHECK(m.meaning == IcmpClass::Unreachable && m.port_unreachable == (code == 4U) && m.next_hop_mtu == 0U);
+        const Bytes four = icmp_error(trace::kIcmpDestUnreachable, code, probe_bytes(spec_for(trace::kProtoUdp, 5)));
+        CHECK(trace::parse_icmp_datagram(four.data(), four.size(), m) && m.from == trace::Address::v4(kRouter));
+        CHECK(m.meaning == IcmpClass::Unreachable && m.port_unreachable == (code == 3U));
+        CHECK(m.quote.second_key && *m.quote.second_key == 5U && m.quote.dst == trace::Address::v4(kTarget));
+    }
+    // Reassembly timeouts and other types mean nothing to the trace, including
+    // the IPv4 numbers of the errors.
+    const std::uint8_t others[][2] = {{3, 1}, {2, 0}, {4, 0}, {11, 0}, {0, 0}, {128, 0}, {129, 1}, {135, 0}};
+    for (const auto& other : others) {
+        const Bytes msg = icmp6_error(other[0], other[1], probe);
+        CHECK(trace::parse_icmp6_message(msg.data(), msg.size(), kRouter6, m) && m.meaning == IcmpClass::Other);
+    }
+    Bytes echo = {129, 0, 0, 0, 0x42, 0x42, 0x0B, 0xAD};
+    CHECK(trace::parse_icmp6_message(echo.data(), echo.size(), kTarget6, m));
+    CHECK(m.meaning == IcmpClass::EchoReply && m.echo_id == 0x4242U && m.echo_seq == 0x0BADU && m.from == kTarget6);
+    // The sender must be an IPv6 address.
+    CHECK(!trace::parse_icmp6_message(echo.data(), echo.size(), trace::Address(), m));
+    CHECK(!trace::parse_icmp6_message(echo.data(), echo.size(), trace::Address::v4(kTarget), m));
+
+    // Quotes that are not our probe: IPv4 inside, ICMP over IPv6, an extension header.
+    const Bytes four = icmp6_error(3, 0, probe_bytes(spec_for(trace::kProtoUdp, 5)));
+    CHECK(trace::parse_icmp6_message(four.data(), four.size(), kRouter6, m) && !m.has_quote);
+    for (const std::uint8_t next : {std::uint8_t{1}, std::uint8_t{0}, std::uint8_t{43}, std::uint8_t{44}}) {
+        Bytes inner = probe;
+        inner[6] = next;
+        const Bytes msg = icmp6_error(3, 0, inner);
+        CHECK(trace::parse_icmp6_message(msg.data(), msg.size(), kRouter6, m) && !m.has_quote);
+    }
+}
+
+void icmp6_extensions() {
+    const Bytes probe = probe_bytes(spec6_for(trace::kProtoUdp, 0x0BAD));
+    const Bytes ext = extension(cat({mpls_object({mpls_entry(24005, 0, true, 1)}),
+                                     iio_object(0x0A, cat({u32(3), iio_name("eth1", 20)}))}));
+    trace::IcmpMessage m;
+    for (const std::uint8_t type : {trace::kIcmp6DestUnreachable, trace::kIcmp6TimeExceeded}) {
+        for (const bool compat : {false, true}) {
+            const Bytes msg = icmp6_error(type, 0, probe, ext, compat);
+            CHECK(trace::parse_icmp6_message(msg.data(), msg.size(), kRouter6, m) && m.has_quote);
+            CHECK(m.extensions.present && m.extensions.compat == compat && m.extensions.mpls.size() == 1U &&
+                  m.extensions.mpls[0].label == 24005U);
+            CHECK(m.extensions.interfaces.size() == 1U && m.extensions.interfaces[0].name == "eth1");
+            CHECK(m.quote.second_key && *m.quote.second_key == 0x0BADU);
+        }
+    }
+    // A longer original datagram: the length counts 64-bit words, not 32-bit.
+    Bytes padded = probe;
+    padded.resize(136, 0);
+    Bytes msg = icmp6_error(3, 0, padded, ext);
+    CHECK(msg[4] == 17U);
+    CHECK(trace::parse_icmp6_message(msg.data(), msg.size(), kRouter6, m) && m.extensions.present &&
+          !m.extensions.compat);
+    // The ICMP position of the length (byte 5) is reserved in ICMPv6.
+    msg[5] = msg[4];
+    msg[4] = 0;
+    CHECK(trace::parse_icmp6_message(msg.data(), msg.size(), kRouter6, m) && !m.extensions.present && m.has_quote);
+    // A length too short for an IPv6 header and 8 bytes is garbage, not a cut.
+    msg[4] = 5;
+    CHECK(trace::parse_icmp6_message(msg.data(), msg.size(), kRouter6, m) && m.has_quote);
+    // A length beyond the message is ignored.
+    msg[4] = 0xFF;
+    CHECK(trace::parse_icmp6_message(msg.data(), msg.size(), kRouter6, m) && !m.extensions.present && m.has_quote);
+}
+
+void tcp6_segments() {
+    const Bytes whole = tcp_reply(trace::kTcpSyn | trace::kTcpAck, 0x10000BAEU, 8);
+    const Bytes segment(whole.begin() + 20, whole.end());
+    trace::TcpSegment s;
+    CHECK(trace::parse_tcp6_segment(segment.data(), segment.size(), kTarget6, s));
+    CHECK(s.from == kTarget6 && s.sport == 33434U && s.dport == 40000U && s.ack == 0x10000BAEU && s.flags == 0x12U);
+    CHECK(!trace::parse_tcp6_segment(segment.data(), segment.size(), trace::Address::v4(kTarget), s));
+    CHECK(!trace::parse_tcp6_segment(segment.data(), segment.size() - 1U, kTarget6, s));
+    CHECK(trace::parse_tcp_datagram(whole.data(), whole.size(), s) && s.from == trace::Address::v4(kTarget));
+}
+
+std::vector<Bytes> golden_packets6() {
+    const Bytes udp = probe_bytes(spec6_for(trace::kProtoUdp, 0x0BAD));
+    const Bytes tcp = probe_bytes(spec6_for(trace::kProtoTcp, 0x0BAD));
+    const Bytes icmp = probe_bytes(spec6_for(trace::kProtoIcmp, 0x0BAD));
+    const Bytes ext = extension(cat({mpls_object({mpls_entry(24005, 0, true, 1)}),
+                                     iio_object(0x0F, cat({u32(3), iio_addr4(kRouter), iio_name("eth1", 20), u32(1500)}))}));
+    const Bytes segment = tcp_reply(trace::kTcpSyn | trace::kTcpAck, 0x10000BAEU, 8);
+    return {icmp6_error(3, 0, udp), icmp6_error(3, 0, Bytes(tcp.begin(), tcp.begin() + 48)), icmp6_error(1, 4, icmp),
+            icmp6_error(3, 0, udp, ext), icmp6_error(1, 1, icmp, ext, true),
+            Bytes(segment.begin() + 20, segment.end())};
+}
+
 std::vector<Bytes> golden_packets() {
     const Bytes udp = probe_bytes(spec_for(trace::kProtoUdp, 0x0BAD));
     const Bytes tcp = probe_bytes(spec_for(trace::kProtoTcp, 0x0BAD));
@@ -748,10 +957,22 @@ void parse_any(const std::uint8_t* data, std::size_t size) {
     }
     trace::TcpSegment s;
     if (trace::parse_tcp_datagram(data, size, s)) CHECK(s.ip.protocol == trace::kProtoTcp);
+    if (trace::parse_icmp6_message(data, size, kRouter6, m)) {
+        CHECK(size >= 8U && m.from == kRouter6);
+        if (m.has_quote) {
+            CHECK(m.quote.transport_bytes >= 8U && m.quote.transport_bytes + 48U <= size && m.quote.dst.is_v6());
+            if (m.quote.second_key) CHECK(m.quote.transport_bytes >= 12U && m.quote.protocol != trace::kProtoTcp);
+        }
+        CHECK(m.extensions.mpls.size() <= trace::kMaxMplsEntries);
+        CHECK(m.extensions.interfaces.size() <= trace::kMaxInterfaceObjects);
+    }
+    if (trace::parse_tcp6_segment(data, size, kTarget6, s)) CHECK(size >= 20U);
 }
 
 void every_truncation() {
-    for (const auto& packet : golden_packets()) {
+    std::vector<Bytes> packets = golden_packets();
+    for (const auto& packet : golden_packets6()) packets.push_back(packet);
+    for (const auto& packet : packets) {
         for (std::size_t length = 0; length <= packet.size(); ++length) {
             auto buf = exact_copy(packet, length);
             parse_any(length == 0U ? nullptr : buf.get(), length);
@@ -761,7 +982,8 @@ void every_truncation() {
 
 void mutation_fuzz() {
     std::mt19937 rng(0xD4C3B2A1U);
-    const auto packets = golden_packets();
+    auto packets = golden_packets();
+    for (const auto& packet : golden_packets6()) packets.push_back(packet);
     for (int iteration = 0; iteration < 1000000; ++iteration) {
         Bytes p = packets[static_cast<std::size_t>(rng()) % packets.size()];
         const auto mutations = static_cast<unsigned>(1U + rng() % 6U);
@@ -773,7 +995,7 @@ void mutation_fuzz() {
                 case 3: p.resize(p.size() + rng() % 64U, static_cast<std::uint8_t>(rng())); break;
                 default:  // header fields that steer parsing
                     if (p.size() > 26U) {
-                        const std::size_t hot[] = {0, 2, 3, 6, 9, 20, 25, 28, 29, 48, 49};
+                        const std::size_t hot[] = {0, 2, 3, 4, 6, 8, 9, 14, 20, 25, 28, 29, 48, 49};
                         const std::size_t at = hot[rng() % (sizeof(hot) / sizeof(hot[0]))];
                         if (at < p.size()) p[at] = static_cast<std::uint8_t>(rng());
                     }
@@ -877,6 +1099,10 @@ int main() {
     rfc4884_extensions();
     rfc5837_interfaces();
     tcp_segments();
+    ipv6_probes();
+    icmp6_messages();
+    icmp6_extensions();
+    tcp6_segments();
     every_truncation();
     mutation_fuzz();
     extension_fuzz();

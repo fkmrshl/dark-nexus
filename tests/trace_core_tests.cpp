@@ -64,6 +64,36 @@ Bytes ip_header(std::uint32_t src, std::uint32_t dst, std::uint8_t protocol, std
     return b;
 }
 
+// The simulator names nodes by IPv4 numbers; an IPv6 run embeds them in 2001:db8::/96.
+trace::Address sim_addr(bool v6, std::uint32_t value) {
+    if (!v6) return trace::Address::v4(value);
+    trace::Address::Bytes b{{0x20U, 0x01U, 0x0DU, 0xB8U}};
+    for (std::size_t i = 0; i < 4U; ++i) b[12U + i] = static_cast<std::uint8_t>((value >> (24U - 8U * i)) & 0xFFU);
+    return trace::Address::v6(b);
+}
+
+// ICMPv6 as a raw socket delivers it: no IPv6 header.
+Bytes icmp6_message(std::uint8_t type, std::uint8_t code, const Bytes& body, std::uint16_t word45 = 0,
+                    std::uint16_t word67 = 0) {
+    Bytes icmp = {type, code, 0, 0};
+    put16(icmp, word45);
+    put16(icmp, word67);
+    icmp.insert(icmp.end(), body.begin(), body.end());
+    return icmp;
+}
+
+// ICMPv6 Destination Unreachable code with the meaning of an ICMP one.
+std::uint8_t code6(std::uint8_t code4) {
+    switch (code4) {
+        case 0: return 0;
+        case 1: return 3;
+        case 3: return 4;
+        default: break;
+    }
+    CHECK(code4 == 13U);  // other codes have no IPv6 counterpart
+    return 1;
+}
+
 Bytes icmp_message(std::uint32_t from, std::uint8_t type, std::uint8_t code, const Bytes& body,
                    std::uint16_t word45 = 0, std::uint16_t word67 = 0, std::uint8_t length_words = 0) {
     Bytes icmp = {type, code, 0, 0};
@@ -114,11 +144,12 @@ struct Delivery {
     double at_ms;
     int kind;  // 0 ICMP, 1 TCP, 2 UDP
     Bytes bytes;
-    std::uint32_t from;
+    trace::Address from;
     std::uint16_t port;
 };
 
 struct SimConfig {
+    bool v6 = false;
     std::uint8_t protocol = trace::kProtoUdp;
     std::vector<Node> routers;   // hop 1..n
     Node target;
@@ -130,7 +161,8 @@ struct SimConfig {
     bool tcp_open = false;     // SYN-ACK instead of RST
     int ecmp_hop = 0;          // hop with two parallel routers
     bool ecmp_per_packet = false;
-    bool scrub_ip_id = false;  // rewrite the quoted IP ID
+    bool scrub_ip_id = false;  // rewrite the quoted second key (IP ID; payload key in IPv6)
+    bool short_quote = false;  // IPv6: quote only 8 transport bytes
     int nat_checksum_shift = 0;   // add to the quoted UDP checksum
     int duplicate_every = 0;   // duplicate every Nth reply
     double reorder_ms = 0;     // random extra delay up to this
@@ -151,8 +183,10 @@ public:
         ++sent_;
         const Bytes p(probe.packet.bytes.begin(),
                       probe.packet.bytes.begin() + static_cast<std::ptrdiff_t>(probe.packet.length));
-        const int ttl = p[8];
-        const std::uint8_t protocol = p[9];
+        CHECK(p[0] == (cfg_.v6 ? 0x60U | (p[0] & 0x0FU) : 0x45U));
+        const std::size_t at = header();  // transport header
+        const int ttl = p[cfg_.v6 ? 7 : 8];
+        const std::uint8_t protocol = cfg_.v6 ? (p[6] == trace::kProtoIcmp6 ? std::uint8_t{trace::kProtoIcmp} : p[6]) : p[9];
         const int routers = static_cast<int>(cfg_.routers.size());
         if (cfg_.firewall_hop > 0 && ttl > cfg_.firewall_hop) {
             // TE (own TTL) and rejects share the router's ICMP bucket, as on Linux.
@@ -183,12 +217,13 @@ public:
         }
         if (protocol == trace::kProtoIcmp) {
             // Echo Reply mirrors id, seq and payload; not rate limited.
-            Bytes body(p.begin() + 28, p.end());
-            Bytes reply = icmp_message(kTarget, 0, 0, body, get16(p, 24), get16(p, 26));
+            Bytes body(p.begin() + static_cast<std::ptrdiff_t>(at + 8U), p.end());
+            Bytes reply = cfg_.v6 ? icmp6_message(129, 0, body, get16(p, at + 4U), get16(p, at + 6U))
+                                  : icmp_message(kTarget, 0, 0, body, get16(p, at + 4U), get16(p, at + 6U));
             push(t, 0, std::move(reply), now_ms);
         } else if (protocol == trace::kProtoUdp) {
             if (cfg_.udp_open) {
-                Delivery d{now_ms + t.rtt_ms + jitter(), 2, {}, kTarget, get16(p, 22)};
+                Delivery d{now_ms + t.rtt_ms + jitter(), 2, {}, sim_addr(cfg_.v6, kTarget), get16(p, at + 2U)};
                 queue_.push_back(d);
                 return;
             }
@@ -196,17 +231,17 @@ public:
             emit_error(t, 3, 3, p, now_ms, cfg_.target_reply_addr);
         } else {
             Bytes tcp;
-            put16(tcp, get16(p, 22));
-            put16(tcp, get16(p, 20));
+            put16(tcp, get16(p, at + 2U));
+            put16(tcp, get16(p, at));
             put32(tcp, cfg_.tcp_open ? 0x11111111U : 0U);
-            put32(tcp, get32(p, 24) + 1U);
+            put32(tcp, get32(p, at + 4U) + 1U);
             tcp.push_back(0x50);
             tcp.push_back(cfg_.tcp_open ? static_cast<std::uint8_t>(trace::kTcpSyn | trace::kTcpAck)
                                         : static_cast<std::uint8_t>(trace::kTcpRst | trace::kTcpAck));
             put16(tcp, 0);
             put16(tcp, 0);
             put16(tcp, 0);
-            Bytes packet = ip_header(kTarget, kHost, trace::kProtoTcp, tcp.size());
+            Bytes packet = cfg_.v6 ? Bytes{} : ip_header(kTarget, kHost, trace::kProtoTcp, tcp.size());
             packet.insert(packet.end(), tcp.begin(), tcp.end());
             push(t, 1, std::move(packet), now_ms);
         }
@@ -237,10 +272,16 @@ public:
     SimConfig& config() { return cfg_; }
 
 private:
+    std::size_t header() const { return cfg_.v6 ? 40U : 20U; }
     bool pick_alt(const Bytes& p) {
         if (cfg_.ecmp_per_packet) return (rng_() & 1U) != 0U;
         // Per-flow hash over the 5-tuple (UDP/TCP) or the first transport
         // word plus checksum (ICMP), like L4-hashing routers.
+        if (cfg_.v6) {
+            // Flow label and the first transport word (checksum for ICMPv6).
+            const std::uint32_t mix = (get32(p, 0) ^ get32(p, 40)) * 2654435761U;
+            return ((mix >> 16U) & 1U) != 0U;
+        }
         std::uint32_t h = get32(p, 12) ^ get32(p, 16) ^ p[9];
         h ^= get32(p, 20);
         if (p[9] == trace::kProtoIcmp) h ^= get16(p, 22);
@@ -251,23 +292,33 @@ private:
         if (cfg_.reorder_ms <= 0) return 0;
         return std::uniform_real_distribution<double>(0, cfg_.reorder_ms)(rng_);
     }
-    void push(Node& node, int kind, Bytes bytes, double now_ms) {
+    void push(Node& node, int kind, Bytes bytes, double now_ms, std::uint32_t from = 0) {
         ++node.replies;
         if (node.replies <= node.drop_first) return;
         if (node.loss > 0 && std::uniform_real_distribution<double>(0, 1)(rng_) < node.loss) return;
         const double slow = node.replies == node.slow_reply ? node.slow_ms : 0.0;
-        Delivery d{now_ms + node.rtt_ms + node.extra_ms + slow + jitter(), kind, std::move(bytes), node.addr, 0};
+        Delivery d{now_ms + node.rtt_ms + node.extra_ms + slow + jitter(), kind, std::move(bytes),
+                   sim_addr(cfg_.v6, from != 0U ? from : node.addr), 0};
         ++replies_;
         if (cfg_.duplicate_every > 0 && replies_ % cfg_.duplicate_every == 0) queue_.push_back(d);
         queue_.push_back(std::move(d));
     }
     void emit_error(Node& node, std::uint8_t type, std::uint8_t code, const Bytes& probe, double now_ms,
                     std::uint32_t from = 0) {
-        Bytes quote(probe.begin(), probe.begin() + 28);  // RFC 792 minimum
-        quote[8] = 1;                                     // TTL as seen by the router
-        if (cfg_.scrub_ip_id) set16(quote, 4, static_cast<std::uint16_t>(rng_()));
-        if (cfg_.nat_checksum_shift != 0 && quote[9] == trace::kProtoUdp)
-            set16(quote, 26, static_cast<std::uint16_t>(get16(quote, 26) + cfg_.nat_checksum_shift));
+        const std::size_t at = header();
+        // IPv4: the RFC 792 minimum. IPv6: as much as fits (RFC 4443), or 8 transport bytes.
+        Bytes quote(probe.begin(), cfg_.v6 && !cfg_.short_quote ? probe.end()
+                                                                : probe.begin() + static_cast<std::ptrdiff_t>(at + 8U));
+        quote[cfg_.v6 ? 7 : 8] = 1;  // TTL as seen by the router
+        // The second probe key: IP ID, or the payload key of an IPv6 ICMP / UDP probe.
+        const std::size_t second = cfg_.v6 ? at + 10U : 4U;
+        const bool tcp6 = cfg_.v6 && cfg_.protocol == trace::kProtoTcp;
+        if (cfg_.scrub_ip_id) {
+            const auto junk = static_cast<std::uint16_t>(rng_());
+            if (!tcp6 && second + 2U <= quote.size()) set16(quote, second, junk);
+        }
+        if (cfg_.nat_checksum_shift != 0 && cfg_.protocol == trace::kProtoUdp)
+            set16(quote, at + 6U, static_cast<std::uint16_t>(get16(quote, at + 6U) + cfg_.nat_checksum_shift));
         std::uint8_t length_words = 0;
         if ((node.mpls || node.iface) && type == 11) {
             quote.resize(128, 0);
@@ -287,6 +338,13 @@ private:
             set16(ext, 2, trace::internet_checksum(ext.data(), ext.size()));
             quote.insert(quote.end(), ext.begin(), ext.end());
         }
+        if (cfg_.v6) {
+            // RFC 4884 length: byte 4, in 64-bit words.
+            Bytes msg = icmp6_message(type == 11 ? 3 : 1, type == 11 ? code : code6(code), quote,
+                                      static_cast<std::uint16_t>((length_words / 2U) << 8U));
+            push(node, 0, std::move(msg), now_ms, from);
+            return;
+        }
         const std::uint16_t mtu_word = (type == 3 && code == 4) ? 1280 : 0;
         Bytes msg = icmp_message(from != 0U ? from : node.addr, type, code, quote, 0, mtu_word, length_words);
         push(node, 0, std::move(msg), now_ms);
@@ -300,11 +358,12 @@ private:
     int replies_ = 0;
 };
 
-trace::CoreConfig core_config(std::uint8_t protocol) {
+trace::CoreConfig core_config(std::uint8_t protocol, bool v6 = false) {
     trace::CoreConfig c;
     c.protocol = protocol;
-    c.source = trace::Address::v4(kHost);
-    c.target = trace::Address::v4(kTarget);
+    c.source = sim_addr(v6, kHost);
+    c.target = sim_addr(v6, kTarget);
+    c.flow_label = 0x54321U;
     c.sport = 40000;
     c.dport = protocol == trace::kProtoTcp ? 80 : 33434;
     c.ident = 0x4242;
@@ -365,9 +424,12 @@ RunResult run(trace::TraceCore& core, SimNet& net, double start_ms = 0,
         const double now_ms = ms_since(epoch, now);
         for (auto& d : net.due(now_ms)) {
             const TimePoint at = now;
-            if (d.kind == 0) core.on_icmp(d.bytes.data(), d.bytes.size(), at, std::nullopt);
+            const bool v6 = net.config().v6;
+            if (d.kind == 0 && v6) core.on_icmp6(d.bytes.data(), d.bytes.size(), d.from, at, std::nullopt);
+            else if (d.kind == 0) core.on_icmp(d.bytes.data(), d.bytes.size(), at, std::nullopt);
+            else if (d.kind == 1 && v6) core.on_tcp6(d.bytes.data(), d.bytes.size(), d.from, at, std::nullopt);
             else if (d.kind == 1) core.on_tcp(d.bytes.data(), d.bytes.size(), at, std::nullopt);
-            else core.on_udp_reply(trace::Address::v4(d.from), d.port, at, std::nullopt);
+            else core.on_udp_reply(d.from, d.port, at, std::nullopt);
         }
         if (hook && hook(core, now_ms - start_ms)) {
             // hook asked to stop the loop (e.g. after cancel)
@@ -1166,6 +1228,165 @@ void randomized_invariants() {
     }
 }
 
+// The state machine must not depend on the family: the same network, timing and
+// random choices give the same rows, apart from addresses and ICMP numbers.
+void expect_same_trace(const RunResult& a, const RunResult& b) {
+    CHECK_RUN(b, a.reason == b.reason && a.dest_ttl == b.dest_ttl && a.duration_ms == b.duration_ms &&
+                     a.serial == b.serial && a.rows.size() == b.rows.size() && a.send_ms == b.send_ms);
+    CHECK_RUN(b, a.counters.replies == b.counters.replies && a.counters.unmatched == b.counters.unmatched &&
+                     a.counters.duplicates == b.counters.duplicates && a.counters.late == b.counters.late &&
+                     a.counters.udp_unattributed == b.counters.udp_unattributed);
+    for (std::size_t i = 0; i < a.rows.size(); ++i) {
+        const auto& x = a.rows[i];
+        const auto& y = b.rows[i];
+        CHECK_RUN(b, x.sent == y.sent && x.received == y.received && x.reached == y.reached &&
+                         x.annotation == (y.annotation == "!4" ? "!3" : y.annotation) &&
+                         x.responders.size() == y.responders.size());
+        for (std::size_t j = 0; j < x.responders.size(); ++j) {
+            const auto& p = x.responders[j];
+            const auto& q = y.responders[j];
+            CHECK_RUN(b, sim_addr(true, p.addr.v4_host()) == q.addr && p.kind == q.kind && p.rtts == q.rtts &&
+                             p.mpls.size() == q.mpls.size() && p.interfaces.size() == q.interfaces.size());
+        }
+    }
+}
+
+void ipv6_matches_ipv4() {
+    std::mt19937 rng(0x60606060U);
+    int reached = 0;
+    int unreachable = 0;
+    for (int iteration = 0; iteration < 600; ++iteration) {
+        const std::uint8_t protocols[] = {trace::kProtoIcmp, trace::kProtoUdp, trace::kProtoTcp};
+        const std::uint8_t protocol = protocols[rng() % 3U];
+        const int routers = static_cast<int>(rng() % 12U);
+        const int codes[] = {0, 1, 3, 13};
+        SimConfig s = path(protocol, routers, 1.0 + static_cast<double>(rng() % 60U));
+        s.seed = static_cast<std::uint32_t>(rng());
+        for (auto& n : s.routers) {
+            if (rng() % 8U == 0U) n.silent = true;
+            if (rng() % 8U == 0U) n.loss = 0.3;
+            if (rng() % 10U == 0U) n.extra_ms = static_cast<double>(rng() % 2500U);
+            if (rng() % 20U == 0U) n.unreachable_code = codes[rng() % 4U];
+            if (rng() % 4U == 0U) n.mpls = true;
+            if (rng() % 4U == 0U) n.iface = true;
+        }
+        if (rng() % 8U == 0U) s.target_silent = true;
+        if (rng() % 8U == 0U) s.target_unreachable_code = codes[rng() % 4U];
+        if (rng() % 8U == 0U) s.reorder_ms = 30;
+        if (rng() % 8U == 0U) s.duplicate_every = 3;
+        if (rng() % 6U == 0U) s.udp_open = s.tcp_open = true;
+        if (rng() % 8U == 0U) s.target_reply_addr = 0xCB007163U;
+        // One damaged key at a time; the shift needs the second key to be intact.
+        if (rng() % 4U == 0U) s.scrub_ip_id = true;
+        else if (rng() % 4U == 0U) s.nat_checksum_shift = 1 + static_cast<int>(rng() % 5U);
+        auto cfg = core_config(protocol);
+        cfg.probes = 1 + static_cast<int>(rng() % 5U);
+        cfg.window = 1 + static_cast<int>(rng() % 20U);
+        cfg.max_hops = 1 + static_cast<int>(rng() % 20U);
+        cfg.probe_interval = Ms(static_cast<int>(rng() % 1500U));
+        cfg.seed = rng();
+        SimNet net4(s);
+        trace::TraceCore core4(cfg);
+        const auto four = run(core4, net4);
+        s.v6 = true;
+        // A TCP scrub has nothing to rewrite in IPv6: the sequence decides in both.
+        cfg.source = sim_addr(true, kHost);
+        cfg.target = sim_addr(true, kTarget);
+        SimNet net6(s);
+        trace::TraceCore core6(cfg);
+        const auto six = run(core6, net6);
+        expect_same_trace(four, six);
+        if (six.reason == trace::StopReason::Destination) ++reached;
+        if (six.reason == trace::StopReason::Unreachable) ++unreachable;
+    }
+    CHECK(reached > 100 && unreachable > 50);
+}
+
+void ipv6_specifics() {
+    for (const std::uint8_t protocol : {trace::kProtoIcmp, trace::kProtoUdp, trace::kProtoTcp}) {
+        // Fixed flow label and ports: one path through a balancer.
+        SimConfig s = path(protocol, 3);
+        s.v6 = true;
+        s.ecmp_hop = 2;
+        SimNet net(s);
+        const auto r = trace_once(protocol, net, core_config(protocol, true));
+        CHECK(r.reason == trace::StopReason::Destination && r.rows.size() == 4U);
+        CHECK(r.rows[1].responders.size() == 1U);
+        CHECK(r.rows[0].responders[0].icmp_type == 3 && r.rows[0].responders[0].icmp_code == 0);
+        // Eight quoted transport bytes: no payload key, the transport key is enough.
+        s.ecmp_hop = 0;
+        s.short_quote = true;
+        SimNet short_net(s);
+        const auto q = trace_once(protocol, short_net, core_config(protocol, true));
+        CHECK(q.reason == trace::StopReason::Destination && q.rows.size() == 4U && q.counters.unmatched == 0U);
+        for (const auto& row : q.rows) CHECK(row.received == 3);
+    }
+    SimConfig s = path(trace::kProtoIcmp, 3);
+    s.v6 = true;
+    s.routers[1].unreachable_code = 3;
+    SimNet net(s);
+    const auto r = trace_once(trace::kProtoIcmp, net, core_config(trace::kProtoIcmp, true));
+    CHECK(r.reason == trace::StopReason::Unreachable && r.rows.back().annotation == "!4" && r.rows.back().ttl == 2);
+
+    // Datagrams of the other family never match, and mixed configs are rejected.
+    trace::TraceCore core(core_config(trace::kProtoUdp, true));
+    const TimePoint now{};
+    const auto probe = core.next_probe(now);
+    CHECK(probe && probe->packet.length == 80U);
+    if (!probe) return;
+    core.on_sent(probe->index, now, std::nullopt);
+    const Bytes sent(probe->packet.bytes.begin(), probe->packet.bytes.end());
+    const Bytes in_v4 = icmp_message(router_addr(1), 11, 0, sent);
+    core.on_icmp(in_v4.data(), in_v4.size(), now + Ms(5), std::nullopt);
+    const Bytes good = icmp6_message(3, 0, sent);
+    core.on_icmp6(good.data(), good.size(), trace::Address::v4(router_addr(1)), now + Ms(5), std::nullopt);
+    Bytes other = sent;
+    other[39] ^= 1U;  // another destination
+    other = icmp6_message(3, 0, other);
+    core.on_icmp6(other.data(), other.size(), sim_addr(true, router_addr(1)), now + Ms(5), std::nullopt);
+    CHECK(core.counters().replies == 0U && core.counters().unmatched == 3U);
+    core.on_icmp6(good.data(), good.size(), sim_addr(true, router_addr(1)), now + Ms(5), std::nullopt);
+    CHECK(core.counters().replies == 1U);
+    CHECK(sent[1] == 0x05U && get16(sent, 2) == 0x4321U);  // the configured flow label
+
+    // A TCP answer counts only from the target.
+    trace::TraceCore tcp(core_config(trace::kProtoTcp, true));
+    const auto syn = tcp.next_probe(now);
+    CHECK(syn && syn->packet.length == 72U);
+    if (!syn) return;
+    tcp.on_sent(syn->index, now, std::nullopt);
+    const Bytes p(syn->packet.bytes.begin(), syn->packet.bytes.end());
+    Bytes rst;
+    put16(rst, get16(p, 42));
+    put16(rst, get16(p, 40));
+    put32(rst, 0);
+    put32(rst, get32(p, 44) + 1U);
+    rst.push_back(0x50);
+    rst.push_back(static_cast<std::uint8_t>(trace::kTcpRst | trace::kTcpAck));
+    rst.resize(20U, 0);
+    tcp.on_tcp6(rst.data(), rst.size(), sim_addr(true, router_addr(1)), now + Ms(4), std::nullopt);
+    CHECK(tcp.counters().replies == 0U && !tcp.reached());
+    tcp.on_tcp6(rst.data(), rst.size(), sim_addr(true, kTarget), now + Ms(4), std::nullopt);
+    CHECK(tcp.counters().replies == 1U && tcp.reached());
+
+    std::string why;
+    auto cfg = core_config(trace::kProtoUdp, true);
+    CHECK(trace::valid_config(cfg));
+    cfg.source = sim_addr(false, kHost);
+    CHECK(!trace::valid_config(cfg, &why) && why == "source and target families differ");
+    for (const auto& unset : {trace::Address(), trace::Address::v4(0U), trace::Address::v6({})}) {
+        cfg = core_config(trace::kProtoUdp, true);
+        cfg.target = unset;
+        CHECK(!trace::valid_config(cfg, &why) && why == "addresses required");
+        cfg = core_config(trace::kProtoUdp, true);
+        cfg.source = unset;
+        CHECK(!trace::valid_config(cfg, &why) && why == "addresses required");
+    }
+    cfg = core_config(trace::kProtoUdp, true);
+    cfg.flow_label = 0x100000U;
+    CHECK(!trace::valid_config(cfg));
+}
+
 }  // namespace
 
 // Phase locking (lab finding): a firewall router's drained ICMP bucket refills
@@ -1220,6 +1441,8 @@ int main() {
     cancel_and_errors();
     mpls_and_max_hops();
     randomized_invariants();
+    ipv6_matches_ipv4();
+    ipv6_specifics();
     std::puts("trace_core_tests: ok");
     return 0;
 }
