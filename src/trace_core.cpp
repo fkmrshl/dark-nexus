@@ -92,7 +92,7 @@ bool valid_config(const CoreConfig& c, std::string* why) {
 }
 
 bool key_of_run(const CoreConfig& c, std::uint16_t key) {
-    return static_cast<std::uint16_t>(key - c.key_base) < kMaxProbeRecords + kMaxSizedProbes;
+    return static_cast<std::uint16_t>(key - c.key_base) < kMaxProbeRecords + kMaxSizedProbes + kMaxPathProbes;
 }
 
 bool quote_of_flow(const CoreConfig& c, const QuotedProbe& q) {

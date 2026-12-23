@@ -86,6 +86,8 @@ bool quote_of_flow(const CoreConfig& config, const QuotedProbe& quote);
 constexpr std::size_t kMaxProbeRecords = 8192;
 // Keys right after them, for path MTU discovery (trace_pmtu.hpp).
 constexpr std::size_t kMaxSizedProbes = 64;
+// And after those, for path discovery (trace_multipath.hpp).
+constexpr std::size_t kMaxPathProbes = 2048;
 // Is this the key of a probe of this run, of whichever phase? A UDP checksum
 // behind a NAT is shifted by a constant and may look like another probe's key,
 // so a quote whose second key is ours is matched by that key only.

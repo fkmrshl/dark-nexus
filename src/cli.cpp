@@ -388,6 +388,9 @@ Options parse(const std::vector<std::string>& args) {
         } else if (flag == "--no-asn") {
             switch_option(options.no_asn, "no-asn");
             scope("traceroute");
+        } else if (flag == "--paths") {
+            switch_option(options.paths, "paths");
+            scope("traceroute");
         } else if (flag == "--no-mtu") {
             switch_option(options.no_mtu, "no-mtu");
             scope("traceroute");
@@ -633,6 +636,8 @@ std::string help(const std::string& module) {
             << "      --no-rdns            Skip reverse DNS lookups\n"
             << "      --no-asn             Skip ASN lookups\n"
             << "      --no-mtu             Do not set DF; skip path MTU discovery\n"
+            << "      --paths              Then look for parallel paths (load balancing), 6 or more\n"
+            << "                         flows per hop\n"
             << "\nExample: dark-nexus --traceroute 192.0.2.1 --protocol udp --max-hops 20\n";
     } else if (module.empty()) {
         out << "\nExamples\n"

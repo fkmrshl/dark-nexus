@@ -208,7 +208,7 @@ struct TraceHop {
 // One conclusion of the trace analyzer (src/trace_analyze.cpp).
 struct TraceFinding {
     int ttl = 0;                  // first hop it is about; 0 = the whole trace
-    std::string kind;             // loss, rate_limited, late, silent_hop, rtt_spike, rtt_jump, mtu_black_hole
+    std::string kind;             // loss, rate_limited, late, silent_hop, rtt_spike, rtt_jump, several_addresses, mtu_black_hole
     std::string severity;         // info, warning
     std::string text;             // one sentence
 };
@@ -238,6 +238,37 @@ struct TracePathMtu {
     std::vector<TraceMtuLimit> limits;
 };
 
+// One address of a hop found by the path search (--paths).
+struct TracePathNode {
+    std::string addr;
+    std::string hostname;
+    std::string asn;
+    int flows = 0;                // flows that passed it
+    bool reached = false;         // it is the target
+    double min_rtt_ms = 0.0;
+    std::vector<std::string> next;                   // addresses the flows met one hop further
+    std::vector<std::vector<TraceMplsLabel>> mpls;   // every distinct label stack
+    std::vector<TraceInterfaceInfo> interfaces;      // every distinct RFC 5837 interface
+};
+
+struct TracePathHop {
+    int ttl = 0;
+    int probes = 0;
+    int flows = 0;                // flows that got an answer
+    bool complete = false;        // all addresses found, with 95% confidence
+    std::vector<TracePathNode> nodes;  // empty: silent hop
+};
+
+// Parallel paths behind load balancers, found by probing with more flows.
+struct TracePaths {
+    std::string status;           // complete, partial, failed, skipped; "" in older reports
+    std::string error;
+    int flows = 0;
+    int probes = 0;
+    int routes = 0;               // different address sequences seen
+    std::vector<TracePathHop> hops;
+};
+
 struct TraceReport {
     std::string address;          // resolved target
     std::string protocol;         // icmp, udp, tcp
@@ -254,6 +285,7 @@ struct TraceReport {
     bool serial_mode = false;     // open UDP port: probes above the last router sent one at a time
     std::string enrichment_error;
     TracePathMtu path_mtu;
+    TracePaths paths;
     TraceAnalysis analysis;
 };
 

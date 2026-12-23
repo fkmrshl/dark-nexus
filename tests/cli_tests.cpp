@@ -238,12 +238,12 @@ void valid_cases() {
 
     const auto trace = cli::parse({"--traceroute", "192.0.2.1", "--protocol=udp", "--max-hops=255",
                                   "--probes=10", "--parallel-hops=32", "--destination-port=65535",
-                                  "--timeout=60000", "--no-rdns", "--no-asn", "--no-mtu",
+                                  "--timeout=60000", "--no-rdns", "--no-asn", "--no-mtu", "--paths",
                                   "--probe-interval=60000", "--gap-limit=255", "--rate=1000",
                                   "--dns-timeout=5000"});
     check(trace.protocol == "udp" && trace.max_hops == 255 && trace.probes == 10 &&
               trace.parallel_hops == 32 && trace.destination_port == 65535 &&
-              trace.timeout_ms == 60000 && trace.no_rdns && trace.no_asn && trace.no_mtu &&
+              trace.timeout_ms == 60000 && trace.no_rdns && trace.no_asn && trace.no_mtu && trace.paths &&
               trace.probe_interval_ms == 60000 && trace.gap_limit == 255 &&
               trace.rate == 1000 && trace.dns_timeout_ms == 5000,
           "traceroute options");
@@ -298,6 +298,7 @@ void valid_cases() {
         {"traceroute", "--timeout", "10"}, {"traceroute", "--destination-port", "80"},
         {"traceroute", "--no-rdns", nullptr}, {"traceroute", "--no-asn", nullptr},
         {"traceroute", "--no-mtu", nullptr},
+        {"traceroute", "--paths", nullptr},
         {"traceroute", "--ipv4", nullptr}, {"traceroute", "--ipv6", nullptr},
         {"traceroute", "--probe-interval", "0"}, {"traceroute", "--gap-limit", "1"},
         {"traceroute", "--rate", "10"}, {"traceroute", "--dns-timeout", "100"},
@@ -507,7 +508,7 @@ void invalid_cases() {
             {"--no-permutations", ""}, {"--no-enrich", ""}, {"--no-deep-passive", ""},
             {"--protocol", "tcp"}, {"--max-hops", "2"}, {"--probes", "2"},
             {"--parallel-hops", "2"}, {"--destination-port", "80"},
-            {"--no-rdns", ""}, {"--no-asn", ""}, {"--no-mtu", ""},
+            {"--no-rdns", ""}, {"--no-asn", ""}, {"--no-mtu", ""}, {"--paths", ""},
             {"--probe-interval", "10"}, {"--gap-limit", "2"}}) {
         std::vector<std::string> args {"--whois", "x", item.first};
         if (!item.second.empty()) args.push_back(item.second);

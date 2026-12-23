@@ -399,6 +399,32 @@ bool test_trace_reports() {
 
     check(decoded.trace_info->path_mtu.status == "ok" && decoded.trace_info->path_mtu.limits.size() == 1U &&
               decoded.trace_info->path_mtu.limits[0].ttl == 2, "path MTU round trip");
+    {
+        TracePaths p;
+        check(trace_paths_lines(p).empty(), "no paths block in older reports");
+        p.status = "skipped";
+        check(trace_paths_lines(p).empty(), "no paths block when skipped");
+        p.status = "complete"; p.flows = 6; p.routes = 1; p.probes = 6;
+        TracePathNode a, b;
+        a.addr = "192.0.2.6"; a.flows = 6; a.next = {"192.0.2.10"};
+        b.addr = "192.0.2.18"; b.flows = 5; b.reached = true; b.hostname = "x\x1b[2Jy"; b.asn = "AS64496";
+        b.mpls = {{{100, 0, true, 1}}, {{200, 0, true, 1}}};
+        p.hops = {{1, 6, 6, true, {a}}};
+        check(trace_paths_lines(p) == std::vector<std::string>{"Paths: one route for all 6 flows, no load balancing seen"},
+              "single route line");
+        p.hops.push_back({2, 12, 11, true, {a, b}});
+        p.flows = 11; p.routes = 2; p.status = "partial";
+        const auto lines = trace_paths_lines(p);
+        check(lines.size() == 3U && lines[0] == "Paths: 2 routes seen with 11 flows (incomplete)" &&
+                  lines[1] == "  hop 2  192.0.2.6   6/11 flows  -> 192.0.2.10" &&
+                  lines[2] == "         192.0.2.18  5/11 flows  target  xy  AS64496", "paths table");
+        const auto back = json(p).get<TracePaths>();
+        check(json(back) == json(p) && back.hops[1].nodes[1].mpls.size() == 2U, "paths round trip");
+        p.hops = {{1, 6, 0, false, {}}, {2, 6, 0, false, {}}}; p.routes = 0;
+        check(trace_paths_lines(p) == std::vector<std::string>{"Paths: no hop answered the search"}, "no route is claimed");
+        p.status = "failed"; p.error = "a\x1b[2Jb";
+        check(trace_paths_lines(p) == std::vector<std::string>{"Paths: search failed: ab"}, "failed search");
+    }
     check(text.find("\nPath MTU 1400 (limited after hop 2)\n") != std::string::npos, "text path MTU");
     {
         TraceReport m = info;

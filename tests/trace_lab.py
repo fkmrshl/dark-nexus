@@ -442,6 +442,74 @@ def sc_ecmp(lab):
         expect(all(h.get("loss_pct") == 0 for h in run.hops), run, "no loss")
 
 
+def paths(run):
+    return run.info.get("paths") or {}
+
+
+def path_nodes(run, ttl):
+    hop = next((h for h in paths(run).get("hops", []) if h["ttl"] == ttl), {})
+    return {n["addr"]: n for n in hop.get("nodes", [])}
+
+
+def sc_paths(lab, v6):
+    """--paths finds both routers behind the balancer and the links between them."""
+    (build_topology6 if v6 else build_topology)(ecmp=True)
+    if v6:
+        sh("sysctl", "-qw", "net.ipv6.fib_multipath_hash_policy=1", netns="r1")
+    target = TARGET6 if v6 else TARGET
+    hop2 = {V6_R2, V6_R2B} if v6 else {R2, "192.0.2.18"}
+    quick = ["--max-hops", "10", "--probe-interval", "300", "--paths", "--no-mtu"]
+    for protocol in ("udp", "tcp"):
+        # The stopping rule may miss a router: with two, all 6 flows take the
+        # same one in 3% of the searches. Four times in a row is a defect.
+        for _ in range(4):
+            run = lab.trace(*FAST, *quick, *proto_args(protocol), target=target)
+            expect(run.info.get("stop_reason") == "destination" and len(run.hops) == 4, run, "the trace itself")
+            p = paths(run)
+            if len(path_nodes(run, 2)) != 1:
+                break
+            expect(set(path_nodes(run, 2)) < hop2 and p.get("routes") == 1, run, "a missed router is no other error")
+        expect(p.get("status") == "complete" and [h["ttl"] for h in p["hops"]] == [1, 2, 3, 4], run, "complete search")
+        expect(set(path_nodes(run, 2)) == hop2, run, "%s: hop 2 addresses %s" % (protocol, sorted(path_nodes(run, 2))))
+        expect(len(path_nodes(run, 1)) == 1 and set(path_nodes(run, 1).popitem()[1]["next"]) == hop2, run, "links from r1")
+        expect(path_nodes(run, 4)[target]["reached"] is True, run, "target at the end")
+        # In the IPv4 lab r3 answers from the interface a probe came in by.
+        if not v6:
+            expect(p.get("routes") == 2 and set(path_nodes(run, 3)) == {R3, "192.0.2.22"}, run, "two routes")
+            expect(path_nodes(run, 2)[R2]["next"] == [R3] and path_nodes(run, 2)["192.0.2.18"]["next"] == ["192.0.2.22"],
+                   run, "links follow the paths")
+        expect("Paths: %d routes seen with" % p["routes"] in run.stdout, run, "paths on the terminal")
+
+
+def sc_paths_single(lab):
+    """One path, open UDP port and TCP listener included: no false balancer."""
+    build_topology()
+    responder = subprocess.Popen(
+        ["ip", "netns", "exec", "t", sys.executable, "-I", "-c",
+         "import socket\n"
+         "l=socket.socket(); l.bind(('203.0.113.10',8080)); l.listen(64)\n"
+         "s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\n"
+         "s.bind(('203.0.113.10',33434))\n"
+         "while True:\n"
+         "    d,a=s.recvfrom(2048)\n"
+         "    s.sendto(b'pong',a)\n"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(0.3)
+        for extra in ([], ["--protocol", "udp"], ["--protocol", "tcp", "--destination-port", "8080"]):
+            run = lab.trace(*FAST, "--max-hops", "10", "--probe-interval", "300", "--paths", "--no-mtu", *extra)
+            p = paths(run)
+            # 6 flows are enough; rate-limited routers may cost a few more.
+            expect(p.get("status") == "complete" and p.get("routes") == 1 and 6 <= p.get("flows") <= 18, run, "one route %s" % p)
+            expect([list(path_nodes(run, t)) for t in (1, 2, 3, 4)] == [[R1], [R2], [R3], [TARGET]], run, "the same path")
+            expect("Paths: one route for all %d flows" % p["flows"] in run.stdout, run, "paths on the terminal")
+        run = lab.trace(*FAST, "--max-hops", "10")
+        expect(paths(run).get("status") == "skipped" and "Paths:" not in run.stdout, run, "off by default")
+    finally:
+        responder.kill()
+        responder.wait()
+
+
 def sc_udp_open(lab, reply="b'pong'"):
     """The target answers UDP: data replies name no probe (serial mode).
     An empty reply datagram is a reply too."""
@@ -967,6 +1035,9 @@ SCENARIOS = {
     "pmtu-off": sc_pmtu_off,
     "v6-pmtu": lambda lab: sc_pmtu(lab, True),
     "v6-pmtu-black-hole": lambda lab: sc_pmtu_black_hole(lab, True),
+    "paths": lambda lab: sc_paths(lab, False),
+    "paths-single": sc_paths_single,
+    "v6-paths": lambda lab: sc_paths(lab, True),
     "v6-base-icmp": lambda lab: sc_v6_base(lab, "icmp"),
     "v6-base-udp": lambda lab: sc_v6_base(lab, "udp"),
     "v6-base-tcp": lambda lab: sc_v6_base(lab, "tcp"),

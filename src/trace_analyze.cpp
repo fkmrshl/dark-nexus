@@ -180,6 +180,16 @@ TraceAnalysis analyze_trace(const TraceReport& info, const std::vector<TraceHop>
         i = j;
     }
 
+    // One flow should meet one router per hop.
+    for (std::size_t i = 0; i < end; ++i) {
+        const TraceHop& h = *rows[i];
+        if (h.responders.size() < 2U) continue;
+        add(a, h.ttl, "several_addresses", "info",
+            hop_name(h.ttl) + " answered from " + std::to_string(h.responders.size()) +
+                " addresses although all probes belong to one flow: per-packet load balancing, or the route changed "
+                "meanwhile.");
+    }
+
     // RTT steps between consecutive responding hops.
     std::size_t prev = kNone;
     for (std::size_t i = 0; i < end; ++i) {

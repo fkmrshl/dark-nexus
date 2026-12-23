@@ -188,8 +188,14 @@ void attach_filter(int fd, sock_filter* code, std::size_t count) {
     (void)::setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, &program, sizeof(program));
 }
 
+// Accepts (falls through) when the loaded port is `port`, or always for port 0.
+sock_filter local_port_match(std::uint16_t port) {
+    if (port == 0U) return BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 0, 0, 1);
+    return BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, port, 0, 1);
+}
+
 // Classic BPF over the IPv4 datagram seen by a raw TCP socket: keep only
-// segments from target:remote_port to our local_port.
+// segments from target:remote_port to our local_port (0: to any port).
 void attach_tcp_filter(int fd, const Address& target, std::uint16_t remote_port, std::uint16_t local_port) {
     sock_filter code[] = {
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 12),             // source address
@@ -198,7 +204,7 @@ void attach_tcp_filter(int fd, const Address& target, std::uint16_t remote_port,
         BPF_STMT(BPF_LD | BPF_H | BPF_IND, 0),              // TCP source port
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, remote_port, 0, 3),
         BPF_STMT(BPF_LD | BPF_H | BPF_IND, 2),              // TCP destination port
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, local_port, 0, 1),
+        local_port_match(local_port),
         BPF_STMT(BPF_RET | BPF_K, 0xFFFF),
         BPF_STMT(BPF_RET | BPF_K, 0),
     };
@@ -212,7 +218,7 @@ void attach_tcp6_filter(int fd, std::uint16_t remote_port, std::uint16_t local_p
         BPF_STMT(BPF_LD | BPF_H | BPF_ABS, 0),              // TCP source port
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, remote_port, 0, 3),
         BPF_STMT(BPF_LD | BPF_H | BPF_ABS, 2),              // TCP destination port
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, local_port, 0, 1),
+        local_port_match(local_port),
         BPF_STMT(BPF_RET | BPF_K, 0xFFFF),
         BPF_STMT(BPF_RET | BPF_K, 0),
     };
@@ -340,26 +346,37 @@ void ignore_cached_path_mtu(int fd, bool v6) {
     else (void)::setsockopt(fd, IPPROTO_IP, IP_MTU_DISCOVER, &probe, sizeof(probe));
 }
 
+// The hop that bounds the search: the destination or the last one that answered.
+int last_answering_ttl(const TraceCore& core) {
+    if (core.reached()) return core.dest_ttl();
+    int ttl = 0;
+    for (const HopRow& row : core.final_rows())
+        if (!row.responders.empty()) ttl = row.ttl;
+    return ttl;
+}
+
+// How long an answer to one more probe may take, judged by the finished trace.
+Millis answer_wait(const TraceCore& core, Millis timeout) {
+    double slowest_ms = 0;
+    for (const HopRow& row : core.final_rows())
+        for (const Responder& responder : row.responders) slowest_ms = std::max(slowest_ms, responder.max_ms);
+    const double wait_ms = std::min(std::max(1000.0, 10.0 * slowest_ms), static_cast<double>(timeout.count()));
+    return Millis(std::max<Millis::rep>(1, static_cast<Millis::rep>(wait_ms)));
+}
+
 // The phase after the hop table: which hop answers it, how long to wait. Empty
 // when nothing answered the trace or the interface MTU is unknown.
 std::optional<PathMtuConfig> path_mtu_config(const TraceCore& core, const CoreConfig& flow, bool udp_answered,
                                              TimePoint now) {
     PathMtuConfig config;
     config.flow = flow;
-    double slowest_ms = 0;
-    for (const HopRow& row : core.final_rows()) {
-        if (row.responders.empty()) continue;
-        config.ttl = row.ttl;
-        for (const Responder& responder : row.responders) slowest_ms = std::max(slowest_ms, responder.max_ms);
-    }
-    if (core.reached()) config.ttl = core.dest_ttl();
+    config.ttl = last_answering_ttl(core);
     config.first_size = interface_mtu(flow.source);
     if (config.ttl == 0 || config.first_size == 0U) return std::nullopt;
     for (const HopRow& row : core.final_rows())
         if (row.ttl == config.ttl)
             for (const Responder& responder : row.responders) config.responders.push_back(responder.addr);
-    const double wait_ms = std::min(std::max(1000.0, 10.0 * slowest_ms), static_cast<double>(flow.timeout.count()));
-    config.wait = Millis(std::max<Millis::rep>(1, static_cast<Millis::rep>(wait_ms)));
+    config.wait = answer_wait(core, flow.timeout);
     config.spacing = Millis(static_cast<Millis::rep>(1000.0 / flow.rate));
     config.start = now;
     // Data from an open UDP port names no probe: let the trace's own come in.
@@ -369,6 +386,12 @@ std::optional<PathMtuConfig> path_mtu_config(const TraceCore& core, const CoreCo
     else if (flow.protocol == kProtoUdp && core.reached()) config.start += std::min(Millis(1000), flow.timeout);
     return config;
 }
+
+// A source port of its own for one flow of the path search.
+struct FlowPort {
+    Fd fd;
+    std::uint16_t port = 0;
+};
 
 constexpr std::size_t kDrainLimit = 256;
 constexpr std::size_t kBufferSize = 65536;  // the largest datagram: answers to full-size probes
@@ -415,8 +438,9 @@ TraceOutcome run_trace(const TraceRequest& request, const RowSink& sink, const s
     } else if (request.protocol == kProtoTcp) {
         port_fd = reserve_port(SOCK_STREAM, cfg.source, cfg.sport);
         tcp_fd = open_socket(domain, SOCK_RAW | SOCK_NONBLOCK, IPPROTO_TCP, "cannot open the TCP socket");
-        if (v6) attach_tcp6_filter(tcp_fd.get(), request.dport, cfg.sport);
-        else attach_tcp_filter(tcp_fd.get(), request.target, request.dport, cfg.sport);
+        const std::uint16_t local_port = request.find_paths ? std::uint16_t{0} : cfg.sport;
+        if (v6) attach_tcp6_filter(tcp_fd.get(), request.dport, local_port);
+        else attach_tcp_filter(tcp_fd.get(), request.target, request.dport, local_port);
         enable_timestamps(tcp_fd.get());
         enlarge_receive_buffer(tcp_fd.get());
     }
@@ -428,7 +452,7 @@ TraceOutcome run_trace(const TraceRequest& request, const RowSink& sink, const s
         return std::uniform_int_distribution<std::uint32_t>(low, high)(device);
     };
     cfg.ident = static_cast<std::uint16_t>(draw(1U, 0xFFFEU));
-    cfg.key_base = static_cast<std::uint16_t>(draw(1U, static_cast<std::uint32_t>(0xFFFEU - kMaxProbeRecords - kMaxSizedProbes)));
+    cfg.key_base = static_cast<std::uint16_t>(draw(1U, static_cast<std::uint32_t>(0xFFFEU - kMaxProbeRecords - kMaxSizedProbes - kMaxPathProbes)));
     cfg.tcp_base = draw(0U, 0xFFFFFFFFU);
     cfg.icmp_checksum = static_cast<std::uint16_t>(draw(1U, 0xFFFEU));
     cfg.flow_label = draw(1U, kMaxFlowLabel);
@@ -445,6 +469,33 @@ TraceOutcome run_trace(const TraceRequest& request, const RowSink& sink, const s
     std::optional<PathMtu> path_mtu;  // set once the trace itself is over
     bool path_mtu_decided = !request.path_mtu;
     bool udp_answered = false;
+    std::optional<PathFinder> finder;  // set after the path MTU
+    bool finder_decided = !request.find_paths;
+    std::vector<FlowPort> flow_ports;
+    std::vector<Address> path_addresses;  // waiting for their names
+
+    auto start_finder = [&](TimePoint now) {
+        PathFinderConfig config;
+        config.flow = cfg;
+        config.last_ttl = last_answering_ttl(core);
+        config.reached = core.reached();
+        config.wait = answer_wait(core, cfg.timeout);
+        config.start = now;
+        // Data from an open UDP port names no probe: let that of the phases before come in.
+        if (udp_answered) config.start += config.wait;
+        if (config.last_ttl == 0) return;  // nothing answered the trace
+        std::vector<FlowPort> ports;
+        if (request.protocol != kProtoIcmp) {
+            while (ports.size() + 1U < PathFinder::kMaxFlows) {
+                FlowPort flow;
+                flow.fd = reserve_port(request.protocol == kProtoUdp ? SOCK_DGRAM : SOCK_STREAM, cfg.source, flow.port);
+                config.sports.push_back(flow.port);
+                ports.push_back(std::move(flow));
+            }
+        }
+        finder.emplace(config);
+        flow_ports = std::move(ports);
+    };
 
     // 0 when the whole datagram was sent, otherwise the error.
     auto transmit = [&](const std::uint8_t* data, std::size_t size) {
@@ -510,12 +561,38 @@ TraceOutcome run_trace(const TraceRequest& request, const RowSink& sink, const s
                     else path_mtu->on_send_failed(probe->index, now, transient(err));
                 }
             }
-            if (waiting.empty() && (!path_mtu || path_mtu->finished())) break;
+            const bool mtu_done = !path_mtu || path_mtu->finished();
+            if (mtu_done && !finder_decided) {
+                finder_decided = true;
+                try {
+                    start_finder(now);
+                } catch (const std::runtime_error& error) {
+                    outcome.paths_error = error.what();  // out of sockets or ports: the trace itself is fine
+                }
+            }
+            if (finder) {
+                finder->on_timer(now);
+                while (auto probe = finder->next_probe(now)) {
+                    const int err = transmit(probe->packet.bytes.data(), probe->packet.length);
+                    now = Clock::now();
+                    if (err == 0) finder->on_sent(probe->index, now);
+                    else finder->on_send_failed(probe->index, now, transient(err));
+                }
+                if (finder->finished()) flow_ports.clear();  // the descriptors are free for name lookups
+                for (const Address& addr : finder->take_new_addresses()) {
+                    enricher.add(addr, now);
+                    path_addresses.push_back(addr);
+                }
+            }
+            const bool named = std::all_of(path_addresses.begin(), path_addresses.end(),
+                                           [&](const Address& addr) { return enricher.ready(addr, now); });
+            if (waiting.empty() && mtu_done && (!finder || finder->finished()) && named) break;
         }
 
         TimePoint wake = now + Millis(100);
         if (!core.finished()) wake = std::min(wake, core.next_wakeup(now));
         if (path_mtu && !path_mtu->finished()) wake = std::min(wake, path_mtu->next_wakeup(now));
+        if (finder && !finder->finished()) wake = std::min(wake, finder->next_wakeup(now));
         wake = std::min(wake, enricher.next_deadline(now));
         int timeout_ms = 0;
         if (wake > now) {
@@ -527,6 +604,9 @@ TraceOutcome run_trace(const TraceRequest& request, const RowSink& sink, const s
         fds.push_back(pollfd{icmp_fd.get(), POLLIN, 0});
         if (tcp_fd.get() >= 0) fds.push_back(pollfd{tcp_fd.get(), POLLIN, 0});
         if (port_fd.get() >= 0 && request.protocol == kProtoUdp) fds.push_back(pollfd{port_fd.get(), POLLIN, 0});
+        const std::size_t trace_fds = fds.size();
+        if (finder && !finder->finished() && request.protocol == kProtoUdp)
+            for (const FlowPort& flow : flow_ports) fds.push_back(pollfd{flow.fd.get(), POLLIN, 0});
         const std::size_t own = fds.size();
         enricher.append_pollfds(fds);
 
@@ -542,7 +622,8 @@ TraceOutcome run_trace(const TraceRequest& request, const RowSink& sink, const s
             if ((p.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) clear_socket_error(p.fd);
             if ((p.revents & POLLIN) == 0) continue;
             for (std::size_t n = 0; n < kDrainLimit; ++n) {
-                const bool udp_socket = p.fd == port_fd.get() && request.protocol == kProtoUdp;
+                const bool flow_socket = i >= trace_fds;
+                const bool udp_socket = flow_socket || (p.fd == port_fd.get() && request.protocol == kProtoUdp);
                 const Datagram d = receive(p.fd, buffer.data(), buffer.size(), udp_socket);
                 if (d.status == Datagram::Status::Empty) break;
                 if (d.status == Datagram::Status::Skip) continue;
@@ -552,22 +633,26 @@ TraceOutcome run_trace(const TraceRequest& request, const RowSink& sink, const s
                 // Answers to the path MTU probes are not the trace's.
                 if (p.fd == icmp_fd.get()) {
                     IcmpMessage message;
-                    if (path_mtu &&
-                        (v6 ? parse_icmp6_message(data, length, d.from, message) : parse_icmp_datagram(data, length, message)) &&
-                        path_mtu->on_icmp(message, rx))
-                        continue;
+                    // Without either phase the core parses alone.
+                    const bool parsed = (path_mtu || finder) && (v6 ? parse_icmp6_message(data, length, d.from, message)
+                                                                    : parse_icmp_datagram(data, length, message));
+                    if (parsed && path_mtu && path_mtu->on_icmp(message, rx)) continue;
+                    if (parsed && finder && finder->on_icmp(message, rx)) continue;
                     if (v6) core.on_icmp6(data, length, d.from, rx, d.stamp);
                     else core.on_icmp(data, length, rx, d.stamp);
                 } else if (p.fd == tcp_fd.get()) {
                     TcpSegment segment;
-                    if (path_mtu &&
-                        (v6 ? parse_tcp6_segment(data, length, d.from, segment) : parse_tcp_datagram(data, length, segment)) &&
-                        path_mtu->on_tcp(segment, rx))
-                        continue;
+                    const bool parsed = (path_mtu || finder) && (v6 ? parse_tcp6_segment(data, length, d.from, segment)
+                                                                    : parse_tcp_datagram(data, length, segment));
+                    if (parsed && path_mtu && path_mtu->on_tcp(segment, rx)) continue;
+                    if (parsed && finder && finder->on_tcp(segment, rx)) continue;
                     if (v6) core.on_tcp6(data, length, d.from, rx, d.stamp);
                     else core.on_tcp(data, length, rx, d.stamp);
                 } else {
                     if (d.from == request.target && d.port == request.dport) udp_answered = true;
+                    const std::uint16_t local = flow_socket ? flow_ports[i - trace_fds].port : cfg.sport;
+                    if (finder && finder->on_udp_reply(d.from, d.port, local, rx)) continue;
+                    if (flow_socket) continue;  // late: its flow is not the trace's
                     if (path_mtu && path_mtu->on_udp_reply(d.from, d.port, rx)) continue;
                     core.on_udp_reply(d.from, d.port, rx, d.stamp);
                 }
@@ -589,6 +674,16 @@ TraceOutcome run_trace(const TraceRequest& request, const RowSink& sink, const s
     outcome.counters = core.counters();
     outcome.serial_mode = core.serial_mode();
     for (const auto& row : core.final_rows()) outcome.rows.push_back(decorate(row, enricher));
+    if (finder) {
+        finder->stop();  // no effect unless the run was interrupted
+        outcome.paths = finder->result();
+        for (const PathHop& hop : outcome.paths.hops) {
+            std::vector<ResponderInfo> names;
+            for (const PathNode& node : hop.nodes)
+                names.push_back(ResponderInfo{enricher.hostname(node.addr), enricher.asn_label(node.addr)});
+            outcome.path_info.push_back(std::move(names));
+        }
+    }
     if (path_mtu) {
         path_mtu->stop();  // no effect unless the run was interrupted
         outcome.path_mtu = path_mtu->result();

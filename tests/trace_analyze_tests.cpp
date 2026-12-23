@@ -262,9 +262,19 @@ void path_mtu() {
     CHECK(a.findings[0].severity == "warning" && a.findings[0].ttl == 0 && contains(a.findings[0].text, "1412 bytes"));
 }
 
+void several_addresses() {
+    std::vector<TraceHop> hops = {hop(1, 3, 3, 1), hop(2, 3, 3, 2), dest(3, 3, 3, 3, "echo-reply")};
+    hops[1].responders.push_back(hops[1].responders[0]);
+    hops[1].responders[1].addr = "192.0.2.77";
+    const auto a = analyze_trace(report("icmp", "destination"), hops);
+    CHECK(a.verdict == "clean" && a.findings.size() == 1U && a.findings[0].kind == "several_addresses");
+    CHECK(a.findings[0].ttl == 2 && a.findings[0].severity == "info" && contains(a.findings[0].text, "hop 2 answered from 2 addresses"));
+}
+
 }  // namespace
 
 int main() {
+    several_addresses();
     clean_path();
     rate_limited_routers();
     persistent_loss();

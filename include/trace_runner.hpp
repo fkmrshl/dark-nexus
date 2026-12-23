@@ -2,12 +2,13 @@
 
 // Runs one traceroute: opens the sockets (one IP_HDRINCL send socket, one raw
 // ICMP receive socket, a raw TCP receive socket in TCP mode and a bound socket
-// that reserves the UDP/TCP source port), drives TraceCore, then PathMtu, and
-// the c-ares Enricher from a single poll loop and reports rows as they become
+// that reserves the UDP/TCP source port), drives TraceCore, then PathMtu and
+// PathFinder, and the c-ares Enricher from a single poll loop and reports rows as they become
 // final.
 
 #include "trace_core.hpp"
 #include "trace_enrich.hpp"
+#include "trace_multipath.hpp"
 #include "trace_pmtu.hpp"
 
 #include <atomic>
@@ -29,7 +30,8 @@ struct TraceRequest {
     Millis timeout{2000};
     int gap_limit = 5;
     bool dont_fragment = true;
-    bool path_mtu = true;  // measure the path MTU after the trace
+    bool path_mtu = true;     // measure the path MTU after the trace
+    bool find_paths = false;  // then look for parallel paths with more flows
     EnrichOptions enrich;
 };
 
@@ -55,6 +57,9 @@ struct TraceOutcome {
     double duration_ms = 0;
     std::string enrich_error;
     PathMtuResult path_mtu;  // its limits are also in the rows of their routers
+    PathsResult paths;
+    std::string paths_error;  // why the search could not start
+    std::vector<std::vector<ResponderInfo>> path_info;  // per hop and node of `paths`
 };
 
 using RowSink = std::function<void(const RowReport&)>;

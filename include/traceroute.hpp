@@ -18,6 +18,7 @@ struct TraceConfig {
     int dns_timeout_ms    = 2000;  // per reverse-DNS / ASN lookup
     bool resolve_dns      = true;
     bool detect_mtu       = true;
+    bool find_paths       = false; // look for parallel paths (ECMP) with more flows
     bool show_jitter      = true;
     bool show_loss        = true;
     bool as_lookup        = true;

@@ -65,6 +65,22 @@ const char* interface_role_name(trace::InterfaceRole role) {
     return "unknown";
 }
 
+std::vector<TraceMplsLabel> report_labels(const std::vector<trace::MplsEntry>& stack) {
+    std::vector<TraceMplsLabel> labels;
+    for (const auto& entry : stack) labels.push_back(TraceMplsLabel{entry.label, entry.tc, entry.bottom, entry.ttl});
+    return labels;
+}
+
+TraceInterfaceInfo report_interface(const trace::InterfaceInfo& entry) {
+    TraceInterfaceInfo info;
+    info.role = interface_role_name(entry.role);
+    if (entry.has_ifindex) info.ifindex = static_cast<int64_t>(entry.ifindex);
+    info.addr = interface_addr_text(entry);
+    if (entry.has_name) info.name = entry.name;
+    if (entry.has_mtu) info.mtu = static_cast<int64_t>(entry.mtu);
+    return info;
+}
+
 std::string ms(double value) {
     std::ostringstream output;
     output << std::fixed << std::setprecision(1) << value;
@@ -106,17 +122,8 @@ TraceHop to_trace_hop(const trace::RowReport& report, bool detect_mtu) {
         responder.reply = trace::reply_kind_name(source.kind);
         responder.icmp_type = source.icmp_type;
         responder.icmp_code = source.icmp_code;
-        for (const auto& entry : source.mpls)
-            responder.mpls.push_back(TraceMplsLabel{entry.label, entry.tc, entry.bottom, entry.ttl});
-        for (const auto& entry : source.interfaces) {
-            TraceInterfaceInfo info;
-            info.role = interface_role_name(entry.role);
-            if (entry.has_ifindex) info.ifindex = static_cast<int64_t>(entry.ifindex);
-            info.addr = interface_addr_text(entry);
-            if (entry.has_name) info.name = entry.name;
-            if (entry.has_mtu) info.mtu = static_cast<int64_t>(entry.mtu);
-            responder.interfaces.push_back(std::move(info));
-        }
+        responder.mpls = report_labels(source.mpls);
+        for (const auto& entry : source.interfaces) responder.interfaces.push_back(report_interface(entry));
         hop.responders.push_back(std::move(responder));
     }
     if (!hop.responders.empty()) {
@@ -149,6 +156,42 @@ TracePathMtu to_path_mtu(const trace::PathMtuResult& result, const std::vector<T
                 if (limit.ttl == 0 && responder.addr == limit.addr) limit.ttl = hop.ttl;
         }
         out.limits.push_back(std::move(limit));
+    }
+    return out;
+}
+
+TracePaths to_paths(const trace::TraceOutcome& outcome) {
+    TracePaths out;
+    const trace::PathsResult& result = outcome.paths;
+    out.error = outcome.paths_error;
+    out.status = !out.error.empty() ? "failed" : !result.measured ? "skipped" : result.complete ? "complete" : "partial";
+    out.flows = result.flows;
+    out.probes = result.probes;
+    out.routes = result.routes;
+    for (std::size_t h = 0; h < result.hops.size(); ++h) {
+        const trace::PathHop& source = result.hops[h];
+        TracePathHop hop;
+        hop.ttl = source.ttl;
+        hop.probes = source.probes;
+        hop.flows = source.flows;
+        hop.complete = source.complete;
+        for (std::size_t n = 0; n < source.nodes.size(); ++n) {
+            const trace::PathNode& from = source.nodes[n];
+            TracePathNode node;
+            node.addr = from.addr.text();
+            if (h < outcome.path_info.size() && n < outcome.path_info[h].size()) {
+                node.hostname = outcome.path_info[h][n].hostname;
+                node.asn = outcome.path_info[h][n].asn;
+            }
+            node.flows = from.flows;
+            node.reached = from.reached;
+            node.min_rtt_ms = from.min_ms;
+            for (const auto& next : from.next) node.next.push_back(next.text());
+            for (const auto& stack : from.mpls) node.mpls.push_back(report_labels(stack));
+            for (const auto& entry : from.interfaces) node.interfaces.push_back(report_interface(entry));
+            hop.nodes.push_back(std::move(node));
+        }
+        out.hops.push_back(std::move(hop));
     }
     return out;
 }
@@ -271,6 +314,7 @@ void traceroute(const std::string& target, const TraceConfig& config) {
     request.gap_limit = cfg.gap_limit;
     request.dont_fragment = cfg.detect_mtu;
     request.path_mtu = cfg.detect_mtu;
+    request.find_paths = cfg.find_paths;
     request.enrich.rdns = cfg.resolve_dns;
     request.enrich.asn = cfg.as_lookup;
     request.enrich.lookup_timeout = trace::Millis(cfg.dns_timeout_ms);
@@ -333,6 +377,7 @@ void traceroute(const std::string& target, const TraceConfig& config) {
     info.serial_mode = outcome.serial_mode;
     info.enrichment_error = outcome.enrich_error;
     info.path_mtu = to_path_mtu(outcome.path_mtu, hops);
+    info.paths = to_paths(outcome);
     info.analysis = analyze_trace(info, hops);
     {
         std::lock_guard<std::mutex> lock(g_result_mtx);
@@ -345,6 +390,7 @@ void traceroute(const std::string& target, const TraceConfig& config) {
               << outcome_text(outcome, hops, cfg.gap_limit) << '\n';
     const std::string path_mtu = trace_path_mtu_text(info);
     if (!path_mtu.empty()) std::cout << "  " << sanitize(path_mtu) << '\n';
+    for (const auto& line : trace_paths_lines(info.paths)) std::cout << "  " << line << '\n';
     if (outcome.counters.late > 0U)
         std::cout << "  " << outcome.counters.late << " late replies (after their hop was shown; counted in the report)\n";
     if (outcome.serial_mode)

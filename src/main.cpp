@@ -269,6 +269,7 @@ void run_module(const cli::Options& options) {
         config.resolve_dns = !options.no_rdns;
         config.as_lookup = !options.no_asn;
         config.detect_mtu = !options.no_mtu;
+        config.find_paths = options.paths;
         config.protocol = options.protocol == "tcp" ? TraceConfig::TCP_SYN :
                           options.protocol == "udp" ? TraceConfig::UDP : TraceConfig::ICMP;
         traceroute(ip, config);

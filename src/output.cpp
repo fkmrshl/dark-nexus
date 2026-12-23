@@ -40,6 +40,42 @@ std::string trace_path_mtu_text(const TraceReport& info) {
     return text;
 }
 
+std::vector<std::string> trace_paths_lines(const TracePaths& p) {
+    if (p.status.empty() || p.status == "skipped") return {};
+    if (p.status == "failed") return {"Paths: search failed: " + sanitize_display(p.error)};
+    if (std::all_of(p.hops.begin(), p.hops.end(), [](const TracePathHop& h) { return h.nodes.empty(); }))
+        return {"Paths: no hop answered the search"};
+    std::vector<std::string> lines;
+    std::string first;
+    const bool several = std::any_of(p.hops.begin(), p.hops.end(), [](const TracePathHop& h) { return h.nodes.size() > 1U; });
+    if (several) first = "Paths: " + std::to_string(p.routes) + " routes seen with " + std::to_string(p.flows) + " flows";
+    else first = "Paths: one route for all " + std::to_string(p.flows) + " flows, no load balancing seen";
+    if (p.status != "complete") first += " (incomplete)";
+    lines.push_back(std::move(first));
+    std::size_t width = 0;
+    for (const auto& hop : p.hops)
+        if (hop.nodes.size() > 1U)
+            for (const auto& node : hop.nodes) width = std::max(width, sanitize_display(node.addr).size());
+    for (const auto& hop : p.hops) {
+        if (hop.nodes.size() < 2U) continue;
+        bool head = true;
+        for (const auto& node : hop.nodes) {
+            std::string label = "hop " + std::to_string(hop.ttl);
+            if (!head) label.assign(label.size(), ' ');
+            std::string addr = sanitize_display(node.addr);
+            if (addr.size() < width) addr.append(width - addr.size(), ' ');
+            std::string line = "  " + label + "  " + addr + "  " + std::to_string(node.flows) + "/" + std::to_string(hop.flows) + " flows";
+            if (node.reached) line += "  target";
+            for (std::size_t i = 0; i < node.next.size(); ++i) line += (i == 0U ? "  -> " : ", ") + sanitize_display(node.next[i]);
+            if (!node.hostname.empty()) line += "  " + sanitize_display(node.hostname);
+            if (!node.asn.empty()) line += "  " + sanitize_display(node.asn);
+            lines.push_back(std::move(line));
+            head = false;
+        }
+    }
+    return lines;
+}
+
 std::vector<std::string> trace_extension_lines(const TraceResponder& r) {
     std::vector<std::string> lines;
     if (!r.mpls.empty()) {
@@ -297,6 +333,7 @@ void write_trace_text(const ScanResult& r, std::ostream& out) {
     if (r.trace_info) {
         const std::string path_mtu = trace_path_mtu_text(*r.trace_info);
         if (!path_mtu.empty()) out << path_mtu << '\n';
+        for (const auto& line : trace_paths_lines(r.trace_info->paths)) out << line << '\n';
     }
     if (r.trace_info && !r.trace_info->analysis.verdict.empty()) {
         const TraceAnalysis& analysis = r.trace_info->analysis;

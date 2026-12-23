@@ -14,6 +14,10 @@ std::vector<std::string> trace_extension_lines(const TraceResponder& r);
 // One line about the measured path MTU, "" when it was not measured.
 std::string trace_path_mtu_text(const TraceReport& info);
 
+// The result of the path search: a summary line and one line per address of
+// every hop with several; empty when it did not run. Safe for a terminal.
+std::vector<std::string> trace_paths_lines(const TracePaths& paths);
+
 struct SubdomainReportPaths {
     std::string prefix;
     std::string json_path;
@@ -133,7 +137,10 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TraceFinding, ttl, kind, severit
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TraceAnalysis, verdict, summary, findings)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TraceMtuLimit, addr, ttl, mtu)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TracePathMtu, status, mtu, failed, interface_mtu, ttl, probes, limits)
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TraceReport, address, protocol, port, max_hops, probes, parallel_hops, probe_interval_ms, timeout_ms, gap_limit, rate, stop_reason, error, reached, destination_ttl, duration_ms, probes_sent, send_retries, replies, unmatched, duplicates, late, udp_unattributed, serial_mode, enrichment_error, path_mtu, analysis)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TracePathNode, addr, hostname, asn, flows, reached, min_rtt_ms, next, mpls, interfaces)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TracePathHop, ttl, probes, flows, complete, nodes)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TracePaths, status, error, flows, probes, routes, hops)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TraceReport, address, protocol, port, max_hops, probes, parallel_hops, probe_interval_ms, timeout_ms, gap_limit, rate, stop_reason, error, reached, destination_ttl, duration_ms, probes_sent, send_retries, replies, unmatched, duplicates, late, udp_unattributed, serial_mode, enrichment_error, path_mtu, paths, analysis)
 
 inline void to_json(json& j, const PortScanReport& scan) {
     j = json{{"protocol", scan.protocol}, {"open_count", scan.open_count}, {"scanned_count", scan.scanned_count},
