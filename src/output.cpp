@@ -1,4 +1,5 @@
 #include "output.hpp"
+#include "trace_compare.hpp"
 #include "atomic_file.hpp"
 #include "security.hpp"
 #include <algorithm>
@@ -12,6 +13,7 @@
 #include <cstdint>
 #include <ctime>
 #include <limits>
+#include <map>
 #include <sstream>
 #include <string_view>
 #include <sys/file.h>
@@ -73,6 +75,47 @@ std::vector<std::string> trace_paths_lines(const TracePaths& p) {
             head = false;
         }
     }
+    return lines;
+}
+
+std::vector<std::string> trace_filter_lines(const TraceFilterMap& map) {
+    std::vector<std::string> lines;
+    const auto pad = [](std::string text, std::size_t width) {
+        if (text.size() < width) text.append(width - text.size(), ' ');
+        return text;
+    };
+    std::map<int, std::string> addresses;  // per hop: the first one any protocol met
+    std::size_t width = 7;
+    for (const auto& run : map.runs) {
+        for (const auto& hop : run.hops) {
+            std::string& known = addresses[hop.ttl];
+            if (known.empty()) known = hop.addr;
+            width = std::max(width, sanitize_display(known).size());
+        }
+    }
+    std::string head = pad("HOP", 5) + pad("ADDRESS", width + 2U);
+    for (const auto& run : map.runs) head += pad(sanitize_display(trace_run_label(run.protocol, run.port)), 11);
+    lines.push_back(std::move(head));
+    for (const auto& [ttl, addr] : addresses) {
+        std::string line = pad(std::to_string(ttl), 5) + pad(addr.empty() ? "*" : sanitize_display(addr), width + 2U);
+        for (const auto& run : map.runs) {
+            const int row = ttl;
+            const auto hop = std::find_if(run.hops.begin(), run.hops.end(), [row](const TraceFilterHop& h) { return h.ttl == row; });
+            std::string cell = "-";  // this run ended before the hop
+            if (hop != run.hops.end()) {
+                if (!hop->annotation.empty()) cell = sanitize_display(hop->annotation, 9U);
+                else if (hop->reached) cell = "target";
+                else if (hop->addr.empty()) cell = "*";
+                else cell = hop->addr == addr ? "ok" : "other";
+            }
+            line += pad(cell, 11);
+        }
+        lines.push_back(std::move(line));
+    }
+    for (auto& line : lines) line.erase(line.find_last_not_of(' ') + 1U);
+    lines.push_back("");
+    lines.push_back("Filter map: " + sanitize_display(map.summary));
+    for (const auto& finding : map.findings) lines.push_back("  ! " + sanitize_display(finding));
     return lines;
 }
 
@@ -238,6 +281,7 @@ void write_csv_report(const ScanResult& result, std::ostream& out) {
     }
     if (result.port_scan) metadata["port_scan"] = *result.port_scan;
     if (result.trace_info) metadata["trace_info"] = *result.trace_info;
+    if (result.trace_filter) metadata["trace_filter"] = *result.trace_filter;
     csv_row(out, "metadata", result, result.scan_type, result.tool_version, metadata);
     for (const auto& error : result.errors)
         csv_row(out, "error", result, "", error, json::object());
@@ -334,6 +378,9 @@ void write_trace_text(const ScanResult& r, std::ostream& out) {
         const std::string path_mtu = trace_path_mtu_text(*r.trace_info);
         if (!path_mtu.empty()) out << path_mtu << '\n';
         for (const auto& line : trace_paths_lines(r.trace_info->paths)) out << line << '\n';
+    }
+    if (r.trace_filter) {
+        for (const auto& line : trace_filter_lines(*r.trace_filter)) out << line << '\n';
     }
     if (r.trace_info && !r.trace_info->analysis.verdict.empty()) {
         const TraceAnalysis& analysis = r.trace_info->analysis;

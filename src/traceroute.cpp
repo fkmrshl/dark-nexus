@@ -1,6 +1,7 @@
 #include "../include/dark_nexus.hpp"
 #include "../include/security.hpp"
 #include "../include/trace_analyze.hpp"
+#include "../include/trace_compare.hpp"
 #include "../include/trace_runner.hpp"
 
 #include "../include/output.hpp"
@@ -266,6 +267,137 @@ std::string outcome_text(const trace::TraceOutcome& outcome, const std::vector<T
     return "destination not reached";
 }
 
+trace::TraceRequest make_request(const TraceConfig& cfg, const trace::Address& address) {
+    trace::TraceRequest request;
+    request.protocol = wire_protocol(cfg.protocol);
+    request.target = address;
+    request.dport = static_cast<std::uint16_t>(cfg.dst_port);
+    request.max_hops = cfg.max_hops;
+    request.probes = cfg.queries_per_hop;
+    request.window = cfg.parallel_hops;
+    request.probe_interval = trace::Millis(cfg.probe_interval_ms);
+    request.rate = static_cast<double>(cfg.rate);
+    request.timeout = trace::Millis(cfg.timeout_ms);
+    request.gap_limit = cfg.gap_limit;
+    request.dont_fragment = cfg.detect_mtu;
+    request.path_mtu = cfg.detect_mtu;
+    request.find_paths = cfg.find_paths;
+    request.enrich.rdns = cfg.resolve_dns;
+    request.enrich.asn = cfg.as_lookup;
+    request.enrich.lookup_timeout = trace::Millis(cfg.dns_timeout_ms);
+    // c-ares doubles the per-try timeout each round and randomizes it down to
+    // half, so `tries` tries last at least timeout * 2^(tries-1): pick enough
+    // tries that the resolver keeps trying until the lookup deadline.
+    request.enrich.resolver_timeout_ms = std::min(1000, cfg.dns_timeout_ms);
+    request.enrich.resolver_tries = 2;
+    while (request.enrich.resolver_tries < 4 &&
+           (request.enrich.resolver_timeout_ms << (request.enrich.resolver_tries - 1)) < cfg.dns_timeout_ms)
+        ++request.enrich.resolver_tries;
+    return request;
+}
+
+// The report is built from the rows as they stand at the end: replies that
+// arrived after a hop was printed show up as `late` there.
+TraceRun to_run(const TraceConfig& cfg, const std::string& target_ip, const trace::TraceOutcome& outcome) {
+    TraceRun run;
+    run.hops.reserve(outcome.rows.size());
+    for (const auto& row : outcome.rows) run.hops.push_back(to_trace_hop(row, cfg.detect_mtu));
+    TraceReport& info = run.info;
+    info.address = target_ip;
+    info.protocol = proto_key(cfg.protocol);
+    info.port = cfg.protocol == TraceConfig::ICMP ? 0 : cfg.dst_port;
+    info.max_hops = cfg.max_hops;
+    info.probes = cfg.queries_per_hop;
+    info.parallel_hops = cfg.parallel_hops;
+    info.probe_interval_ms = cfg.probe_interval_ms;
+    info.timeout_ms = cfg.timeout_ms;
+    info.gap_limit = cfg.gap_limit;
+    info.rate = cfg.rate;
+    info.stop_reason = trace::stop_reason_name(outcome.reason);
+    info.error = outcome.error;
+    info.reached = outcome.reached;
+    info.destination_ttl = outcome.dest_ttl;
+    info.duration_ms = outcome.duration_ms;
+    info.probes_sent = outcome.counters.sent;
+    info.send_retries = outcome.counters.send_retries;
+    info.replies = outcome.counters.replies;
+    info.unmatched = outcome.counters.unmatched;
+    info.duplicates = outcome.counters.duplicates;
+    info.late = outcome.counters.late;
+    info.udp_unattributed = outcome.counters.udp_unattributed;
+    info.serial_mode = outcome.serial_mode;
+    info.enrichment_error = outcome.enrich_error;
+    info.path_mtu = to_path_mtu(outcome.path_mtu, run.hops);
+    info.paths = to_paths(outcome);
+    info.analysis = analyze_trace(info, run.hops);
+    return run;
+}
+
+void store_run(const TraceRun& run, std::optional<TraceFilterMap> filter) {
+    std::lock_guard<std::mutex> lock(g_result_mtx);
+    g_result.trace = run.hops;
+    g_result.trace_info = run.info;
+    g_result.trace_filter = std::move(filter);
+    if (g_result.resolved_ip.empty()) g_result.resolved_ip = run.info.address;
+}
+
+void print_analysis(const TraceAnalysis& analysis) {
+    if (analysis.verdict.empty()) return;
+    std::cout << "\n  Analysis: " << sanitize(analysis.summary) << '\n';
+    for (const auto& finding : analysis.findings) {
+        std::cout << (finding.severity == "warning" ? "    ! " : "    - ");
+        if (finding.ttl > 0) std::cout << "hop " << finding.ttl << ": ";
+        std::cout << sanitize(finding.text) << '\n';
+    }
+}
+
+// Traces the target with every protocol in turn, never in parallel: routers
+// limit their ICMP errors per destination, so the runs would starve each other.
+void trace_filter_map(const std::string& target, const std::string& target_ip, const trace::Address& address,
+                      const TraceConfig& config) {
+    struct Probe {
+        TraceConfig::Protocol protocol;
+        int port;
+    };
+    std::vector<Probe> probes = {{TraceConfig::ICMP, 0}};
+    probes.push_back({TraceConfig::UDP, config.protocol == TraceConfig::UDP ? config.dst_port : 33434});
+    if (config.protocol == TraceConfig::TCP_SYN && config.dst_port != 80 && config.dst_port != 443)
+        probes.push_back({TraceConfig::TCP_SYN, config.dst_port});
+    probes.push_back({TraceConfig::TCP_SYN, 80});
+    probes.push_back({TraceConfig::TCP_SYN, 443});
+
+    print_header("Filter map · " + sanitize(target));
+    std::cout << "  " << target_ip << "  " << config.max_hops << " hops  " << config.queries_per_hop << " probes/hop  "
+              << config.timeout_ms << " ms timeout  " << config.rate << " probes/s\n\n";
+    std::vector<TraceRun> runs;
+    std::string error;
+    for (const Probe& probe : probes) {
+        TraceConfig cfg = config;
+        cfg.protocol = probe.protocol;
+        if (probe.port != 0) cfg.dst_port = probe.port;
+        trace::TraceRequest request = make_request(cfg, address);
+        request.path_mtu = false;
+        request.find_paths = false;
+        const trace::TraceOutcome outcome = trace::run_trace(request, {}, g_cancel_token.cancelled);
+        runs.push_back(to_run(cfg, target_ip, outcome));
+        std::cout << "  " << std::left << std::setw(12) << trace_run_label(runs.back().info.protocol, runs.back().info.port)
+                  << outcome_text(outcome, runs.back().hops, cfg.gap_limit) << '\n'
+                  << std::flush;
+        if (outcome.reason == trace::StopReason::Error) error = outcome.error;
+        if (outcome.reason == trace::StopReason::Error || outcome.reason == trace::StopReason::Cancelled) break;
+    }
+    const TraceFilterMap map = build_filter_map(runs);
+    // The hop table of the report: the first protocol that gets through.
+    const auto best = std::find_if(runs.begin(), runs.end(), [](const TraceRun& run) { return run.info.reached; });
+    store_run(best != runs.end() ? *best : runs.front(), map);
+
+    std::cout << '\n';
+    for (const auto& line : trace_filter_lines(map)) std::cout << "  " << line << '\n';
+    std::cout << std::flush;
+    LOG_INFO("traceroute", "filter map done target=" + sanitize(target) + " runs=" + std::to_string(runs.size()));
+    if (!error.empty()) throw std::runtime_error("traceroute stopped: " + sanitize(error));
+}
+
 }  // namespace
 
 void traceroute(const std::string& target) {
@@ -301,31 +433,10 @@ void traceroute(const std::string& target, const TraceConfig& config) {
                                      std::string(std::strerror(errno)));
     }
 
-    trace::TraceRequest request;
-    request.protocol = wire_protocol(cfg.protocol);
-    request.target = address;
-    request.dport = static_cast<std::uint16_t>(cfg.dst_port);
-    request.max_hops = cfg.max_hops;
-    request.probes = cfg.queries_per_hop;
-    request.window = cfg.parallel_hops;
-    request.probe_interval = trace::Millis(cfg.probe_interval_ms);
-    request.rate = static_cast<double>(cfg.rate);
-    request.timeout = trace::Millis(cfg.timeout_ms);
-    request.gap_limit = cfg.gap_limit;
-    request.dont_fragment = cfg.detect_mtu;
-    request.path_mtu = cfg.detect_mtu;
-    request.find_paths = cfg.find_paths;
-    request.enrich.rdns = cfg.resolve_dns;
-    request.enrich.asn = cfg.as_lookup;
-    request.enrich.lookup_timeout = trace::Millis(cfg.dns_timeout_ms);
-    // c-ares doubles the per-try timeout each round and randomizes it down to
-    // half, so `tries` tries last at least timeout * 2^(tries-1): pick enough
-    // tries that the resolver keeps trying until the lookup deadline.
-    request.enrich.resolver_timeout_ms = std::min(1000, cfg.dns_timeout_ms);
-    request.enrich.resolver_tries = 2;
-    while (request.enrich.resolver_tries < 4 &&
-           (request.enrich.resolver_timeout_ms << (request.enrich.resolver_tries - 1)) < cfg.dns_timeout_ms)
-        ++request.enrich.resolver_tries;
+    if (cfg.filter_map) {
+        trace_filter_map(target, target_ip, address, cfg);
+        return;
+    }
 
     print_header("Traceroute · " + sanitize(target));
     std::cout << "  " << target_ip << "  " << proto_label(cfg.protocol);
@@ -343,51 +454,14 @@ void traceroute(const std::string& target, const TraceConfig& config) {
         ++printed;
         if (hop.responders.empty() && hop.sent > 0) ++timeouts;
     };
-    const trace::TraceOutcome outcome = trace::run_trace(request, sink, g_cancel_token.cancelled);
+    const trace::TraceOutcome outcome = trace::run_trace(make_request(cfg, address), sink, g_cancel_token.cancelled);
 
-    // The report is built from the rows as they stand at the end: replies that
-    // arrived after a hop was printed show up as `late` there.
-    std::vector<TraceHop> hops;
-    hops.reserve(outcome.rows.size());
-    for (const auto& row : outcome.rows) hops.push_back(to_trace_hop(row, cfg.detect_mtu));
-
-    TraceReport info;
-    info.address = target_ip;
-    info.protocol = proto_key(cfg.protocol);
-    info.port = cfg.protocol == TraceConfig::ICMP ? 0 : cfg.dst_port;
-    info.max_hops = cfg.max_hops;
-    info.probes = cfg.queries_per_hop;
-    info.parallel_hops = cfg.parallel_hops;
-    info.probe_interval_ms = cfg.probe_interval_ms;
-    info.timeout_ms = cfg.timeout_ms;
-    info.gap_limit = cfg.gap_limit;
-    info.rate = cfg.rate;
-    info.stop_reason = trace::stop_reason_name(outcome.reason);
-    info.error = outcome.error;
-    info.reached = outcome.reached;
-    info.destination_ttl = outcome.dest_ttl;
-    info.duration_ms = outcome.duration_ms;
-    info.probes_sent = outcome.counters.sent;
-    info.send_retries = outcome.counters.send_retries;
-    info.replies = outcome.counters.replies;
-    info.unmatched = outcome.counters.unmatched;
-    info.duplicates = outcome.counters.duplicates;
-    info.late = outcome.counters.late;
-    info.udp_unattributed = outcome.counters.udp_unattributed;
-    info.serial_mode = outcome.serial_mode;
-    info.enrichment_error = outcome.enrich_error;
-    info.path_mtu = to_path_mtu(outcome.path_mtu, hops);
-    info.paths = to_paths(outcome);
-    info.analysis = analyze_trace(info, hops);
-    {
-        std::lock_guard<std::mutex> lock(g_result_mtx);
-        g_result.trace = hops;
-        g_result.trace_info = info;
-        if (g_result.resolved_ip.empty()) g_result.resolved_ip = target_ip;
-    }
+    const TraceRun run = to_run(cfg, target_ip, outcome);
+    const TraceReport& info = run.info;
+    store_run(run, std::nullopt);
 
     std::cout << "\n  " << printed << " hops  " << timeouts << " timeouts  "
-              << outcome_text(outcome, hops, cfg.gap_limit) << '\n';
+              << outcome_text(outcome, run.hops, cfg.gap_limit) << '\n';
     const std::string path_mtu = trace_path_mtu_text(info);
     if (!path_mtu.empty()) std::cout << "  " << sanitize(path_mtu) << '\n';
     for (const auto& line : trace_paths_lines(info.paths)) std::cout << "  " << line << '\n';
@@ -397,14 +471,7 @@ void traceroute(const std::string& target, const TraceConfig& config) {
         std::cout << "  open UDP port: hops after the last router were probed one at a time\n";
     if (!outcome.enrich_error.empty())
         std::cout << "  name and AS lookups unavailable: " << sanitize(outcome.enrich_error) << '\n';
-    if (!info.analysis.verdict.empty()) {
-        std::cout << "\n  Analysis: " << sanitize(info.analysis.summary) << '\n';
-        for (const auto& finding : info.analysis.findings) {
-            std::cout << (finding.severity == "warning" ? "    ! " : "    - ");
-            if (finding.ttl > 0) std::cout << "hop " << finding.ttl << ": ";
-            std::cout << sanitize(finding.text) << '\n';
-        }
-    }
+    print_analysis(info.analysis);
     std::cout << std::flush;
     LOG_INFO("traceroute", "done target=" + sanitize(target) + " hops=" + std::to_string(printed) +
                                " stop=" + trace::stop_reason_name(outcome.reason));

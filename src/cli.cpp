@@ -388,6 +388,9 @@ Options parse(const std::vector<std::string>& args) {
         } else if (flag == "--no-asn") {
             switch_option(options.no_asn, "no-asn");
             scope("traceroute");
+        } else if (flag == "--filter-map") {
+            switch_option(options.filter_map, "filter-map");
+            scope("traceroute");
         } else if (flag == "--paths") {
             switch_option(options.paths, "paths");
             scope("traceroute");
@@ -485,6 +488,7 @@ Options parse(const std::vector<std::string>& args) {
     }
     if (seen.count("rate"))
         options.rate = integer(rate_text, 1, options.module == "traceroute" ? 1000 : 100000, "--rate");
+    if (options.filter_map && options.paths) throw Error("--filter-map conflicts with --paths");
     if (options.module == "traceroute") {
         if (!seen.count("dns-timeout")) options.dns_timeout_ms = 2000;
         if (options.protocol == "tcp" && !seen.count("destination-port")) options.destination_port = 80;
@@ -638,6 +642,8 @@ std::string help(const std::string& module) {
             << "      --no-mtu             Do not set DF; skip path MTU discovery\n"
             << "      --paths              Then look for parallel paths (load balancing), 6 or more\n"
             << "                         flows per hop\n"
+            << "      --filter-map         Trace with ICMP, UDP and TCP (80, 443) in turn and show\n"
+            << "                         where each protocol is filtered; conflicts with --paths\n"
             << "\nExample: dark-nexus --traceroute 192.0.2.1 --protocol udp --max-hops 20\n";
     } else if (module.empty()) {
         out << "\nExamples\n"

@@ -18,6 +18,10 @@ std::string trace_path_mtu_text(const TraceReport& info);
 // every hop with several; empty when it did not run. Safe for a terminal.
 std::vector<std::string> trace_paths_lines(const TracePaths& paths);
 
+// Filter map: a table (one row per hop, one column per protocol), the summary
+// and the findings. Safe for a terminal.
+std::vector<std::string> trace_filter_lines(const TraceFilterMap& map);
+
 struct SubdomainReportPaths {
     std::string prefix;
     std::string json_path;
@@ -141,6 +145,9 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TracePathNode, addr, hostname, a
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TracePathHop, ttl, probes, flows, complete, nodes)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TracePaths, status, error, flows, probes, routes, hops)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TraceReport, address, protocol, port, max_hops, probes, parallel_hops, probe_interval_ms, timeout_ms, gap_limit, rate, stop_reason, error, reached, destination_ttl, duration_ms, probes_sent, send_retries, replies, unmatched, duplicates, late, udp_unattributed, serial_mode, enrichment_error, path_mtu, paths, analysis)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TraceFilterHop, ttl, addr, annotation, reached)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TraceFilterRun, protocol, port, outcome, ttl, addr, annotation, hops)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TraceFilterMap, summary, findings, runs)
 
 inline void to_json(json& j, const PortScanReport& scan) {
     j = json{{"protocol", scan.protocol}, {"open_count", scan.open_count}, {"scanned_count", scan.scanned_count},
@@ -214,6 +221,7 @@ namespace nlohmann {
             }
             if (r.port_scan) j["port_scan"] = *r.port_scan;
             if (r.trace_info) j["trace_info"] = *r.trace_info;
+            if (r.trace_filter) j["trace_filter"] = *r.trace_filter;
         }
         static void from_json(const json& j, ScanResult& r) {
             j.at("schema_version").get_to(r.schema_version);
@@ -253,6 +261,12 @@ namespace nlohmann {
                 r.trace_info = trace_info->get<TraceReport>();
             } else {
                 r.trace_info.reset();
+            }
+            const auto trace_filter = j.find("trace_filter");
+            if (trace_filter != j.end() && !trace_filter->is_null()) {
+                r.trace_filter = trace_filter->get<TraceFilterMap>();
+            } else {
+                r.trace_filter.reset();
             }
             j.at("dns_records").get_to(r.dns_records);
         }

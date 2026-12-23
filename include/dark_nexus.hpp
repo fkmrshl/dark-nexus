@@ -289,6 +289,44 @@ struct TraceReport {
     TraceAnalysis analysis;
 };
 
+// Which protocols get through to a target (--filter-map).
+struct TraceFilterHop {
+    int ttl = 0;
+    std::string addr;             // "" when silent
+    std::string annotation;
+    bool reached = false;
+};
+
+struct TraceFilterRun {
+    std::string protocol;         // icmp, udp, tcp
+    int port = 0;
+    // reached, rejected, unreachable, silent (nothing after hop `ttl`), not_reached (hop limit), no_reply, incomplete
+    std::string outcome;
+    int ttl = 0;                  // where it ends: the target, the rejecting router or the last one that answered
+    std::string addr;
+    std::string annotation;
+    std::vector<TraceFilterHop> hops;
+};
+
+struct TraceFilterMap {
+    std::string summary;
+    std::vector<std::string> findings;
+    std::vector<TraceFilterRun> runs;
+};
+
+// What changed since an earlier trace (--compare).
+struct TraceChange {
+    std::string kind;             // settings, target, length, hop_*, rtt, loss, mtu
+    int ttl_before = 0;           // 0: not about one hop
+    int ttl_after = 0;
+    std::string text;
+};
+
+struct TraceDiff {
+    std::string summary;
+    std::vector<TraceChange> changes;
+};
+
 // Generated candidates skipped before any candidate DNS query, by reason.
 struct SubdomainSkipStats {
     uint64_t wildcard = 0;       // confirmed wildcard scope
@@ -378,6 +416,8 @@ struct ScanResult {
     SubdomainDnsStats subdomain_dns;
     std::vector<TraceHop> trace;
     std::optional<TraceReport> trace_info;
+    std::optional<TraceFilterMap> trace_filter;
+    std::optional<TraceDiff> trace_diff;
     std::vector<std::string> dns_records;
     std::vector<std::string> whois_records;
 

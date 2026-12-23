@@ -260,6 +260,8 @@ void valid_cases() {
           "traceroute protocol default port");
     check(cli::parse({"--traceroute", "192.0.2.1", "--probe-interval=0"}).probe_interval_ms == 0,
           "traceroute accepts --probe-interval=0");
+    check(cli::parse({"--traceroute", "192.0.2.1", "--filter-map"}).filter_map && !trace_defaults.filter_map, "filter map flag");
+    rejects({"--traceroute", "192.0.2.1", "--filter-map", "--paths"}, "filter map with paths");
     check(cli::help().find('\033') == std::string::npos &&
               cli::modules().find('\033') == std::string::npos, "plain help and catalog");
     check(cli::help("portscan").find("--retries") != std::string::npos &&
@@ -298,7 +300,7 @@ void valid_cases() {
         {"traceroute", "--timeout", "10"}, {"traceroute", "--destination-port", "80"},
         {"traceroute", "--no-rdns", nullptr}, {"traceroute", "--no-asn", nullptr},
         {"traceroute", "--no-mtu", nullptr},
-        {"traceroute", "--paths", nullptr},
+        {"traceroute", "--paths", nullptr}, {"traceroute", "--filter-map", nullptr},
         {"traceroute", "--ipv4", nullptr}, {"traceroute", "--ipv6", nullptr},
         {"traceroute", "--probe-interval", "0"}, {"traceroute", "--gap-limit", "1"},
         {"traceroute", "--rate", "10"}, {"traceroute", "--dns-timeout", "100"},
@@ -508,7 +510,7 @@ void invalid_cases() {
             {"--no-permutations", ""}, {"--no-enrich", ""}, {"--no-deep-passive", ""},
             {"--protocol", "tcp"}, {"--max-hops", "2"}, {"--probes", "2"},
             {"--parallel-hops", "2"}, {"--destination-port", "80"},
-            {"--no-rdns", ""}, {"--no-asn", ""}, {"--no-mtu", ""}, {"--paths", ""},
+            {"--no-rdns", ""}, {"--no-asn", ""}, {"--no-mtu", ""}, {"--paths", ""}, {"--filter-map", ""},
             {"--probe-interval", "10"}, {"--gap-limit", "2"}}) {
         std::vector<std::string> args {"--whois", "x", item.first};
         if (!item.second.empty()) args.push_back(item.second);

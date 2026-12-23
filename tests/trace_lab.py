@@ -458,7 +458,8 @@ def sc_paths(lab, v6):
         sh("sysctl", "-qw", "net.ipv6.fib_multipath_hash_policy=1", netns="r1")
     target = TARGET6 if v6 else TARGET
     hop2 = {V6_R2, V6_R2B} if v6 else {R2, "192.0.2.18"}
-    quick = ["--max-hops", "10", "--probe-interval", "300", "--paths", "--no-mtu"]
+    # r3 sends one ICMP error per second after a burst: probing much faster runs into the limit.
+    quick = ["--max-hops", "10", "--probe-interval", "900", "--paths", "--no-mtu"]
     for protocol in ("udp", "tcp"):
         # The stopping rule may miss a router: with two, all 6 flows take the
         # same one in 3% of the searches. Four times in a row is a defect.
@@ -508,6 +509,38 @@ def sc_paths_single(lab):
     finally:
         responder.kill()
         responder.wait()
+
+
+def filter_map(run):
+    m = run.report.get("trace_filter") or {}
+    return {(r["protocol"], r["port"]): (r["outcome"], r["ttl"], r["addr"]) for r in m.get("runs", [])}
+
+
+def sc_filter_map(lab):
+    """UDP dropped and TCP 443 rejected at r2; ICMP and TCP 80 get through."""
+    build_topology()
+    nft("r2", "forward", "ip daddr %s udp dport 33434 drop" % TARGET)
+    nft("r2", "forward", "ip daddr %s tcp dport 443 reject with icmp type admin-prohibited" % TARGET)
+    run = lab.trace(*FAST, "--max-hops", "10", "--gap-limit", "3", "--filter-map", timeout=90)
+    got = filter_map(run)
+    expect(got == {("icmp", 0): ("reached", 4, TARGET), ("udp", 33434): ("silent", 2, R2),
+                   ("tcp", 80): ("reached", 4, TARGET), ("tcp", 443): ("rejected", 2, R2)}, run, "filter map %s" % got)
+    summary = run.report["trace_filter"]["summary"]
+    expect(summary == "ICMP and TCP 80 reach the target; UDP 33434 and TCP 443 do not.", run, summary)
+    expect("Filter map: " + summary in run.stdout and "TCP 443: hop 2 (%s) rejects it (!X)." % R2 in run.stdout, run,
+           "filter map on the terminal")
+    expect(run.info.get("protocol") == "icmp" and len(run.hops) == 4, run, "hop table of the first run that got through")
+    expect("path_mtu" in run.info and path_mtu(run).get("status") == "skipped", run, "no MTU phase in a filter map")
+
+
+def sc_v6_filter_map(lab):
+    build_topology6()
+    run = lab.trace(*FAST, "--max-hops", "10", "--filter-map", "--protocol", "tcp", "--destination-port", "8443",
+                    target=TARGET6, timeout=90)
+    got = filter_map(run)
+    expect(sorted(got) == [("icmp", 0), ("tcp", 80), ("tcp", 443), ("tcp", 8443), ("udp", 33434)], run, "runs %s" % got)
+    expect(set(got.values()) == {("reached", 4, TARGET6)}, run, "every protocol reaches the target: %s" % got)
+    expect("no filter seen" in run.stdout, run, "summary on the terminal")
 
 
 def sc_udp_open(lab, reply="b'pong'"):
@@ -1038,6 +1071,8 @@ SCENARIOS = {
     "paths": lambda lab: sc_paths(lab, False),
     "paths-single": sc_paths_single,
     "v6-paths": lambda lab: sc_paths(lab, True),
+    "filter-map": sc_filter_map,
+    "v6-filter-map": sc_v6_filter_map,
     "v6-base-icmp": lambda lab: sc_v6_base(lab, "icmp"),
     "v6-base-udp": lambda lab: sc_v6_base(lab, "udp"),
     "v6-base-tcp": lambda lab: sc_v6_base(lab, "tcp"),

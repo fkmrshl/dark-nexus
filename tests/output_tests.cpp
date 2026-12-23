@@ -427,6 +427,32 @@ bool test_trace_reports() {
     }
     check(text.find("\nPath MTU 1400 (limited after hop 2)\n") != std::string::npos, "text path MTU");
     {
+        check(!result.trace_filter && !encoded.contains("trace_filter"), "no filter map without --filter-map");
+        TraceFilterMap map;
+        map.summary = "ICMP reaches the target; TCP 443 does not.";
+        map.findings = {"TCP 443: hop 2 (192.0.2.6) rejects it (!X)\x1b[2J."};
+        map.runs = {{"icmp", 0, "reached", 4, "203.0.113.10", "",
+                     {{1, "192.0.2.2", "", false}, {2, "192.0.2.6", "", false}, {3, "", "", false}, {4, "203.0.113.10", "", true}}},
+                    {"tcp", 443, "rejected", 2, "192.0.2.6", "!X", {{1, "192.0.2.3", "", false}, {2, "192.0.2.6", "!X", false}}}};
+        const std::vector<std::string> expected = {
+            "HOP  ADDRESS       ICMP       TCP 443", "1    192.0.2.2     ok         other", "2    192.0.2.6     ok         !X",
+            "3    *             *          -", "4    203.0.113.10  target     -", "",
+            "Filter map: ICMP reaches the target; TCP 443 does not.", "  ! TCP 443: hop 2 (192.0.2.6) rejects it (!X)."};
+        check(trace_filter_lines(map) == expected, "filter map table");
+        ScanResult mapped = result;
+        mapped.trace_filter = map;
+        const json j = mapped;
+        const auto back = j.get<ScanResult>();
+        check(back.trace_filter && json(back) == j && back.trace_filter->runs[1].hops[1].annotation == "!X", "filter map round trip");
+        json without = j;
+        without["trace_filter"] = nullptr;
+        check(!without.get<ScanResult>().trace_filter, "null filter map");
+        std::ostringstream map_txt, map_csv;
+        check(OutputWriter::write_stream(mapped, map_txt, "txt") && OutputWriter::write_stream(mapped, map_csv, "csv") &&
+                  map_txt.str().find("\n2    192.0.2.6     ok         !X\n") != std::string::npos &&
+                  map_csv.str().find("trace_filter") != std::string::npos, "filter map in text and csv");
+    }
+    {
         TraceReport m = info;
         const auto line = [&](TracePathMtu value) {
             m.path_mtu = std::move(value);

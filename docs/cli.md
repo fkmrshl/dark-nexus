@@ -319,6 +319,7 @@ dark-nexus --traceroute 127.0.0.1 --protocol tcp --destination-port 8080 \
 | `--no-rdns` | Skip all reverse DNS requests and omit the hostname column |
 | `--no-asn` | Skip all ASN requests and omit the ASN column |
 | `--paths` | After the trace, look for parallel paths behind load balancers; off by default |
+| `--filter-map` | Trace with ICMP, UDP and TCP in turn and show where each is filtered; conflicts with `--paths` |
 | `--no-mtu` | Do not set the DF bit and skip path MTU discovery |
 
 All traceroute protocols require raw socket access through effective `CAP_NET_RAW` to receive intermediate-hop ICMP replies. Run the installed executable as a regular user with the file capability for this workflow. Traceroute also keeps raw socket access when started with `sudo`. TCP probes are sent and their replies received on raw sockets as well.
@@ -354,6 +355,22 @@ Paths: 2 routes seen with 11 flows
 ```
 
 JSON reports keep it in `trace_info.paths`: `status` (`complete`, `partial`, `failed`, `skipped`), `error`, `flows`, `probes`, `routes` and `hops` with their `nodes` (`addr`, `hostname`, `asn`, `flows`, `reached`, `min_rtt_ms`, `next`, and every distinct MPLS stack and RFC 5837 interface the address reported). `partial` means that some hop got fewer answers than the rule asks for, or that the search was stopped. An address without `next` that is not the destination: no flow through it was answered at the hop after.
+
+`--filter-map` traces the target with ICMP, UDP (`--destination-port` with `--protocol udp`, otherwise 33434) and TCP 80 and 443 (plus `--destination-port` with `--protocol tcp`) one after another, without the path MTU, and compares where each protocol ends. The runs never overlap, because routers limit their ICMP errors. A run takes about as long as a normal trace. The table has one row per hop and one column per protocol: `ok` (the address in the row answered), `other` (another address answered), `*` (silent), `!X` and similar (the hop rejected it), `target`, or `-` (the run ended before this hop):
+
+```text
+HOP  ADDRESS       ICMP       UDP 33434  TCP 80     TCP 443
+1    192.0.2.2     ok         ok         ok         ok
+2    192.0.2.6     ok         ok         ok         ok
+3    192.0.2.10    ok         *          ok         !X
+4    203.0.113.10  target     *          target     -
+
+Filter map: ICMP and TCP 80 reach the target; UDP 33434 and TCP 443 do not.
+  ! UDP 33434: nothing answers after hop 2 (192.0.2.6), while others get answers up to hop 4: a filter there drops it.
+  ! TCP 443: hop 2 (192.0.2.6) rejects it (!X).
+```
+
+A router rejects the probes meant for the hops after it, so the mark stands one row below the hop that the finding names. Silence is not proof of a filter: a target that ignores a protocol looks the same as a filter right before it. JSON reports keep the comparison in `trace_filter` (`summary`, `findings` and `runs`, each with `protocol`, `port`, `outcome`, `ttl`, `addr`, `annotation` and `hops`; `outcome` is `reached`, `rejected`, `unreachable`, `silent`, `not_reached`, `no_reply` or `incomplete`). `trace` and `trace_info` hold the first run that reached the target, or the ICMP run.
 
 JSON reports record the reason in `trace_info.stop_reason`. Routers limit Destination Unreachable messages too, and Linux charges a routing error twice against that limit, so repeated traces to an unreachable network can show loss on the last row.
 

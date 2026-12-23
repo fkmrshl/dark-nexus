@@ -46,7 +46,7 @@ struct Options {
     int max_hops = 40, probes = 3, parallel_hops = 16;
     int probe_interval_ms = 1000, gap_limit = 5;
     int destination_port = 33434;
-    bool no_rdns = false, no_asn = false, no_mtu = false, paths = false;
+    bool no_rdns = false, no_asn = false, no_mtu = false, paths = false, filter_map = false;
 };
 
 // Arguments exclude argv[0]. Parsing and validation perform no network or file I/O.
