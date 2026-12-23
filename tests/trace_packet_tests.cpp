@@ -594,7 +594,11 @@ void rfc5837_interfaces() {
         iio_object(0x04, Bytes{0, 3, 0, 0, 1, 2, 3, 4}),             // unknown AFI
         iio_object(0x04, Bytes{0, 2, 0, 0, 1, 2, 3, 4}),             // IPv6 cut short
         iio_object(0x02, iio_name("ab", 0)),                         // name length 0
-        iio_object(0x02, Bytes{3, 'a', 'b'}),                        // name length not a multiple of 4
+        iio_object(0x02, Bytes{3, 'a', 'b'}),                        // name length below 4
+        iio_object(0x02, Bytes{5, 'e', 't', 'h', '0'}),              // not a multiple of 4, fits exactly
+        iio_object(0x02, Bytes{6, 'e', 't', 'h', '0', 0}),           // same, NUL padded
+        iio_object(0x04, Bytes{0, 1, 0}),                            // address header cut short
+        iio_object(0x04, Bytes{0, 1, 0, 0, 192, 0, 2}),              // IPv4 cut short
         iio_object(0x02, long_name),                                 // name length 68 > 64
         iio_object(0x02, Bytes{8, 'e', 't', 'h'}),                   // name past the object
         iio_object(0x00, {}),                                        // no flags at all
@@ -606,6 +610,16 @@ void rfc5837_interfaces() {
         CHECK(m.extensions.interfaces.size() == 1U &&
               m.extensions.interfaces[0].role == trace::InterfaceRole::Outgoing);
     }
+
+    // Reserved address bytes are ignored on receipt.
+    parse(iio_object(0x04, Bytes{0, 1, 0xFF, 0xFF, 192, 0, 2, 6}));
+    CHECK(m.extensions.interfaces.size() == 1U && m.extensions.interfaces[0].afi == trace::kAfiIpv4 &&
+          m.extensions.interfaces[0].addr[3] == 6U);
+
+    // A malformed object does not use up its role for a later valid one.
+    parse(cat({iio_object(0x08, {}), iio_object(0x08, u32(9))}));
+    CHECK(m.extensions.objects == 2U && m.extensions.interfaces.size() == 1U &&
+          m.extensions.interfaces[0].ifindex == 9U);
 
     // One object per role: a repeated role is ignored, so at most four remain.
     parse(cat({iio_object(0x08, u32(1)), iio_object(0x48, u32(2)), iio_object(0x88, u32(3)),
@@ -725,37 +739,82 @@ void mutation_fuzz() {
 
 }  // namespace
 
-// Mutations inside the extension structure with the checksum zeroed (allowed
-// with the RFC 4884 length), so the object walk and the RFC 5837 parser see
-// the damaged bytes instead of a checksum failure.
+// What any accepted interface object must satisfy, whatever the input was.
+void check_interface(const trace::InterfaceInfo& i) {
+    CHECK(i.has_ifindex || i.afi != 0U || i.has_name || i.has_mtu);
+    CHECK(i.afi == 0U || i.afi == trace::kAfiIpv4 || i.afi == trace::kAfiIpv6);
+    CHECK(i.name.size() <= trace::kMaxInterfaceName && i.name.find('\0') == std::string::npos);
+    CHECK(i.has_name || i.name.empty());
+}
+
+Bytes mutate(Bytes b, std::mt19937& rng, std::size_t keep) {
+    const auto mutations = static_cast<unsigned>(1U + rng() % 4U);
+    for (unsigned i = 0; i < mutations; ++i) {
+        if (b.size() <= keep) b.resize(keep + 1U, 0);
+        switch (rng() % 4U) {
+            case 0:
+            case 1: b[keep + rng() % (b.size() - keep)] = static_cast<std::uint8_t>(rng()); break;
+            case 2: b.resize(keep + rng() % (b.size() - keep + 1U)); break;
+            default: b.resize(b.size() + rng() % 40U, static_cast<std::uint8_t>(rng()));
+        }
+    }
+    return b;
+}
+
+// Mutations inside the extension structure. The checksum is zeroed (allowed
+// with the RFC 4884 length) or made valid again (strict mode demands one), so
+// the object walk and the RFC 5837 parser see the damaged bytes instead of a
+// checksum failure.
 void extension_fuzz() {
     std::mt19937 rng(0x5837A1B2U);
     const Bytes seed = cat({mpls_object({mpls_entry(24005, 0, true, 1)}),
                             iio_object(0x0F, cat({u32(3), iio_addr4(kRouter), iio_name("eth1", 20), u32(1500)})),
                             iio_object(0x89, cat({u32(7), u32(9000)})),
                             iio_object(0x46, cat({Bytes{0, 2, 0, 0}, Bytes(16, 0xAB), iio_name("lo", 4)}))});
+    std::size_t accepted[2] = {0, 0};
     for (int iteration = 0; iteration < 300000; ++iteration) {
-        Bytes ext = extension(seed);
-        const auto mutations = static_cast<unsigned>(1U + rng() % 4U);
-        for (unsigned i = 0; i < mutations; ++i) {
-            switch (rng() % 3U) {
-                case 0: ext[4U + rng() % (ext.size() - 4U)] = static_cast<std::uint8_t>(rng()); break;
-                case 1: ext.resize(4U + rng() % (ext.size() - 3U)); break;
-                default: ext.resize(ext.size() + rng() % 40U, static_cast<std::uint8_t>(rng()));
-            }
-            if (ext.size() <= 4U) ext.resize(5U, 0);
-        }
+        const bool strict = iteration % 2 == 1;
+        Bytes ext = mutate(extension(seed), rng, 4U);
         set16(ext, 2, 0);
+        if (strict) {
+            const std::uint16_t sum = trace::internet_checksum(ext.data(), ext.size());
+            set16(ext, 2, sum == 0U ? 0xFFFFU : sum);
+        }
         auto buf = exact_copy(ext, ext.size());
         trace::IcmpExtensions out;
-        if (trace::parse_icmp_extensions(trace::ByteReader(buf.get(), ext.size()), false, out)) {
-            CHECK(out.present && out.interfaces.size() <= trace::kMaxInterfaceObjects);
-            for (const auto& i : out.interfaces) CHECK(i.name.size() <= trace::kMaxInterfaceName);
+        out.objects = 777U;
+        if (!trace::parse_icmp_extensions(trace::ByteReader(buf.get(), ext.size()), strict, out)) {
+            CHECK(!out.present && out.objects == 777U && out.interfaces.empty());
+            continue;
         }
-        trace::InterfaceInfo info;
-        const std::size_t payload = ext.size() - 4U;
-        trace::parse_interface_info(static_cast<std::uint8_t>(rng()), trace::ByteReader(buf.get() + 4, payload), info);
+        CHECK(out.present && out.interfaces.size() <= trace::kMaxInterfaceObjects);
+        for (std::size_t i = 0; i < out.interfaces.size(); ++i) {
+            check_interface(out.interfaces[i]);
+            for (std::size_t j = 0; j < i; ++j) CHECK(out.interfaces[j].role != out.interfaces[i].role);
+        }
+        if (!out.interfaces.empty()) ++accepted[strict ? 1 : 0];
     }
+    // Both modes must really get past the checksum to the interface parser.
+    CHECK(accepted[0] > 10000U && accepted[1] > 10000U);
+
+    // The object parser alone, on the payload of one object.
+    const Bytes full = cat({u32(3), iio_addr4(kRouter), iio_name("eth1", 20), u32(1500)});
+    std::size_t parsed = 0;
+    for (int iteration = 0; iteration < 300000; ++iteration) {
+        const Bytes payload = mutate(full, rng, 0U);
+        const auto c_type = static_cast<std::uint8_t>(rng() % 2U == 0U ? 0x0FU : rng());
+        auto buf = exact_copy(payload, payload.size());
+        trace::InterfaceInfo info;
+        info.name = "untouched";
+        info.mtu = 777U;
+        if (trace::parse_interface_info(c_type, trace::ByteReader(buf.get(), payload.size()), info)) {
+            check_interface(info);
+            ++parsed;
+        } else {
+            CHECK(info.name == "untouched" && info.mtu == 777U && !info.has_mtu);
+        }
+    }
+    CHECK(parsed > 10000U);
 }
 
 int main() {
