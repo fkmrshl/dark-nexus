@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
 
 // Traceroute options. The engine (trace_runner) sends every probe from one
@@ -20,6 +21,9 @@ struct TraceConfig {
     bool detect_mtu       = true;
     bool find_paths       = false; // look for parallel paths (ECMP) with more flows
     bool filter_map       = false; // trace with ICMP, UDP and TCP and compare where each ends
+    bool continuous       = false; // after the trace probe every hop once per interval
+    std::uint64_t cycles  = 0;     // of the continuous mode; 0: until Ctrl-C
+    std::string compare_with;      // JSON report of an earlier trace
     bool show_jitter      = true;
     bool show_loss        = true;
     bool as_lookup        = true;

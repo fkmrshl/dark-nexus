@@ -163,6 +163,14 @@ void measurements() {
     after = before;
     for (auto& h : after.hops) h.min_rtt_ms += 9.0;  // noise
     CHECK(compare_traces(before, after).changes.empty());
+    // One slow router: the hops after it did not change.
+    after = before;
+    after.hops[1].min_rtt_ms = 50.0;
+    d = compare_traces(before, after);
+    CHECK(d.changes.size() == 1U && d.changes[0].ttl_after == 2);
+    after.hops[3].min_rtt_ms = 60.0;
+    CHECK(compare_traces(before, after).changes.size() == 2U);
+    after = before;
     // On a slow path 10 ms are noise as well: half the round trip is not.
     for (std::size_t i = 0; i < 4U; ++i) {
         before.hops[i].min_rtt_ms = 200.0;
@@ -197,6 +205,13 @@ void measurements() {
 }
 
 void settings_and_robustness() {
+    TraceRun cut = run({A, B});
+    for (const char* reason : {"cancelled", "error"}) {
+        cut.info.stop_reason = reason;
+        CHECK(compare_traces(run({A, B, C, kTarget}), cut).summary == "Not compared: this trace was cut short.");
+        const auto late = compare_traces(cut, run({A, B, C, kTarget}));
+        CHECK(late.changes.empty() && late.summary == "Not compared: the earlier trace was cut short.");
+    }
     TraceRun other = run({A, B, C, kTarget}, "udp", 33434);
     auto d = compare_traces(run({A, B, C, kTarget}), other);
     CHECK(d.changes.size() == 1U && d.changes[0].kind == "settings" && d.summary == "No differences to the earlier trace.");
@@ -204,6 +219,14 @@ void settings_and_robustness() {
     d = compare_traces(run({A, B, C, kTarget}), other);
     CHECK(d.changes.size() == 2U);
     for (const auto& c : d.changes) CHECK(!contains(c.text, "\x1b"));
+
+    // A valid literal, a NUL byte and more behind it.
+    other.info.address = std::string("192.0.2.1\0\x1b[2J", 14);
+    other.hops[1].addr = other.info.address;
+    other.hops[1].responders.clear();
+    d = compare_traces(run({A, B, C, kTarget}), other);
+    CHECK(d.changes.size() == 3U);
+    for (const auto& c : d.changes) CHECK(!contains(c.text, "\x1b") && c.text.find('\0') == std::string::npos);
 
     // Unordered, repeated and absurdly many rows from a file.
     TraceRun wild;

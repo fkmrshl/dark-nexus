@@ -388,6 +388,18 @@ Options parse(const std::vector<std::string>& args) {
         } else if (flag == "--no-asn") {
             switch_option(options.no_asn, "no-asn");
             scope("traceroute");
+        } else if (flag == "--continuous") {
+            switch_option(options.continuous, "continuous");
+            scope("traceroute");
+        } else if (flag == "--cycles") {
+            once("cycles", flag);
+            options.cycles = integer(value(), 1, 1000000000, flag);
+            scope("traceroute");
+        } else if (flag == "--compare") {
+            once("compare", flag);
+            options.compare = value();
+            if (options.compare.empty()) throw Error("--compare needs a file name");
+            scope("traceroute");
         } else if (flag == "--filter-map") {
             switch_option(options.filter_map, "filter-map");
             scope("traceroute");
@@ -488,7 +500,11 @@ Options parse(const std::vector<std::string>& args) {
     }
     if (seen.count("rate"))
         options.rate = integer(rate_text, 1, options.module == "traceroute" ? 1000 : 100000, "--rate");
-    if (options.filter_map && options.paths) throw Error("--filter-map conflicts with --paths");
+    if (options.filter_map && (options.paths || options.continuous || !options.compare.empty()))
+        throw Error("--filter-map conflicts with --paths, --continuous and --compare");
+    if (options.cycles != 0 && !options.continuous) throw Error("--cycles requires --continuous");
+    if (options.continuous && options.probe_interval_ms < 100)
+        throw Error("--continuous needs a --probe-interval of at least 100 ms");
     if (options.module == "traceroute") {
         if (!seen.count("dns-timeout")) options.dns_timeout_ms = 2000;
         if (options.protocol == "tcp" && !seen.count("destination-port")) options.destination_port = 80;
@@ -643,7 +659,12 @@ std::string help(const std::string& module) {
             << "      --paths              Then look for parallel paths (load balancing), 6 or more\n"
             << "                         flows per hop\n"
             << "      --filter-map         Trace with ICMP, UDP and TCP (80, 443) in turn and show\n"
-            << "                         where each protocol is filtered; conflicts with --paths\n"
+            << "                         where each protocol is filtered; conflicts with --paths,\n"
+            << "                         --continuous and --compare\n"
+            << "      --continuous         After the trace keep probing every hop, one round per\n"
+            << "                         --probe-interval, and show live statistics (Ctrl-C ends)\n"
+            << "      --cycles N           Stop --continuous after N rounds\n"
+            << "      --compare FILE       Compare with an earlier trace (JSON report)\n"
             << "\nExample: dark-nexus --traceroute 192.0.2.1 --protocol udp --max-hops 20\n";
     } else if (module.empty()) {
         out << "\nExamples\n"

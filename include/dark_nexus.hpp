@@ -269,6 +269,22 @@ struct TracePaths {
     std::vector<TracePathHop> hops;
 };
 
+// Continuous mode (--continuous): the hop table then holds its totals.
+struct TraceMonitorChange {
+    uint64_t cycle = 0;
+    int ttl = 0;                  // this hop answered from another address
+    std::string before;
+    std::string after;
+};
+
+struct TraceMonitorReport {
+    uint64_t cycles = 0;          // 0: the mode was not used
+    double seconds = 0.0;
+    uint64_t change_count = 0;    // `changes` holds the first ones
+    std::vector<TraceMonitorChange> changes;
+    std::string error;            // why it ended early
+};
+
 struct TraceReport {
     std::string address;          // resolved target
     std::string protocol;         // icmp, udp, tcp
@@ -286,6 +302,7 @@ struct TraceReport {
     std::string enrichment_error;
     TracePathMtu path_mtu;
     TracePaths paths;
+    TraceMonitorReport monitor;
     TraceAnalysis analysis;
 };
 
@@ -324,6 +341,7 @@ struct TraceChange {
 
 struct TraceDiff {
     std::string summary;
+    std::string baseline;         // start time of the earlier trace
     std::vector<TraceChange> changes;
 };
 

@@ -6,9 +6,15 @@
 
 #include "../include/output.hpp"
 
+#include "../include/terminal.hpp"
+
 #include <arpa/inet.h>
+#include <algorithm>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
+#include <sys/ioctl.h>
+#include <unistd.h>
 
 namespace {
 
@@ -93,6 +99,19 @@ std::string fit(const std::string& text, std::size_t width) {
     return width > 3U ? text.substr(0, width - 3U) + "..." : text.substr(0, width);
 }
 
+// The hop's own fields repeat its first responder.
+void set_primary(TraceHop& hop) {
+    if (hop.responders.empty()) return;
+    const TraceResponder& primary = hop.responders.front();
+    hop.addr = primary.addr;
+    hop.hostname = primary.hostname;
+    hop.asn = primary.asn;
+    hop.avg_rtt_ms = primary.avg_rtt_ms;
+    hop.min_rtt_ms = primary.min_rtt_ms;
+    hop.max_rtt_ms = primary.max_rtt_ms;
+    hop.jitter_ms = primary.jitter_ms;
+}
+
 TraceHop to_trace_hop(const trace::RowReport& report, bool detect_mtu) {
     const trace::HopRow& row = report.row;
     TraceHop hop;
@@ -127,16 +146,7 @@ TraceHop to_trace_hop(const trace::RowReport& report, bool detect_mtu) {
         for (const auto& entry : source.interfaces) responder.interfaces.push_back(report_interface(entry));
         hop.responders.push_back(std::move(responder));
     }
-    if (!hop.responders.empty()) {
-        const TraceResponder& primary = hop.responders.front();
-        hop.addr = primary.addr;
-        hop.hostname = primary.hostname;
-        hop.asn = primary.asn;
-        hop.avg_rtt_ms = primary.avg_rtt_ms;
-        hop.min_rtt_ms = primary.min_rtt_ms;
-        hop.max_rtt_ms = primary.max_rtt_ms;
-        hop.jitter_ms = primary.jitter_ms;
-    }
+    set_primary(hop);
     return hop;
 }
 
@@ -243,6 +253,85 @@ void print_hop(const TraceConfig& cfg, const TraceHop& hop, int address_width) {
     std::cout << line.str() << std::flush;
 }
 
+std::string column(const std::string& text, std::size_t width) {
+    std::string out = fit(text, width - 1U);
+    out.append(width - out.size(), ' ');
+    return out;
+}
+
+// One line per address, like mtr. Every line is cut to `columns` (0: no limit),
+// so a redraw knows how many screen lines it wrote.
+std::vector<std::string> monitor_table(const TraceConfig& cfg, const trace::MonitorReport& report, int address_width, std::size_t columns) {
+    const std::size_t width = static_cast<std::size_t>(address_width);
+    std::vector<std::string> lines;
+    std::string head = "  " + column("HOP", 5) + column("ADDRESS", width);
+    if (cfg.resolve_dns) head += column("HOSTNAME", 27);
+    for (const char* name : {"LOSS", "SENT", "LAST ms", "AVG ms", "BEST ms", "WORST ms", "STDEV"}) head += column(name, 10);
+    if (cfg.as_lookup) head += "AS";
+    lines.push_back(std::move(head));
+    for (std::size_t h = 0; h < report.hops.size(); ++h) {
+        const trace::MonitorHop& hop = report.hops[h];
+        if (hop.addresses.empty()) {
+            std::string line = "  " + column(std::to_string(hop.ttl), 5) + column("*", width);
+            if (cfg.resolve_dns) line += column("", 27);
+            lines.push_back(line + column(trace::loss_label(hop.loss_pct()), 10) + std::to_string(hop.sent));
+            continue;
+        }
+        for (std::size_t i = 0; i < hop.addresses.size(); ++i) {
+            const trace::MonitorAddress& from = hop.addresses[i];
+            const bool named = h < report.info.size() && i < report.info[h].size();
+            std::string line = "  " + column(i == 0U ? std::to_string(hop.ttl) : std::string(), 5) + column(from.addr.text(), width);
+            if (cfg.resolve_dns) line += column(named ? sanitize(report.info[h][i].hostname) : std::string(), 27);
+            line += column(i == 0U ? trace::loss_label(hop.loss_pct()) : std::string(), 10);
+            line += column(i == 0U ? std::to_string(hop.sent) : std::string(), 10);
+            for (const double value : {from.rtt.last_ms(), from.rtt.mean_ms(), from.rtt.min_ms(), from.rtt.max_ms(), from.rtt.stddev_ms()})
+                line += column(ms(value), 10);
+            if (cfg.as_lookup && named) line += sanitize(report.info[h][i].asn);
+            lines.push_back(std::move(line));
+        }
+    }
+    for (std::string& line : lines) {
+        if (columns > 0U && line.size() > columns) {
+            std::size_t cut = columns;  // not inside a UTF-8 character
+            while (cut > 0U && (static_cast<unsigned char>(line[cut]) & 0xC0U) == 0x80U) --cut;
+            line.resize(cut);
+        }
+        const std::size_t end = line.find_last_not_of(' ');
+        line.resize(end == std::string::npos ? 0U : end + 1U);
+    }
+    return lines;
+}
+
+// Redraws a block of lines in place.
+class LiveBlock {
+public:
+    void draw(std::vector<std::string> lines, std::size_t columns) {
+        winsize size{};
+        if (::ioctl(STDOUT_FILENO, TIOCGWINSZ, &size) == 0 && size.ws_row > 0U && lines.size() + 1U > size.ws_row) {
+            // Lines scrolled off the screen cannot be redrawn. One row is the
+            // cursor's, one the note's.
+            const std::size_t shown = size.ws_row > 2U ? size.ws_row - 2U : 0U;
+            std::string note = "  ... " + std::to_string(lines.size() - shown) + " more lines";
+            note.resize(std::min(note.size(), columns));
+            lines.resize(shown);
+            if (size.ws_row > 1U) lines.push_back(std::move(note));
+        }
+        std::string out;
+        if (drawn_ > 0U) out += "\033[" + std::to_string(drawn_) + "A";
+        for (const std::string& line : lines) out += "\r" + line + "\033[K\n";
+        out += "\033[J";
+        std::cout << out << std::flush;
+        drawn_ = lines.size();
+    }
+    void clear() {
+        if (drawn_ > 0U) std::cout << "\033[" << drawn_ << "A\r\033[J" << std::flush;
+        drawn_ = 0;
+    }
+
+private:
+    std::size_t drawn_ = 0;
+};
+
 std::string outcome_text(const trace::TraceOutcome& outcome, const std::vector<TraceHop>& hops, int gap_limit) {
     switch (outcome.reason) {
         case trace::StopReason::Cancelled: return "interrupted";
@@ -282,6 +371,8 @@ trace::TraceRequest make_request(const TraceConfig& cfg, const trace::Address& a
     request.dont_fragment = cfg.detect_mtu;
     request.path_mtu = cfg.detect_mtu;
     request.find_paths = cfg.find_paths;
+    request.continuous = cfg.continuous;
+    request.cycles = cfg.cycles;
     request.enrich.rdns = cfg.resolve_dns;
     request.enrich.asn = cfg.as_lookup;
     request.enrich.lookup_timeout = trace::Millis(cfg.dns_timeout_ms);
@@ -294,6 +385,58 @@ trace::TraceRequest make_request(const TraceConfig& cfg, const trace::Address& a
            (request.enrich.resolver_timeout_ms << (request.enrich.resolver_tries - 1)) < cfg.dns_timeout_ms)
         ++request.enrich.resolver_tries;
     return request;
+}
+
+int clamp_count(std::uint64_t value) {
+    return static_cast<int>(std::min<std::uint64_t>(value, static_cast<std::uint64_t>(std::numeric_limits<int>::max())));
+}
+
+// The hop table of the continuous mode. What a trace learns only once (labels,
+// interfaces, link MTU) is taken over from the trace before it.
+std::vector<TraceHop> to_monitor_hops(const trace::MonitorReport& report, const std::vector<TraceHop>& traced, trace::Family family) {
+    std::vector<TraceHop> hops;
+    for (std::size_t h = 0; h < report.hops.size(); ++h) {
+        const trace::MonitorHop& source = report.hops[h];
+        const auto before = std::find_if(traced.begin(), traced.end(), [&](const TraceHop& hop) { return hop.ttl == source.ttl; });
+        TraceHop hop;
+        hop.ttl = source.ttl;
+        hop.sent = clamp_count(source.sent);
+        hop.received = clamp_count(source.received);
+        hop.loss_pct = source.loss_pct();
+        hop.reached = source.reached;
+        if (source.kind == trace::ReplyKind::Unreachable)
+            hop.annotation = trace::unreachable_annotation(family, static_cast<std::uint8_t>(source.icmp_code));
+        for (std::size_t i = 0; i < source.addresses.size(); ++i) {
+            const trace::MonitorAddress& from = source.addresses[i];
+            TraceResponder responder;
+            responder.addr = from.addr.text();
+            if (h < report.info.size() && i < report.info[h].size()) {
+                responder.hostname = report.info[h][i].hostname;
+                responder.asn = report.info[h][i].asn;
+            }
+            responder.replies = clamp_count(from.replies);
+            responder.min_rtt_ms = from.rtt.min_ms();
+            responder.avg_rtt_ms = from.rtt.mean_ms();
+            responder.max_rtt_ms = from.rtt.max_ms();
+            responder.stddev_ms = from.rtt.stddev_ms();
+            responder.jitter_ms = from.rtt.jitter_ms();
+            responder.reply = trace::reply_kind_name(from.kind);
+            responder.icmp_type = from.icmp_type;
+            responder.icmp_code = from.icmp_code;
+            if (before != traced.end()) {
+                for (const TraceResponder& known : before->responders) {
+                    if (known.addr != responder.addr) continue;
+                    responder.mpls = known.mpls;
+                    responder.interfaces = known.interfaces;
+                    if (i == 0U) hop.mtu = before->mtu;
+                }
+            }
+            hop.responders.push_back(std::move(responder));
+        }
+        set_primary(hop);
+        hops.push_back(std::move(hop));
+    }
+    return hops;
 }
 
 // The report is built from the rows as they stand at the end: replies that
@@ -329,15 +472,30 @@ TraceRun to_run(const TraceConfig& cfg, const std::string& target_ip, const trac
     info.enrichment_error = outcome.enrich_error;
     info.path_mtu = to_path_mtu(outcome.path_mtu, run.hops);
     info.paths = to_paths(outcome);
+    if (outcome.monitor) {
+        const trace::MonitorReport& monitor = *outcome.monitor;
+        info.monitor.cycles = monitor.cycles;
+        info.monitor.seconds = monitor.seconds;
+        info.monitor.change_count = monitor.change_count;
+        info.monitor.error = monitor.error;
+        for (const auto& c : monitor.changes)
+            info.monitor.changes.push_back(TraceMonitorChange{c.cycle, c.ttl, c.before.text(), c.after.text()});
+        if (monitor.measured) {  // else ended in the first round: the trace's own table says more
+            run.hops = to_monitor_hops(monitor, run.hops, trace::Address::parse(target_ip).family());
+            info.reached = monitor.reached;
+            info.destination_ttl = monitor.reached ? monitor.last_ttl : 0;
+        }
+    }
     info.analysis = analyze_trace(info, run.hops);
     return run;
 }
 
-void store_run(const TraceRun& run, std::optional<TraceFilterMap> filter) {
+void store_run(const TraceRun& run, std::optional<TraceFilterMap> filter, std::optional<TraceDiff> diff) {
     std::lock_guard<std::mutex> lock(g_result_mtx);
     g_result.trace = run.hops;
     g_result.trace_info = run.info;
     g_result.trace_filter = std::move(filter);
+    g_result.trace_diff = std::move(diff);
     if (g_result.resolved_ip.empty()) g_result.resolved_ip = run.info.address;
 }
 
@@ -378,6 +536,7 @@ void trace_filter_map(const std::string& target, const std::string& target_ip, c
         trace::TraceRequest request = make_request(cfg, address);
         request.path_mtu = false;
         request.find_paths = false;
+        request.continuous = false;
         const trace::TraceOutcome outcome = trace::run_trace(request, {}, g_cancel_token.cancelled);
         runs.push_back(to_run(cfg, target_ip, outcome));
         std::cout << "  " << std::left << std::setw(12) << trace_run_label(runs.back().info.protocol, runs.back().info.port)
@@ -389,7 +548,7 @@ void trace_filter_map(const std::string& target, const std::string& target_ip, c
     const TraceFilterMap map = build_filter_map(runs);
     // The hop table of the report: the first protocol that gets through.
     const auto best = std::find_if(runs.begin(), runs.end(), [](const TraceRun& run) { return run.info.reached; });
-    store_run(best != runs.end() ? *best : runs.front(), map);
+    store_run(best != runs.end() ? *best : runs.front(), map, std::nullopt);
 
     std::cout << '\n';
     for (const auto& line : trace_filter_lines(map)) std::cout << "  " << line << '\n';
@@ -413,8 +572,12 @@ void traceroute(const std::string& target, const TraceConfig& config) {
         cfg.rate > static_cast<int>(trace::kMaxRate) || cfg.gap_limit < 1 || cfg.gap_limit > 255 ||
         cfg.dns_timeout_ms < 1 || cfg.dns_timeout_ms > 60000 || cfg.dst_port < 1 || cfg.dst_port > 65535 ||
         (cfg.protocol != TraceConfig::ICMP && cfg.protocol != TraceConfig::UDP &&
-         cfg.protocol != TraceConfig::TCP_SYN))
+         cfg.protocol != TraceConfig::TCP_SYN) ||
+        (cfg.continuous && cfg.probe_interval_ms < 100))
         throw std::invalid_argument("invalid traceroute configuration");
+
+    std::optional<ScanResult> earlier;  // a bad file is reported before any probe is sent
+    if (!cfg.compare_with.empty()) earlier = load_trace_report(cfg.compare_with);
 
     // IPv4 when the name has an A record, otherwise IPv6; the CLI passes an
     // address already resolved in the family the user asked for.
@@ -454,11 +617,37 @@ void traceroute(const std::string& target, const TraceConfig& config) {
         ++printed;
         if (hop.responders.empty() && hop.sent > 0) ++timeouts;
     };
-    const trace::TraceOutcome outcome = trace::run_trace(make_request(cfg, address), sink, g_cancel_token.cancelled);
+    LiveBlock live;
+    bool monitor_header = false;
+    const auto start_monitor = [&] {
+        if (monitor_header) return;
+        monitor_header = true;
+        std::cout << "\n  Continuous mode, one round per " << cfg.probe_interval_ms << " ms"
+                  << (cfg.cycles == 0U ? std::string(", Ctrl-C ends it") : ", " + std::to_string(cfg.cycles) + " rounds") << "\n\n"
+                  << std::flush;
+    };
+    const trace::MonitorSink monitor_sink = [&](const trace::MonitorReport& report) {
+        start_monitor();
+        if (!terminal::interactive()) return;
+        const auto columns = static_cast<std::size_t>(std::max(term_width(), 1));
+        live.draw(monitor_table(cfg, report, address_width, columns), columns);
+    };
+    const trace::TraceOutcome outcome =
+        trace::run_trace(make_request(cfg, address), sink, g_cancel_token.cancelled, monitor_sink);
+    if (outcome.monitor) {
+        start_monitor();
+        live.clear();
+        for (const auto& line : monitor_table(cfg, *outcome.monitor, address_width, 0)) std::cout << line << '\n';
+    }
 
     const TraceRun run = to_run(cfg, target_ip, outcome);
     const TraceReport& info = run.info;
-    store_run(run, std::nullopt);
+    std::optional<TraceDiff> diff;
+    if (earlier) {
+        diff = compare_traces(TraceRun{*earlier->trace_info, earlier->trace}, run);
+        diff->baseline = earlier->start_time;
+    }
+    store_run(run, std::nullopt, diff);
 
     std::cout << "\n  " << printed << " hops  " << timeouts << " timeouts  "
               << outcome_text(outcome, run.hops, cfg.gap_limit) << '\n';
@@ -471,7 +660,14 @@ void traceroute(const std::string& target, const TraceConfig& config) {
         std::cout << "  open UDP port: hops after the last router were probed one at a time\n";
     if (!outcome.enrich_error.empty())
         std::cout << "  name and AS lookups unavailable: " << sanitize(outcome.enrich_error) << '\n';
+    for (const auto& line : trace_monitor_lines(info.monitor)) std::cout << "  " << line << '\n';
+    if (cfg.continuous && !outcome.monitor && outcome.reason != trace::StopReason::Cancelled && outcome.reason != trace::StopReason::Error)
+        std::cout << "  nothing to monitor: no hop answered\n";
     print_analysis(info.analysis);
+    if (diff) {
+        std::cout << '\n';
+        for (const auto& line : trace_diff_lines(*diff)) std::cout << "  " << line << '\n';
+    }
     std::cout << std::flush;
     LOG_INFO("traceroute", "done target=" + sanitize(target) + " hops=" + std::to_string(printed) +
                                " stop=" + trace::stop_reason_name(outcome.reason));

@@ -19,7 +19,8 @@ constexpr std::size_t kMaxResponders = 64;  // looked at per hop; the rows are c
 
 std::string ip_text(const std::string& addr) {
     unsigned char bytes[16];
-    const bool valid = inet_pton(AF_INET, addr.c_str(), bytes) == 1 || inet_pton(AF_INET6, addr.c_str(), bytes) == 1;
+    const bool valid = addr.find('\0') == std::string::npos &&
+                       (inet_pton(AF_INET, addr.c_str(), bytes) == 1 || inet_pton(AF_INET6, addr.c_str(), bytes) == 1);
     return valid ? addr : std::string("?");
 }
 
@@ -206,6 +207,12 @@ double rtt_of(const TraceHop& h) {
 
 TraceDiff compare_traces(const TraceRun& before, const TraceRun& after) {
     TraceDiff d;
+    // What a trace cut short did not get to is not missing on the path.
+    const auto unfinished = [](const TraceRun& run) { return run.info.stop_reason == "cancelled" || run.info.stop_reason == "error"; };
+    if (unfinished(before) || unfinished(after)) {
+        d.summary = unfinished(after) ? "Not compared: this trace was cut short." : "Not compared: the earlier trace was cut short.";
+        return d;
+    }
     // Silent rows after the last answer only show where the trace gave up.
     const auto trimmed = [](const std::vector<TraceHop>& hops) {
         Rows rows = sorted_rows(hops);
@@ -257,7 +264,9 @@ TraceDiff compare_traces(const TraceRun& before, const TraceRun& after) {
         const double y = rtt_of(b[match.second]);
         if (x < 0.0 || y < 0.0) continue;
         const double delta = y - x;
-        if (std::abs(delta - explained) < std::max(kRttFloorMs, kRttRatio * std::min(x, y))) continue;
+        const double noise = std::max(kRttFloorMs, kRttRatio * std::min(x, y));
+        if (std::abs(delta) < noise) explained = 0.0;  // the step was that router's own
+        if (std::abs(delta - explained) < noise) continue;
         explained = delta;
         change(d, "rtt", a[match.first].ttl, b[match.second].ttl,
                hop_text(b[match.second]) + " answers in " + number(y, 1) + " ms, it was " + number(x, 1) + " ms.");

@@ -116,6 +116,13 @@ bool validate_cli_paths(const cli::Options& options) {
     if (!log_path.empty() && !explicit_out.empty() && OutputWriter::paths_conflict(log_path, explicit_out))
         throw cli::Error("--log-file conflicts with --output: " + log_path);
 
+    if (!options.compare.empty()) {
+        if ((!log_path.empty() && OutputWriter::paths_conflict(log_path, options.compare)) ||
+            (!explicit_out.empty() && OutputWriter::paths_conflict(explicit_out, options.compare)))
+            throw cli::Error("--compare names a file this run would overwrite: " + options.compare);
+        OutputWriter::register_protected_input(g_result, options.compare, "earlier trace");
+    }
+
     if (options.module != "subdomain") {
         if (!log_path.empty()) OutputWriter::register_protected_input(g_result, log_path, "log file");
         return false;
@@ -271,6 +278,9 @@ void run_module(const cli::Options& options) {
         config.detect_mtu = !options.no_mtu;
         config.find_paths = options.paths;
         config.filter_map = options.filter_map;
+        config.continuous = options.continuous;
+        config.cycles = static_cast<std::uint64_t>(options.cycles);
+        config.compare_with = options.compare;
         config.protocol = options.protocol == "tcp" ? TraceConfig::TCP_SYN :
                           options.protocol == "udp" ? TraceConfig::UDP : TraceConfig::ICMP;
         traceroute(ip, config);

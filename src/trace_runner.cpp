@@ -393,12 +393,57 @@ struct FlowPort {
     std::uint16_t port = 0;
 };
 
+// The continuous mode starts when no late answer to the phases before it can
+// be mistaken for one of its own.
+std::optional<MonitorConfig> monitor_config(const TraceCore& core, const TraceRequest& request, const CoreConfig& flow,
+                                            bool udp_answered, TimePoint now) {
+    MonitorConfig config;
+    config.flow = flow;
+    config.last_ttl = last_answering_ttl(core);
+    config.reached = core.reached();
+    config.cycles = request.cycles;
+    config.start = now;
+    if (config.last_ttl == 0) return std::nullopt;
+    for (const HopRow& row : core.final_rows())
+        if (row.ttl == config.last_ttl)
+            for (const Responder& responder : row.responders) config.target_rtt_ms = responder.min_ms;
+    if (udp_answered) config.start += flow.timeout;
+    else if (flow.protocol == kProtoUdp && core.reached()) config.start += std::min(Millis(1000), flow.timeout);
+    return config;
+}
+
+// The network is gone for now (interface down, route lost). A monitor counts
+// the probe as lost and goes on: the outage is what it is there to show.
+bool network_down(int err) { return err == ENETUNREACH || err == EHOSTUNREACH || err == ENETDOWN; }
+
+MonitorReport monitor_report(const TraceMonitor& monitor, const Enricher& enricher, TimePoint started, TimePoint now) {
+    MonitorReport report;
+    report.cycles = monitor.cycle();
+    report.seconds = std::max(0.0, std::chrono::duration<double>(now - started).count());
+    report.last_ttl = monitor.last_ttl();
+    report.reached = monitor.reached();
+    report.measured = monitor.measured();
+    for (MonitorHop& hop : monitor.hops()) {
+        if (!hop.active) continue;
+        std::vector<ResponderInfo> names;
+        for (const MonitorAddress& address : hop.addresses)
+            names.push_back(ResponderInfo{enricher.hostname(address.addr), enricher.asn_label(address.addr)});
+        report.info.push_back(std::move(names));
+        report.hops.push_back(std::move(hop));
+    }
+    report.changes = monitor.changes();
+    report.change_count = monitor.change_count();
+    return report;
+}
+
+constexpr Millis kMonitorRefresh{500};
 constexpr std::size_t kDrainLimit = 256;
 constexpr std::size_t kBufferSize = 65536;  // the largest datagram: answers to full-size probes
 
 }  // namespace
 
-TraceOutcome run_trace(const TraceRequest& request, const RowSink& sink, const std::atomic<bool>& cancelled) {
+TraceOutcome run_trace(const TraceRequest& request, const RowSink& sink, const std::atomic<bool>& cancelled,
+                       const MonitorSink& monitor_sink) {
     if (request.target.empty()) throw std::runtime_error("traceroute needs a target address");
     const bool v6 = request.target.is_v6();
     const int domain = socket_domain(request.target);
@@ -473,6 +518,11 @@ TraceOutcome run_trace(const TraceRequest& request, const RowSink& sink, const s
     bool finder_decided = !request.find_paths;
     std::vector<FlowPort> flow_ports;
     std::vector<Address> path_addresses;  // waiting for their names
+    std::optional<TraceMonitor> monitor;  // the last phase
+    bool monitor_decided = !request.continuous;
+    TimePoint monitor_started{};
+    TimePoint next_refresh{};
+    std::string monitor_error;
 
     auto start_finder = [&](TimePoint now) {
         PathFinderConfig config;
@@ -520,7 +570,7 @@ TraceOutcome run_trace(const TraceRequest& request, const RowSink& sink, const s
         TimePoint now = Clock::now();
         if (cancelled.load(std::memory_order_relaxed)) {
             interrupted = true;
-            core.cancel();
+            if (!monitor) core.cancel();  // Ctrl-C is the normal end of the continuous mode
             break;
         }
         core.on_timer(now);
@@ -584,15 +634,42 @@ TraceOutcome run_trace(const TraceRequest& request, const RowSink& sink, const s
                     path_addresses.push_back(addr);
                 }
             }
+            const bool finder_done = !finder || finder->finished();
+            if (mtu_done && finder_done && waiting.empty() && !monitor_decided) {
+                monitor_decided = true;
+                if (const auto config = monitor_config(core, request, cfg, udp_answered, now)) {
+                    monitor.emplace(*config);
+                    monitor_started = next_refresh = config->start;
+                }
+            }
+            if (monitor) {
+                monitor->on_timer(now);
+                while (auto probe = monitor->next_probe(now)) {
+                    const int err = transmit(probe->packet.bytes.data(), probe->packet.length);
+                    now = Clock::now();
+                    if (err == 0 || network_down(err)) monitor->on_sent(probe->index, now);
+                    else monitor->on_send_failed(probe->index, now, transient(err));
+                    if (monitor->failed()) monitor_error = send_error_text(err);
+                }
+                for (const Address& addr : monitor->take_new_addresses()) {
+                    enricher.add(addr, now);
+                    path_addresses.push_back(addr);
+                }
+                if (monitor_sink && now >= next_refresh) {
+                    monitor_sink(monitor_report(*monitor, enricher, monitor_started, now));
+                    next_refresh = now + kMonitorRefresh;
+                }
+            }
             const bool named = std::all_of(path_addresses.begin(), path_addresses.end(),
                                            [&](const Address& addr) { return enricher.ready(addr, now); });
-            if (waiting.empty() && mtu_done && (!finder || finder->finished()) && named) break;
+            if (waiting.empty() && mtu_done && finder_done && (!monitor || monitor->finished()) && named) break;
         }
 
         TimePoint wake = now + Millis(100);
         if (!core.finished()) wake = std::min(wake, core.next_wakeup(now));
         if (path_mtu && !path_mtu->finished()) wake = std::min(wake, path_mtu->next_wakeup(now));
         if (finder && !finder->finished()) wake = std::min(wake, finder->next_wakeup(now));
+        if (monitor && !monitor->finished()) wake = std::min(wake, monitor->next_wakeup(now));
         wake = std::min(wake, enricher.next_deadline(now));
         int timeout_ms = 0;
         if (wake > now) {
@@ -634,23 +711,27 @@ TraceOutcome run_trace(const TraceRequest& request, const RowSink& sink, const s
                 if (p.fd == icmp_fd.get()) {
                     IcmpMessage message;
                     // Without either phase the core parses alone.
-                    const bool parsed = (path_mtu || finder) && (v6 ? parse_icmp6_message(data, length, d.from, message)
-                                                                    : parse_icmp_datagram(data, length, message));
+                    const bool parsed = (path_mtu || finder || monitor) && (v6 ? parse_icmp6_message(data, length, d.from, message)
+                                                                               : parse_icmp_datagram(data, length, message));
                     if (parsed && path_mtu && path_mtu->on_icmp(message, rx)) continue;
                     if (parsed && finder && finder->on_icmp(message, rx)) continue;
+                    if (parsed && monitor && monitor->on_icmp(message, rx)) continue;
                     if (v6) core.on_icmp6(data, length, d.from, rx, d.stamp);
                     else core.on_icmp(data, length, rx, d.stamp);
                 } else if (p.fd == tcp_fd.get()) {
                     TcpSegment segment;
-                    const bool parsed = (path_mtu || finder) && (v6 ? parse_tcp6_segment(data, length, d.from, segment)
-                                                                    : parse_tcp_datagram(data, length, segment));
+                    const bool parsed = (path_mtu || finder || monitor) && (v6 ? parse_tcp6_segment(data, length, d.from, segment)
+                                                                               : parse_tcp_datagram(data, length, segment));
                     if (parsed && path_mtu && path_mtu->on_tcp(segment, rx)) continue;
                     if (parsed && finder && finder->on_tcp(segment, rx)) continue;
+                    if (parsed && monitor && monitor->on_tcp(segment, rx)) continue;
                     if (v6) core.on_tcp6(data, length, d.from, rx, d.stamp);
                     else core.on_tcp(data, length, rx, d.stamp);
                 } else {
                     if (d.from == request.target && d.port == request.dport) udp_answered = true;
                     const std::uint16_t local = flow_socket ? flow_ports[i - trace_fds].port : cfg.sport;
+                    // The latest phase that used the port comes first.
+                    if (monitor && !flow_socket && monitor->on_udp_reply(d.from, d.port, rx)) continue;
                     if (finder && finder->on_udp_reply(d.from, d.port, local, rx)) continue;
                     if (flow_socket) continue;  // late: its flow is not the trace's
                     if (path_mtu && path_mtu->on_udp_reply(d.from, d.port, rx)) continue;
@@ -683,6 +764,10 @@ TraceOutcome run_trace(const TraceRequest& request, const RowSink& sink, const s
                 names.push_back(ResponderInfo{enricher.hostname(node.addr), enricher.asn_label(node.addr)});
             outcome.path_info.push_back(std::move(names));
         }
+    }
+    if (monitor) {
+        outcome.monitor = monitor_report(*monitor, enricher, monitor_started, Clock::now());
+        outcome.monitor->error = monitor_error;
     }
     if (path_mtu) {
         path_mtu->stop();  // no effect unless the run was interrupted

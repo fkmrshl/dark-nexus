@@ -47,6 +47,9 @@ struct Options {
     int probe_interval_ms = 1000, gap_limit = 5;
     int destination_port = 33434;
     bool no_rdns = false, no_asn = false, no_mtu = false, paths = false, filter_map = false;
+    bool continuous = false;
+    int cycles = 0;  // of --continuous; 0: until Ctrl-C
+    std::string compare;
 };
 
 // Arguments exclude argv[0]. Parsing and validation perform no network or file I/O.

@@ -3,11 +3,12 @@
 // Runs one traceroute: opens the sockets (one IP_HDRINCL send socket, one raw
 // ICMP receive socket, a raw TCP receive socket in TCP mode and a bound socket
 // that reserves the UDP/TCP source port), drives TraceCore, then PathMtu and
-// PathFinder, and the c-ares Enricher from a single poll loop and reports rows as they become
-// final.
+// PathFinder, then TraceMonitor, and the c-ares Enricher from a single poll
+// loop and reports rows as they become final.
 
 #include "trace_core.hpp"
 #include "trace_enrich.hpp"
+#include "trace_monitor.hpp"
 #include "trace_multipath.hpp"
 #include "trace_pmtu.hpp"
 
@@ -32,6 +33,8 @@ struct TraceRequest {
     bool dont_fragment = true;
     bool path_mtu = true;     // measure the path MTU after the trace
     bool find_paths = false;  // then look for parallel paths with more flows
+    bool continuous = false;  // then keep probing every hop once per probe_interval
+    std::uint64_t cycles = 0;  // of the continuous mode; 0: until cancelled
     EnrichOptions enrich;
 };
 
@@ -44,6 +47,20 @@ struct ResponderInfo {
 struct RowReport {
     HopRow row;
     std::vector<ResponderInfo> info;
+};
+
+// State of the continuous mode.
+struct MonitorReport {
+    std::uint64_t cycles = 0;
+    double seconds = 0;
+    int last_ttl = 0;
+    bool reached = false;
+    bool measured = false;                              // every hop of the traced path at least once
+    std::vector<MonitorHop> hops;                       // the current path
+    std::vector<std::vector<ResponderInfo>> info;       // per hop and address
+    std::vector<MonitorChange> changes;                 // the first ones
+    std::uint64_t change_count = 0;                     // all of them
+    std::string error;                                  // why it ended early
 };
 
 struct TraceOutcome {
@@ -60,12 +77,17 @@ struct TraceOutcome {
     PathsResult paths;
     std::string paths_error;  // why the search could not start
     std::vector<std::vector<ResponderInfo>> path_info;  // per hop and node of `paths`
+    std::optional<MonitorReport> monitor;  // continuous mode, when any hop answered the trace
 };
 
 using RowSink = std::function<void(const RowReport&)>;
+using MonitorSink = std::function<void(const MonitorReport&)>;
 
 // Throws std::runtime_error when the sockets cannot be set up (no raw socket
 // permission, no route) or without a target. Errors during the run end it with StopReason::Error.
-TraceOutcome run_trace(const TraceRequest& request, const RowSink& sink, const std::atomic<bool>& cancelled);
+// The monitor sink gets the state of the continuous mode about twice a second.
+// Cancelling during that mode ends it normally: the stop reason stays the trace's.
+TraceOutcome run_trace(const TraceRequest& request, const RowSink& sink, const std::atomic<bool>& cancelled,
+                       const MonitorSink& monitor_sink = {});
 
 }  // namespace trace

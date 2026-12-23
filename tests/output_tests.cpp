@@ -427,6 +427,67 @@ bool test_trace_reports() {
     }
     check(text.find("\nPath MTU 1400 (limited after hop 2)\n") != std::string::npos, "text path MTU");
     {
+        TraceMonitorReport m;
+        check(trace_monitor_lines(m).empty(), "no monitor block without the continuous mode");
+        m.cycles = 1; m.seconds = 1.2;
+        check(trace_monitor_lines(m) == std::vector<std::string>{"Monitored 1 cycle in 1 s: no route changes"}, "quiet monitor");
+        m.cycles = 120; m.seconds = 119.6; m.change_count = 150;
+        for (std::uint64_t i = 1; i <= 100; ++i) m.changes.push_back({i, 2, "192.0.2.6", i == 1U ? "\x1b[2J192.0.2.18" : "192.0.2.18"});
+        const auto lines = trace_monitor_lines(m);
+        check(lines.size() == 22U && lines[0] == "Monitored 120 cycles in 120 s: 150 route changes" &&
+                  lines[1] == "  cycle 1: hop 2 changed from 192.0.2.6 to 192.0.2.18" && lines[21] == "  and 130 more", "monitor block");
+        m.changes.resize(1); m.change_count = 1; m.error = "send\x1b[2J failed";
+        check(trace_monitor_lines(m).back() == "  ended early: send failed", "monitor error");
+        ScanResult monitored = result;
+        monitored.trace_info->monitor = m;
+        TraceDiff d;
+        d.summary = "1 difference to the earlier trace."; d.baseline = "2026-01-02 03:04:05";
+        d.changes = {{"hop_changed", 2, 2, "hop 2 is 192.0.2.18 now, it was 192.0.2.6.\x1b[2J"}};
+        monitored.trace_diff = d;
+        check(trace_diff_lines(d) == std::vector<std::string>{
+                  "Compared with the trace of 2026-01-02 03:04:05: 1 difference to the earlier trace.",
+                  "  - hop 2 is 192.0.2.18 now, it was 192.0.2.6."}, "difference block");
+        const json j = monitored;
+        const auto back = j.get<ScanResult>();
+        check(json(back) == j && back.trace_diff->changes[0].ttl_before == 2 && back.trace_info->monitor.changes[0].cycle == 1U,
+              "monitor and differences round trip");
+        check(!encoded.contains("trace_diff"), "no differences without --compare");
+        std::ostringstream out;
+        check(OutputWriter::write_stream(monitored, out, "txt") && out.str().find("Monitored 120 cycles") != std::string::npos &&
+                  out.str().find("Compared with the trace of") != std::string::npos, "monitor and differences in text");
+
+        const auto dir = std::filesystem::temp_directory_path() / ("dark-nexus-trace-" + std::to_string(getpid()));
+        std::filesystem::create_directories(dir);
+        const auto file = [&](const char* name, const std::string& content) {
+            std::ofstream(dir / name, std::ios::binary) << content;
+            return (dir / name).string();
+        };
+        const auto refused = [](const std::string& path) {
+            try {
+                (void)load_trace_report(path);
+            } catch (const std::runtime_error&) {
+                return true;
+            }
+            return false;
+        };
+        const auto loaded = load_trace_report(file("good.json", OutputWriter::to_json_str(monitored)));
+        check(json(loaded) == j, "earlier trace loads");
+        ScanResult other;
+        check(refused((dir / "missing.json").string()) && refused(dir.string()) && refused(file("cut.json", "{\"trace\": [")) &&
+                  refused(file("types.json", "{\"schema_version\": 3, \"trace\": 5}")) && refused(file("list.json", "[1, 2]")) &&
+                  refused(file("empty.json", "")) && refused(file("other.json", OutputWriter::to_json_str(other))),
+              "files without a trace are refused");
+        check(refused(file("deep.json", std::string(5000000, '['))) &&
+                  refused(file("deep2.json", "{\"trace\": " + std::string(1000000, '[') + std::string(1000000, ']') + "}")),
+              "deep nesting is refused, not a crash");
+        const std::string large = file("large.json", OutputWriter::to_json_str(monitored));
+        std::filesystem::resize_file(large, 64U * 1024U * 1024U + 1U);
+        const std::string fifo = (dir / "fifo").string();
+        check(refused(large) && ::mkfifo(fifo.c_str(), 0600) == 0 && refused(fifo) && refused("/proc/self/maps"),
+              "large files and files of unknown size are refused");
+        std::filesystem::remove_all(dir);
+    }
+    {
         check(!result.trace_filter && !encoded.contains("trace_filter"), "no filter map without --filter-map");
         TraceFilterMap map;
         map.summary = "ICMP reaches the target; TCP 443 does not.";

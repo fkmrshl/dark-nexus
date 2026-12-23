@@ -319,7 +319,10 @@ dark-nexus --traceroute 127.0.0.1 --protocol tcp --destination-port 8080 \
 | `--no-rdns` | Skip all reverse DNS requests and omit the hostname column |
 | `--no-asn` | Skip all ASN requests and omit the ASN column |
 | `--paths` | After the trace, look for parallel paths behind load balancers; off by default |
-| `--filter-map` | Trace with ICMP, UDP and TCP in turn and show where each is filtered; conflicts with `--paths` |
+| `--filter-map` | Trace with ICMP, UDP and TCP in turn and show where each is filtered; conflicts with `--paths`, `--continuous` and `--compare` |
+| `--continuous` | After the trace keep probing every hop and show live statistics until Ctrl-C |
+| `--cycles N` | End `--continuous` after `1..1000000000` rounds; default: no limit |
+| `--compare FILE` | Compare the result with an earlier trace, a JSON report |
 | `--no-mtu` | Do not set the DF bit and skip path MTU discovery |
 
 All traceroute protocols require raw socket access through effective `CAP_NET_RAW` to receive intermediate-hop ICMP replies. Run the installed executable as a regular user with the file capability for this workflow. Traceroute also keeps raw socket access when started with `sudo`. TCP probes are sent and their replies received on raw sockets as well.
@@ -371,6 +374,15 @@ Filter map: ICMP and TCP 80 reach the target; UDP 33434 and TCP 443 do not.
 ```
 
 A router rejects the probes meant for the hops after it, so the mark stands one row below the hop that the finding names. Silence is not proof of a filter: a target that ignores a protocol looks the same as a filter right before it. JSON reports keep the comparison in `trace_filter` (`summary`, `findings` and `runs`, each with `protocol`, `port`, `outcome`, `ttl`, `addr`, `annotation` and `hops`; `outcome` is `reached`, `rejected`, `unreachable`, `silent`, `not_reached`, `no_reply` or `incomplete`). `trace` and `trace_info` hold the first run that reached the target, or the ICMP run.
+
+`--continuous` keeps going after the trace (and after `--paths`): every hop up to the destination gets one probe of the same flow per `--probe-interval` (at least 100 ms here), and a table with loss, last, average, best and worst RTT and standard deviation is redrawn twice a second. When the output is not a terminal only the final table is printed. The mode follows the path when it gets longer or shorter, records every hop that starts to answer from another address, and counts probes as lost while the network is down. (Data from an open UDP port does not tell which probe it answers, so with such a target a path that gets shorter shows as loss at the last router.) Intervals below the default 1000 ms show loss that the path does not have, because Linux routers and targets send only about one ICMP error per second. Memory use does not grow with the run time. Ctrl-C or `--cycles` ends it; as in every module, Ctrl-C gives status `cancelled` and exit code `130`, and the report is written. The report's hop table then holds the totals of this mode, without single RTTs, and `trace_info.monitor` has `cycles`, `seconds`, `change_count`, `changes` (the first 100: `cycle`, `ttl`, `before`, `after`) and `error`.
+
+`--compare FILE` reads a JSON report of an earlier trace (at most 64 MiB) before the first probe and lists what changed: hops that are new, gone, silent or answer from another address, the path length, whether the target answers, RTT steps of at least 10 ms and 50%, target loss that differs by 20 points or more, and the path MTU. Hops are aligned by address, so one inserted router is one difference. A different target address or protocol is reported first. JSON reports keep the result in `trace_diff` (`summary`, `baseline`, the start time of the earlier trace, and `changes` with `kind`, `ttl_before`, `ttl_after` and `text`). `FILE` must not be the output or log file of the same run.
+
+```sh
+dark-nexus --traceroute 192.0.2.1 --output before.json
+dark-nexus --traceroute 192.0.2.1 --compare before.json --output after.json
+```
 
 JSON reports record the reason in `trace_info.stop_reason`. Routers limit Destination Unreachable messages too, and Linux charges a routing error twice against that limit, so repeated traces to an unreachable network can show loss on the last row.
 

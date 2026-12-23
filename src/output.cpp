@@ -4,10 +4,12 @@
 #include "security.hpp"
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <iomanip>
 #include <cstdlib>
 #include <curl/curl.h>
+#include <fcntl.h>
 #include <filesystem>
 #include <array>
 #include <cstdint>
@@ -117,6 +119,63 @@ std::vector<std::string> trace_filter_lines(const TraceFilterMap& map) {
     lines.push_back("Filter map: " + sanitize_display(map.summary));
     for (const auto& finding : map.findings) lines.push_back("  ! " + sanitize_display(finding));
     return lines;
+}
+
+std::vector<std::string> trace_monitor_lines(const TraceMonitorReport& m) {
+    if (m.cycles == 0U && m.error.empty()) return {};
+    std::ostringstream head;
+    head << "Monitored " << m.cycles << (m.cycles == 1U ? " cycle" : " cycles") << " in " << std::fixed << std::setprecision(0)
+         << (std::isfinite(m.seconds) ? m.seconds : 0.0) << " s: ";
+    if (m.change_count == 0U) head << "no route changes";
+    else head << m.change_count << (m.change_count == 1U ? " route change" : " route changes");
+    std::vector<std::string> lines = {head.str()};
+    constexpr std::size_t kShown = 20;
+    for (std::size_t i = 0; i < m.changes.size() && i < kShown; ++i) {
+        const auto& c = m.changes[i];
+        lines.push_back("  cycle " + std::to_string(c.cycle) + ": hop " + std::to_string(c.ttl) + " changed from " +
+                        sanitize_display(c.before) + " to " + sanitize_display(c.after));
+    }
+    if (m.change_count > std::min(m.changes.size(), kShown))
+        lines.push_back("  and " + std::to_string(m.change_count - std::min(m.changes.size(), kShown)) + " more");
+    if (!m.error.empty()) lines.push_back("  ended early: " + sanitize_display(m.error));
+    return lines;
+}
+
+std::vector<std::string> trace_diff_lines(const TraceDiff& diff) {
+    std::vector<std::string> lines = {"Compared with the trace of " +
+                                      (diff.baseline.empty() ? std::string("unknown date") : sanitize_display(diff.baseline)) +
+                                      ": " + sanitize_display(diff.summary)};
+    for (const auto& c : diff.changes) lines.push_back("  - " + sanitize_display(c.text));
+    return lines;
+}
+
+ScanResult load_trace_report(const std::string& path) {
+    constexpr std::size_t kMaxBytes = 64U * 1024U * 1024U;
+    const std::string shown = sanitize_display(path);
+    const auto refuse = [&](const char* why) { throw std::runtime_error("cannot read the earlier trace: " + shown + why); };
+    // Not blocking: the name may lead to a FIFO.
+    const FdGuard fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    struct stat status{};
+    if (fd.get() < 0) refuse("");
+    if (::fstat(fd.get(), &status) != 0 || !S_ISREG(status.st_mode)) refuse(" is not a regular file");
+    std::string text;
+    std::array<char, 65536> chunk{};
+    while (text.size() <= kMaxBytes) {  // the size a file reports may be wrong
+        const ssize_t got = ::read(fd.get(), chunk.data(), chunk.size());
+        if (got < 0 && errno == EINTR) continue;
+        if (got < 0) refuse("");
+        if (got == 0) break;
+        text.append(chunk.data(), static_cast<std::size_t>(got));
+    }
+    if (text.size() > kMaxBytes) refuse(" is larger than 64 MiB");
+    ScanResult result;
+    try {
+        result = json::parse(text).get<ScanResult>();
+    } catch (const json::exception&) {
+        throw std::runtime_error("cannot read the earlier trace: " + shown + " is not a JSON report of this tool");
+    }
+    if (!result.trace_info || result.trace.empty()) throw std::runtime_error("cannot read the earlier trace: " + shown + " has no trace in it");
+    return result;
 }
 
 std::vector<std::string> trace_extension_lines(const TraceResponder& r) {
@@ -282,6 +341,7 @@ void write_csv_report(const ScanResult& result, std::ostream& out) {
     if (result.port_scan) metadata["port_scan"] = *result.port_scan;
     if (result.trace_info) metadata["trace_info"] = *result.trace_info;
     if (result.trace_filter) metadata["trace_filter"] = *result.trace_filter;
+    if (result.trace_diff) metadata["trace_diff"] = *result.trace_diff;
     csv_row(out, "metadata", result, result.scan_type, result.tool_version, metadata);
     for (const auto& error : result.errors)
         csv_row(out, "error", result, "", error, json::object());
@@ -378,6 +438,7 @@ void write_trace_text(const ScanResult& r, std::ostream& out) {
         const std::string path_mtu = trace_path_mtu_text(*r.trace_info);
         if (!path_mtu.empty()) out << path_mtu << '\n';
         for (const auto& line : trace_paths_lines(r.trace_info->paths)) out << line << '\n';
+        for (const auto& line : trace_monitor_lines(r.trace_info->monitor)) out << line << '\n';
     }
     if (r.trace_filter) {
         for (const auto& line : trace_filter_lines(*r.trace_filter)) out << line << '\n';
@@ -391,6 +452,9 @@ void write_trace_text(const ScanResult& r, std::ostream& out) {
             if (finding.severity == "warning") label += label.empty() ? "[warning]" : " [warning]";
             out << "  " << (label.empty() ? std::string() : label + ": ") << sanitize_display(finding.text) << '\n';
         }
+    }
+    if (r.trace_diff) {
+        for (const auto& line : trace_diff_lines(*r.trace_diff)) out << line << '\n';
     }
 }
 

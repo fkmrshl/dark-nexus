@@ -22,6 +22,16 @@ std::vector<std::string> trace_paths_lines(const TracePaths& paths);
 // and the findings. Safe for a terminal.
 std::vector<std::string> trace_filter_lines(const TraceFilterMap& map);
 
+// Continuous mode: how long it ran and which hops changed; empty without it.
+std::vector<std::string> trace_monitor_lines(const TraceMonitorReport& monitor);
+
+// Differences to an earlier trace, one line each.
+std::vector<std::string> trace_diff_lines(const TraceDiff& diff);
+
+// Loads a JSON report with a trace in it. Throws std::runtime_error when the
+// file is missing, too large, not a report or has no trace.
+ScanResult load_trace_report(const std::string& path);
+
 struct SubdomainReportPaths {
     std::string prefix;
     std::string json_path;
@@ -144,10 +154,14 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TracePathMtu, status, mtu, faile
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TracePathNode, addr, hostname, asn, flows, reached, min_rtt_ms, next, mpls, interfaces)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TracePathHop, ttl, probes, flows, complete, nodes)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TracePaths, status, error, flows, probes, routes, hops)
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TraceReport, address, protocol, port, max_hops, probes, parallel_hops, probe_interval_ms, timeout_ms, gap_limit, rate, stop_reason, error, reached, destination_ttl, duration_ms, probes_sent, send_retries, replies, unmatched, duplicates, late, udp_unattributed, serial_mode, enrichment_error, path_mtu, paths, analysis)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TraceMonitorChange, cycle, ttl, before, after)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TraceMonitorReport, cycles, seconds, change_count, changes, error)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TraceReport, address, protocol, port, max_hops, probes, parallel_hops, probe_interval_ms, timeout_ms, gap_limit, rate, stop_reason, error, reached, destination_ttl, duration_ms, probes_sent, send_retries, replies, unmatched, duplicates, late, udp_unattributed, serial_mode, enrichment_error, path_mtu, paths, monitor, analysis)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TraceFilterHop, ttl, addr, annotation, reached)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TraceFilterRun, protocol, port, outcome, ttl, addr, annotation, hops)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TraceFilterMap, summary, findings, runs)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TraceChange, kind, ttl_before, ttl_after, text)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TraceDiff, summary, baseline, changes)
 
 inline void to_json(json& j, const PortScanReport& scan) {
     j = json{{"protocol", scan.protocol}, {"open_count", scan.open_count}, {"scanned_count", scan.scanned_count},
@@ -222,6 +236,7 @@ namespace nlohmann {
             if (r.port_scan) j["port_scan"] = *r.port_scan;
             if (r.trace_info) j["trace_info"] = *r.trace_info;
             if (r.trace_filter) j["trace_filter"] = *r.trace_filter;
+            if (r.trace_diff) j["trace_diff"] = *r.trace_diff;
         }
         static void from_json(const json& j, ScanResult& r) {
             j.at("schema_version").get_to(r.schema_version);
@@ -267,6 +282,12 @@ namespace nlohmann {
                 r.trace_filter = trace_filter->get<TraceFilterMap>();
             } else {
                 r.trace_filter.reset();
+            }
+            const auto trace_diff = j.find("trace_diff");
+            if (trace_diff != j.end() && !trace_diff->is_null()) {
+                r.trace_diff = trace_diff->get<TraceDiff>();
+            } else {
+                r.trace_diff.reset();
             }
             j.at("dns_records").get_to(r.dns_records);
         }

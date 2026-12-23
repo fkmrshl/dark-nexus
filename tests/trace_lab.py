@@ -21,6 +21,7 @@ Usage: trace_lab.py BINARY [--only NAME[,NAME...]] [--list] [--report-only]
 
 import json
 import os
+import select
 import shutil
 import signal
 import subprocess
@@ -541,6 +542,161 @@ def sc_v6_filter_map(lab):
     expect(sorted(got) == [("icmp", 0), ("tcp", 80), ("tcp", 443), ("tcp", 8443), ("udp", 33434)], run, "runs %s" % got)
     expect(set(got.values()) == {("reached", 4, TARGET6)}, run, "every protocol reaches the target: %s" % got)
     expect("no filter seen" in run.stdout, run, "summary on the terminal")
+
+
+def monitor(run):
+    return run.info.get("monitor") or {}
+
+
+def sc_continuous(lab, protocol, v6=False):
+    (build_topology6 if v6 else build_topology)()
+    run = lab.trace(*FAST, "--max-hops", "10", "--continuous", "--cycles", "5", *proto_args(protocol),
+                    target=TARGET6 if v6 else TARGET)
+    expect_clean(run, addrs=(V6_R1, V6_R2, V6_R3, TARGET6) if v6 else (R1, R2, R3, TARGET))
+    expect([h.get("sent") for h in run.hops] == [5] * 4, run, "the table holds the totals: %s" % [h.get("sent") for h in run.hops])
+    m = monitor(run)
+    expect(m.get("cycles") == 5 and m.get("change_count") == 0 and 4.0 <= m.get("seconds", 0) <= 8.0, run, "monitor %s" % m)
+    expect("Monitored 5 cycles in" in run.stdout and "WORST ms" in run.stdout and "\033" not in run.stdout, run, "final table")
+
+
+def sc_continuous_udp_data(lab):
+    """All phases on one open UDP port whose data comes twice, r2 silent: no
+    phase takes another's data, and repeats do not move the target."""
+    build_topology(delay_ms=30)
+    nft("r2", "output", "icmp type time-exceeded drop")
+    responder = subprocess.Popen(
+        ["ip", "netns", "exec", "t", sys.executable, "-I", "-c",
+         "import socket\n"
+         "s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\n"
+         "s.bind(('203.0.113.10',33434))\n"
+         "while True:\n"
+         "    d,a=s.recvfrom(2048)\n"
+         "    s.sendto(b'pong',a); s.sendto(b'pong',a)\n"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(0.3)
+        run = lab.trace(*FAST, "--max-hops", "10", "--protocol", "udp", "--destination-port", "33434", "--paths",
+                        "--continuous", "--cycles", "6", timeout=90)
+        expect(path_mtu(run).get("status") == "ok" and path_mtu(run).get("mtu") == 1500, run, "path MTU %s" % path_mtu(run))
+        found = [list(path_nodes(run, t)) for t in (1, 2, 3, 4)]
+        expect(found == [[R1], [], [R3], [TARGET]] and paths(run).get("routes") == 1, run, "paths %s" % found)
+        expect([h["addr"] for h in run.hops] == [R1, "", R3, TARGET], run, "hops")
+        last = run.hops[3]
+        expect(last["sent"] == 6 and last["loss_pct"] == 0 and 25 < last["min_rtt_ms"] and last["max_rtt_ms"] < 200, run,
+               "the target's own times: %s" % last)
+        expect(monitor(run).get("change_count") == 0, run, "no route change")
+    finally:
+        responder.kill()
+        responder.wait()
+
+
+def sc_continuous_outage(lab):
+    """The host's link goes down for some cycles: loss, and the run goes on."""
+    build_topology()
+    out = os.path.join(lab.workdir, "outage.json")
+    cmd = [lab.binary, "--no-color", "--traceroute", TARGET, *FAST, "--no-mtu", "--continuous", "--cycles", "10", "--output", out]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        time.sleep(6.0)
+        sh("ip", "link", "set", "h0", "down")
+        time.sleep(3.0)
+        sh("ip", "link", "set", "h0", "up")
+        sh("ip", "route", "add", "default", "via", "192.0.2.2")
+        stdout, _ = proc.communicate(timeout=30)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    if proc.returncode != 0:
+        raise Failure("exit %d: %s" % (proc.returncode, stdout[-800:]))
+    with open(out, encoding="utf-8") as fh:
+        report = json.load(fh)
+    rows, m = report["trace"], report["trace_info"]["monitor"]
+    if m["cycles"] != 10 or m["error"] or m["change_count"] != 0 or len(rows) != 4:
+        raise Failure("after the outage: %s" % m)
+    lost = [h["sent"] - h["received"] for h in rows]
+    if [h["sent"] for h in rows] != [10] * 4 or not all(1 <= n <= 6 for n in lost):
+        raise Failure("lost probes: %s" % lost)
+
+
+def sc_continuous_cancel(lab):
+    """Ctrl-C on a terminal: live table, final table, complete report."""
+    import pty
+    build_topology()
+    out = os.path.join(lab.workdir, "live.json")
+    cmd = [lab.binary, "--no-color", "--traceroute", TARGET, *FAST, "--no-mtu", "--continuous", "--output", out]
+    master, slave = pty.openpty()
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=slave, stderr=slave, env=dict(os.environ, TERM="xterm"))
+    os.close(slave)
+    text = b""
+    try:
+        end = time.monotonic() + 7.0
+        sent = None
+        while True:
+            if sent is None and time.monotonic() >= end:
+                sent = time.monotonic()
+                proc.send_signal(signal.SIGINT)
+            ready, _, _ = select.select([master], [], [], 0.2)
+            if ready:
+                try:
+                    chunk = os.read(master, 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                text += chunk
+            elif sent is not None and (proc.poll() is not None or time.monotonic() - sent > 10):
+                break
+        proc.wait(timeout=5)
+        waited = time.monotonic() - sent if sent else -1.0
+    finally:
+        os.close(master)
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    shown = text.decode("utf-8", "replace")
+    if not 0 <= waited < 1.5 or proc.returncode != 130:
+        raise Failure("exit %s, %.2f s after SIGINT: %s" % (proc.returncode, waited, shown[-600:]))
+    if shown.count("\033[5A") < 4 or "Monitored" not in shown:
+        raise Failure("no live table: %r" % shown[-800:])
+    with open(out, encoding="utf-8") as fh:
+        report = json.load(fh)
+    info = report["trace_info"]
+    if info["stop_reason"] != "destination" or not info["reached"] or not 2 <= info["monitor"]["cycles"] <= 6:
+        raise Failure("report after Ctrl-C: %s %s" % (info["stop_reason"], info["monitor"]))
+    if [h["addr"] for h in report["trace"]] != [R1, R2, R3, TARGET] or any(h["loss_pct"] for h in report["trace"]):
+        raise Failure("rows after Ctrl-C: %s" % report["trace"])
+
+
+def sc_route_change(lab):
+    """The path moves from r2 to r2b: seen live and against the earlier report."""
+    build_topology(ecmp=True)
+    sh("ip", "-n", "r1", "route", "replace", "203.0.113.0/24", "via", R2)
+    before = lab.trace(*FAST, "--no-mtu")
+    baseline = before.args[-1]
+    same = lab.trace(*FAST, "--no-mtu", "--compare", baseline)
+    diff = same.report.get("trace_diff") or {}
+    expect(diff.get("summary") == "No differences to the earlier trace." and diff.get("changes") == [], same, "same path: %s" % diff)
+    expect(diff.get("baseline") == before.report["start_time"], same, "date of the earlier trace")
+    timer = subprocess.Popen([sys.executable, "-I", "-c",
+                              "import subprocess, time\ntime.sleep(6)\n"
+                              "subprocess.run(['ip','-n','r1','route','replace','203.0.113.0/24','via','192.0.2.18'])\n"])
+    try:
+        run = lab.trace(*FAST, "--no-mtu", "--continuous", "--cycles", "8")
+    finally:
+        timer.wait()
+    changes = {(c["ttl"], c["before"], c["after"]) for c in monitor(run).get("changes", [])}
+    expect(changes == {(2, R2, "192.0.2.18"), (3, R3, "192.0.2.22")}, run, "live changes %s" % monitor(run))
+    expect("hop 2 changed from %s to 192.0.2.18" % R2 in run.stdout, run, "changes on the terminal")
+    after = lab.trace(*FAST, "--no-mtu", "--compare", baseline)
+    kinds = [(c["kind"], c["ttl_after"]) for c in after.report["trace_diff"]["changes"]]
+    expect(("hop_changed", 2) in kinds and ("hop_changed", 3) in kinds, after, "differences %s" % kinds)
+    expect("hop 2 is 192.0.2.18 now, it was %s." % R2 in after.stdout, after, "differences on the terminal")
+    bad = os.path.join(lab.workdir, "bad.json")
+    with open(bad, "w", encoding="ascii") as fh:
+        fh.write("{\"trace\": 5")
+    broken = lab.trace(*FAST, "--compare", bad, expect_code=1)
+    expect(not broken.hops and any("not a JSON report" in e for e in broken.report["errors"]), broken, "a bad file stops the run")
 
 
 def sc_udp_open(lab, reply="b'pong'"):
@@ -1073,6 +1229,14 @@ SCENARIOS = {
     "v6-paths": lambda lab: sc_paths(lab, True),
     "filter-map": sc_filter_map,
     "v6-filter-map": sc_v6_filter_map,
+    "continuous-icmp": lambda lab: sc_continuous(lab, "icmp"),
+    "continuous-udp": lambda lab: sc_continuous(lab, "udp"),
+    "continuous-tcp": lambda lab: sc_continuous(lab, "tcp"),
+    "v6-continuous": lambda lab: sc_continuous(lab, "udp", True),
+    "continuous-udp-data": sc_continuous_udp_data,
+    "continuous-outage": sc_continuous_outage,
+    "continuous-cancel": sc_continuous_cancel,
+    "route-change": sc_route_change,
     "v6-base-icmp": lambda lab: sc_v6_base(lab, "icmp"),
     "v6-base-udp": lambda lab: sc_v6_base(lab, "udp"),
     "v6-base-tcp": lambda lab: sc_v6_base(lab, "tcp"),
