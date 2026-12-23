@@ -298,6 +298,7 @@ void valid_cases() {
         {"traceroute", "--timeout", "10"}, {"traceroute", "--destination-port", "80"},
         {"traceroute", "--no-rdns", nullptr}, {"traceroute", "--no-asn", nullptr},
         {"traceroute", "--no-mtu", nullptr},
+        {"traceroute", "--ipv4", nullptr}, {"traceroute", "--ipv6", nullptr},
         {"traceroute", "--probe-interval", "0"}, {"traceroute", "--gap-limit", "1"},
         {"traceroute", "--rate", "10"}, {"traceroute", "--dns-timeout", "100"},
         {"dns", "--timeout", "10"}, {"whois", "--timeout", "10"},
@@ -488,6 +489,13 @@ void invalid_cases() {
         {"--retries", "0"}, {"--banner-timeout", "10"}, {"--udp", ""}, {"--connect", ""},
         {"--ipv4", ""}, {"--ipv6", ""}, {"--no-tls", ""}, {"--no-http", ""}, {"--rate", "10"}
     };
+    check(cli::parse({"--traceroute", "::1", "--ipv6"}).family == cli::Family::IPv6, "traceroute IPv6 switch");
+    rejects({"--traceroute", "x", "--ipv4", "--ipv6"}, "traceroute family flags are exclusive");
+    for (const char* module : {"--subdomain", "--dns", "--whois", "--ip-intel", "--site", "--os-detect",
+                               "--netscan", "--recon"}) {
+        for (const char* flag : {"--ipv4", "--ipv6"})
+            rejects({module, "x", flag}, std::string("family flag scope ") + module + " " + flag);
+    }
     for (const auto& item : port_flags) {
         std::vector<std::string> args {"--dns", "x", item.first};
         if (!item.second.empty()) args.push_back(item.second);

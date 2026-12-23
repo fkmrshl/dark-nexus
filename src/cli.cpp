@@ -228,7 +228,7 @@ Options parse(const std::vector<std::string>& args) {
             if (attached) throw Error(flag + " does not take a value");
             once("family", flag);
             options.family = flag == "--ipv4" ? Family::IPv4 : Family::IPv6;
-            scope("portscan");
+            scope("portscan traceroute");
         } else if (flag == "--ports" || flag == "-p") {
             once("port-selection", flag);
             const auto ports = port_set(value(), flag);
@@ -618,6 +618,8 @@ std::string help(const std::string& module) {
     } else if (module == "traceroute") {
         out << "\nTraceroute options\n"
             << "      --protocol MODE      icmp (default), udp or tcp\n"
+            << "      --ipv4 / --ipv6      Force the address family (mutually exclusive);\n"
+            << "                         a name uses IPv4 if it has an A record, else IPv6\n"
             << "      --max-hops N         Hop limit, 1..255 (default: 40)\n"
             << "      --probes N           Probes per hop, 1..10 (default: 3)\n"
             << "      --parallel-hops N    Hops probed at the same time, 1..32 (default: 16)\n"

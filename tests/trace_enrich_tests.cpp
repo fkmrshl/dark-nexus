@@ -55,6 +55,18 @@ void cymru_origin_parsing() {
     CHECK(cymru::parse_origin("1 | 8.8.8.0/024 | US | arin | x").empty());
     // A malformed line does not hide a valid one.
     CHECK(cymru::parse_origin("junk\n7 | 8.8.8.0/24 | US | arin | x") == "7");
+    // IPv6 prefixes: /0../128, the longest wins, also against IPv4 lines.
+    CHECK(cymru::parse_origin("64500 | 2001:db8::/32 | ZZ | arin | x") == "64500");
+    CHECK(cymru::parse_origin("1 | 2001:db8::1/128 | ZZ | arin | x") == "1");
+    CHECK(cymru::parse_origin("1 | ::/0 | ZZ | arin | x") == "1");
+    CHECK(cymru::parse_origin("\"100 | 2001:db8::/32 | ZZ | arin | x\"\n"
+                              "\"300 | 2001:db8:1:2::/64 | ZZ | arin | x\"\n"
+                              "\"200 | 2001:db8:1::/48 | ZZ | arin | x\"\n") == "300");
+    CHECK(cymru::parse_origin("4 | 192.0.2.0/24 | ZZ | arin | x\n6 | 2001:db8::/32 | ZZ | arin | x") == "6");
+    CHECK(cymru::parse_origin("1 | 2001:db8::/129 | ZZ | arin | x").empty());
+    CHECK(cymru::parse_origin("1 | 2001:db8::/1000 | ZZ | arin | x").empty());
+    CHECK(cymru::parse_origin("1 | 2001:db8::/ | ZZ | arin | x").empty());
+    CHECK(cymru::parse_origin("1 | 2001:db8::zz/32 | ZZ | arin | x").empty());
 }
 
 void cymru_name_parsing() {
@@ -94,6 +106,15 @@ void cymru_query_names() {
                            "169.254.0.1", "198.18.0.1", "198.51.100.1", "203.0.113.1", "224.0.0.1",
                            "0.0.0.0", "255.255.255.255"})
         CHECK(cymru::origin_query(Address::v4(host_order(ip))).empty());
+    // IPv6: 32 reversed nibbles of 2a00::1 (used only as a string, never sent).
+    CHECK(cymru::origin_query(Address::parse("2a00::1")) ==
+          "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.a.2.origin6.asn.cymru.com");
+    for (const char* ip : {"::1", "fe80::1", "fc00::1", "ff02::1", "2001:db8::1", "3fff::1", "::ffff:192.0.2.1",
+                           "::ffff:1.2.3.4"}) {
+        CHECK(Address::parse(ip).is_v6());
+        CHECK(cymru::origin_query(Address::parse(ip)).empty());
+    }
+    CHECK(cymru::origin_query(Address()).empty());
 }
 
 void display_helpers() {

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cstring>
 #include <memory>
 
 namespace trace {
@@ -71,17 +72,20 @@ std::string parse_origin(const std::string& raw) {
         const std::string& prefix = fields[1];
         const std::size_t slash = prefix.find('/');
         if (slash == std::string::npos || slash == 0) continue;
+        const std::string network = prefix.substr(0, slash);
         in_addr addr{};
-        if (inet_pton(AF_INET, prefix.substr(0, slash).c_str(), &addr) != 1) continue;
+        in6_addr addr6{};
+        const bool v4 = inet_pton(AF_INET, network.c_str(), &addr) == 1;
+        if (!v4 && inet_pton(AF_INET6, network.c_str(), &addr6) != 1) continue;
         const std::string len_text = prefix.substr(slash + 1);
-        if (len_text.empty() || len_text.size() > 2 ||
+        if (len_text.empty() || len_text.size() > (v4 ? 2U : 3U) ||
             len_text.find_first_not_of("0123456789") != std::string::npos)
             continue;
         unsigned int len = 0;
         const char* lfirst = len_text.data();
         const char* llast = lfirst + len_text.size();
         const auto lres = std::from_chars(lfirst, llast, len);
-        if (lres.ec != std::errc() || lres.ptr != llast || len > 32U) continue;
+        if (lres.ec != std::errc() || lres.ptr != llast || len > (v4 ? 32U : 128U)) continue;
         if (static_cast<int>(len) > best_len) {
             best_len = static_cast<int>(len);
             best = std::to_string(asn);
@@ -102,6 +106,22 @@ std::string parse_as_name(const std::string& raw) {
 }
 
 std::string origin_query(const Address& addr) {
+    if (addr.is_v6()) {
+        const Address::Bytes& b = addr.bytes();
+        const bool global_unicast = (b[0] & 0xE0U) == 0x20U;                               // 2000::/3
+        const bool documentation = b[0] == 0x3FU && b[1] == 0xFFU && (b[2] & 0xF0U) == 0U;  // 3fff::/20
+        if (!global_unicast || documentation || !InputGuard::is_public_ip(addr.text())) return "";
+        const char* digits = "0123456789abcdef";
+        std::string name;
+        for (std::size_t i = b.size(); i > 0U; --i) {
+            const unsigned int byte = b[i - 1U];
+            name += digits[byte & 0x0FU];
+            name += '.';
+            name += digits[byte >> 4U];
+            name += '.';
+        }
+        return name + "origin6.asn.cymru.com";
+    }
     if (!addr.is_v4()) return "";
     const std::uint32_t h = addr.v4_host();
     if (!InputGuard::is_public_ipv4_host_order(h)) return "";
@@ -220,8 +240,8 @@ void Enricher::on_txt(void* arg, ares_status_t status, std::size_t /*timeouts*/,
 }
 
 void Enricher::start_ptr(const Address& addr) {
-    if (!addr.is_v4()) {
-        addrs_[addr].ptr_done = true;  // IPv4 only for now: no query, empty name
+    if (addr.empty()) {
+        addrs_[addr].ptr_done = true;  // no address: no query, empty name
         return;
     }
     const std::uint64_t id = next_id_++;
@@ -230,11 +250,22 @@ void Enricher::start_ptr(const Address& addr) {
     lookup.addr = addr;
     inflight_.emplace(id, lookup);  // before the call: the callback may run synchronously
     sockaddr_in sa{};
-    sa.sin_family = AF_INET;
-    sa.sin_addr.s_addr = htonl(addr.v4_host());
+    sockaddr_in6 sa6{};
+    const sockaddr* name = nullptr;
+    ares_socklen_t length = 0;
+    if (addr.is_v6()) {
+        sa6.sin6_family = AF_INET6;
+        std::memcpy(&sa6.sin6_addr, addr.bytes().data(), sizeof(sa6.sin6_addr));
+        name = reinterpret_cast<const sockaddr*>(&sa6);
+        length = static_cast<ares_socklen_t>(sizeof(sa6));
+    } else {
+        sa.sin_family = AF_INET;
+        sa.sin_addr.s_addr = htonl(addr.v4_host());
+        name = reinterpret_cast<const sockaddr*>(&sa);
+        length = static_cast<ares_socklen_t>(sizeof(sa));
+    }
     auto* context = new CallbackContext{this, id};
-    ares_getnameinfo(channel_, reinterpret_cast<const sockaddr*>(&sa), static_cast<ares_socklen_t>(sizeof(sa)),
-                     ARES_NI_LOOKUPHOST | ARES_NI_NAMEREQD, &Enricher::on_nameinfo, context);
+    ares_getnameinfo(channel_, name, length, ARES_NI_LOOKUPHOST | ARES_NI_NAMEREQD, &Enricher::on_nameinfo, context);
 }
 
 void Enricher::start_txt(Kind kind, const Address& addr, const std::string& asn, const std::string& name) {

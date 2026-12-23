@@ -502,6 +502,9 @@ import socket, struct, sys, threading, time
 if sys.argv[2] == "slow":
     # Answered after 3.5 s: inside a 5 s --dns-timeout, beyond 2 c-ares tries.
     names = {"2.2.0.192.in-addr.arpa": (3.5, b"r1.lab.test")}
+elif sys.argv[2] == "v6":
+    import ipaddress
+    names = {ipaddress.ip_address("2001:db8:0:1::2").reverse_pointer: (0.0, b"r1.six.test")}
 else:
     names = {
         "2.2.0.192.in-addr.arpa": (0.0, b"r1.lab.test"),
@@ -834,6 +837,32 @@ def sc_v6_both_families(lab):
                 proc.wait()
 
 
+def sc_v6_rdns(lab):
+    """ip6.arpa names through the local fake server; no ASN query for 2001:db8::/32.
+    Also the IPv6 table and the family flags."""
+    build_topology6()
+    install_resolver("nameserver 127.0.0.1\n")
+    log = os.path.join(lab.workdir, "dns.log")
+    server = subprocess.Popen([sys.executable, "-I", "-c", DNS_SERVER, log, "v6"],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(0.3)
+        run = lab.trace("--timeout", "1000", "--max-hops", "10", "--dns-timeout", "1000", "--ipv6", target=TARGET6)
+    finally:
+        server.kill()
+        server.wait()
+    expect(run.info.get("stop_reason") == "destination" and len(run.hops) == 4, run, "reaches the target")
+    names = [h.get("hostname", "") for h in run.hops]
+    expect(names == ["r1.six.test", "", "", ""], run, "PTR names: %r" % names)
+    with open(log, encoding="ascii", errors="replace") as fh:
+        queries = fh.read().split("\n")
+    expect(not any(q.startswith("16 ") for q in queries), run, "no TXT (ASN) query: %r" % queries)
+    lines = run.stdout.split("\n")
+    header = next((l for l in lines if "ADDRESS" in l and "HOSTNAME" in l), "")
+    first = next((l for l in lines if V6_R1 in l and "r1.six.test" in l), "")
+    expect(header and header.index("HOSTNAME") == first.find("r1.six.test"), run, "aligned IPv6 table")
+
+
 SCENARIOS = {
     "base-icmp": lambda lab: sc_base(lab, "icmp"),
     "base-udp": lambda lab: sc_base(lab, "udp"),
@@ -877,6 +906,7 @@ SCENARIOS = {
     "v6-open-ports": sc_v6_open_ports,
     "v6-rfc5837": sc_v6_rfc5837,
     "v6-both-families": sc_v6_both_families,
+    "v6-rdns": sc_v6_rdns,
 }
 
 

@@ -132,8 +132,12 @@ TraceHop to_trace_hop(const trace::RowReport& report, bool detect_mtu) {
     return hop;
 }
 
-void print_columns(const TraceConfig& cfg) {
-    std::cout << "  " << std::left << std::setw(5) << "HOP" << std::setw(18) << "ADDRESS";
+// ADDRESS column: the IPv6 width fits the longest numeric address (39).
+constexpr int kAddressWidthV4 = 18;
+constexpr int kAddressWidthV6 = 41;
+
+void print_columns(const TraceConfig& cfg, int address_width) {
+    std::cout << "  " << std::left << std::setw(5) << "HOP" << std::setw(address_width) << "ADDRESS";
     if (cfg.resolve_dns) std::cout << std::setw(27) << "HOSTNAME";
     std::cout << std::setw(10) << "AVG ms" << std::setw(10) << "MIN ms" << std::setw(10) << "MAX ms";
     if (cfg.show_jitter) std::cout << std::setw(11) << "JITTER ms";
@@ -143,7 +147,7 @@ void print_columns(const TraceConfig& cfg) {
 }
 
 // One line per responder; the first carries the hop number, loss and notes.
-void print_hop(const TraceConfig& cfg, const TraceHop& hop) {
+void print_hop(const TraceConfig& cfg, const TraceHop& hop, int address_width) {
     std::ostringstream line;
     line << std::left;
     if (hop.responders.empty()) {
@@ -156,7 +160,7 @@ void print_hop(const TraceConfig& cfg, const TraceHop& hop) {
     }
     for (std::size_t i = 0; i < hop.responders.size(); ++i) {
         const TraceResponder& r = hop.responders[i];
-        line << "  " << std::setw(5) << (i == 0 ? std::to_string(hop.ttl) : std::string()) << std::setw(18)
+        line << "  " << std::setw(5) << (i == 0 ? std::to_string(hop.ttl) : std::string()) << std::setw(address_width)
              << r.addr;
         if (cfg.resolve_dns) line << std::setw(27) << fit(sanitize(r.hostname), 26);
         line << std::setw(10) << ms(r.avg_rtt_ms) << std::setw(10) << ms(r.min_rtt_ms) << std::setw(10)
@@ -262,13 +266,14 @@ void traceroute(const std::string& target, const TraceConfig& config) {
     if (cfg.protocol != TraceConfig::ICMP) std::cout << "  port " << cfg.dst_port;
     std::cout << "  " << cfg.max_hops << " hops  " << cfg.queries_per_hop << " probes/hop  " << cfg.timeout_ms
               << " ms timeout  " << cfg.probe_interval_ms << " ms interval  " << cfg.rate << " probes/s\n\n";
-    print_columns(cfg);
+    const int address_width = address.is_v6() ? kAddressWidthV6 : kAddressWidthV4;
+    print_columns(cfg, address_width);
 
     int printed = 0;
     int timeouts = 0;
     const trace::RowSink sink = [&](const trace::RowReport& report) {
         const TraceHop hop = to_trace_hop(report, cfg.detect_mtu);
-        print_hop(cfg, hop);
+        print_hop(cfg, hop, address_width);
         ++printed;
         if (hop.responders.empty() && hop.sent > 0) ++timeouts;
     };

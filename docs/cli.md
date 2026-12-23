@@ -28,7 +28,7 @@ Unknown options, missing values, repeated or conflicting flags, and options that
 | `--whois` | Domain or IP | WHOIS registration/allocation fields |
 | `--netscan` | IPv4 address | Host discovery and fixed-port inspection of the containing /24 |
 | `--os-detect` | Hostname or IPv4 | OS fingerprint estimate |
-| `--traceroute` | Hostname or IPv4 | Network path probes |
+| `--traceroute` | Hostname or IP | Network path probes |
 | `--ip-intel` | Hostname or IP | IP context and quick port checks |
 | `--site` | HTTP(S) URL or hostname | Resolve a website host and run IP intelligence |
 | `--recon` | Hostname or IPv4 | Sequential IP intelligence, DNS, OS, and port checks |
@@ -306,6 +306,7 @@ dark-nexus --traceroute 127.0.0.1 --protocol tcp --destination-port 8080 \
 | Option | Values / default |
 | --- | --- |
 | `--protocol icmp\|udp\|tcp` | Probe protocol; default `icmp` |
+| `--ipv4`, `--ipv6` | Force the address family; mutually exclusive |
 | `--max-hops N` | `1..255`; default `40` |
 | `--probes N` | Probes per hop, `1..10`; default `3` |
 | `--parallel-hops N` | Hops probed at the same time, `1..32`; default `16` |
@@ -319,7 +320,13 @@ dark-nexus --traceroute 127.0.0.1 --protocol tcp --destination-port 8080 \
 | `--no-asn` | Skip all ASN requests and omit the ASN column |
 | `--no-mtu` | Do not set the DF bit and skip MTU reporting |
 
-All traceroute protocols require raw socket access through effective `CAP_NET_RAW` to receive intermediate-hop ICMP replies. Run the installed executable as a regular user with the file capability for this workflow. Traceroute also keeps raw socket access when started with `sudo`. TCP probes are sent and their replies received on raw sockets as well. The current traceroute engine is IPv4 and port-scan address-family flags do not apply here.
+All traceroute protocols require raw socket access through effective `CAP_NET_RAW` to receive intermediate-hop ICMP replies. Run the installed executable as a regular user with the file capability for this workflow. Traceroute also keeps raw socket access when started with `sudo`. TCP probes are sent and their replies received on raw sockets as well.
+
+Traceroute works over IPv4 and IPv6. An address literal selects its own family. A hostname uses IPv4 when it has an A record and IPv6 otherwise; `--ipv4` or `--ipv6` forces the family. A literal that contradicts the flag is a usage error (exit `2`). Targets with a zone, such as `fe80::1%eth0`, are not supported.
+
+```sh
+dark-nexus --traceroute ::1 --ipv6 --max-hops 5 --no-asn
+```
 
 UDP and TCP probes keep one flow for the whole trace: the destination port is fixed and so is the source port, so routers that balance per flow (ECMP) keep every probe on the same path. ICMP probes keep a fixed identifier and checksum for the same reason. ICMP probes do not use the destination port.
 
@@ -329,9 +336,11 @@ A probe without a reply first counts as lost after an adaptive wait derived from
 
 The trace stops when:
 - the destination answers (ICMP echo reply, UDP port unreachable or data, TCP SYN-ACK or RST);
-- a router or the target reports Destination Unreachable. The row shows `!N` (network), `!H` (host), `!P` (protocol), `!F` (fragmentation needed), `!S` (source route failed), `!X` (administratively prohibited), `!V`, `!C` or `!<code>`. Port unreachable means the destination in UDP mode; in ICMP and TCP mode a router sends it as a firewall reject (`!3`);
+- a router or the target reports Destination Unreachable. The row shows `!N` (network), `!H` (host), `!P` (protocol), `!F` (fragmentation needed), `!S` (source route failed), `!X` (administratively prohibited), `!V`, `!C` or `!<code>`. Port unreachable means the destination in UDP mode; in ICMP and TCP mode a router sends it as a firewall reject (`!3` for IPv4, `!4` for IPv6). The letters follow the meaning of the ICMP or ICMPv6 code; in IPv6, `!S` means beyond the scope of the source address;
 - `--gap-limit` hops in a row stay silent (the silent rows are printed and then the trace ends);
 - `--max-hops` is reached, Ctrl-C is pressed (rows measured so far are printed) or a probe cannot be sent.
+
+JSON reports keep the ICMP type and code of each responder as received. IPv6 replies use ICMPv6 numbering: time exceeded is type `3` (IPv4: `11`), destination unreachable is type `1` with port unreachable as code `4`, and echo reply is type `129`. IPv6 traces report no MTU, and `--no-mtu` has no effect on them.
 
 JSON reports record the reason in `trace_info.stop_reason`. Routers limit Destination Unreachable messages too, and Linux charges a routing error twice against that limit, so repeated traces to an unreachable network can show loss on the last row.
 
@@ -339,13 +348,13 @@ After the summary the trace prints an `Analysis` block: a one-line summary and t
 
 When the target answers UDP probes with data (an open UDP port), the reply does not identify the probe. Hops above the last router are then probed one probe at a time (serial mode). The result stays exact but takes longer; the summary and `trace_info.serial_mode` say so.
 
-Reverse DNS and ASN lookups run while probing continues, through the system resolver configuration. ASN lookups use the Team Cymru DNS service (`origin.asn.cymru.com`, `asn.cymru.com`).
+Reverse DNS and ASN lookups run while probing continues, through the system resolver configuration. ASN lookups use the Team Cymru DNS service (`origin.asn.cymru.com` for IPv4, `origin6.asn.cymru.com` for IPv6, and `asn.cymru.com`).
 
-The ASN column shows the AS number and name (for example `AS15169 GOOGLE - Google LLC, US`), or only the number when the name lookup fails. Only public hop addresses are sent to the DNS lookup; private and reserved hops are never queried and show an empty ASN.
+The ASN column shows the AS number and name (for example `AS15169 GOOGLE - Google LLC, US`), or only the number when the name lookup fails. Only public hop addresses are sent to the DNS lookup; private and reserved hops are never queried and show an empty ASN. For IPv6 this means only public addresses in `2000::/3` outside `3fff::/20` are queried.
 
 When a router quotes ICMP extensions, indented lines follow its row. `MPLS L=24005 TC=0 S=0 TTL=1, ...` lists the MPLS label stack (RFC 4950). `if in: eth1 #3 192.0.2.6 mtu 1500` shows the router's interface information (RFC 5837) for the role `in`, `sub-ip`, `out` or `next-hop`: name, interface index (`#`), address and MTU, each only when sent. Interface names come from the router and are shown sanitized and cut to 63 characters; treat them as untrusted. The lines appear whenever the data is present; there is no flag.
 
-`--no-rdns` and `--no-asn` bypass the corresponding lookup work entirely; they do more than hide columns. Resolving a hostname supplied as the target is still necessary. Use a numeric IPv4 target with both flags to avoid hostname and ASN enrichment requests. Intermediate routers may suppress or rate limit responses, so probe loss is not a measurement of end-to-end application loss.
+`--no-rdns` and `--no-asn` bypass the corresponding lookup work entirely; they do more than hide columns. Resolving a hostname supplied as the target is still necessary. Use a numeric target with both flags to avoid hostname and ASN enrichment requests. Intermediate routers may suppress or rate limit responses, so probe loss is not a measurement of end-to-end application loss.
 
 ## Reports and scripts
 

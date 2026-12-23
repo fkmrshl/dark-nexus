@@ -28,12 +28,15 @@ std::string trim_field(const std::string& text);
 std::vector<std::string> split_fields(const std::string& line);
 // First whitespace-delimited token of a field, digits only, 1..4294967295.
 bool parse_asn_token(const std::string& field, std::uint32_t& asn);
-// First ASN of the line with the longest valid prefix; "" when none.
+// First ASN of the line with the longest valid prefix (IPv4 /0../32 or IPv6
+// /0../128); "" when none.
 std::string parse_origin(const std::string& raw);
 // NAME of the first well-formed five-field line; "" when none.
 std::string parse_as_name(const std::string& raw);
-// "d.c.b.a.origin.asn.cymru.com" for a public IPv4 address; "" for anything
-// else (private, reserved, documentation, not IPv4), which is never queried.
+// "d.c.b.a.origin.asn.cymru.com" for a public IPv4 address, or the 32 reversed
+// nibbles + ".origin6.asn.cymru.com" for a public IPv6 address in 2000::/3
+// outside 3fff::/20; "" for anything else (private, reserved, documentation,
+// no address), which is never queried.
 std::string origin_query(const Address& addr);
 std::string name_query(const std::string& asn);
 // "AS15169 GOOGLE, US" (name cut to 30 bytes, sanitized); "" without an ASN.
