@@ -319,7 +319,7 @@ dark-nexus --traceroute 127.0.0.1 --protocol tcp --destination-port 8080 \
 | `--no-rdns` | Skip all reverse DNS requests and omit the hostname column |
 | `--no-asn` | Skip all ASN requests and omit the ASN column |
 | `--paths` | After the trace, look for parallel paths behind load balancers; off by default |
-| `--filter-map` | Trace with ICMP, UDP and TCP in turn and show where each is filtered; conflicts with `--paths`, `--continuous` and `--compare` |
+| `--filtermap` | Trace with ICMP, UDP and TCP in turn and show where each is filtered; conflicts with `--paths`, `--continuous` and `--compare` |
 | `--continuous` | After the trace keep probing every hop and show live statistics until Ctrl-C |
 | `--cycles N` | End `--continuous` after `1..1000000000` rounds; default: no limit |
 | `--compare FILE` | Compare the result with an earlier trace, a JSON report |
@@ -359,7 +359,7 @@ Paths: 2 routes seen with 11 flows
 
 JSON reports keep it in `trace_info.paths`: `status` (`complete`, `partial`, `failed`, `skipped`), `error`, `flows`, `probes`, `routes` and `hops` with their `nodes` (`addr`, `hostname`, `asn`, `flows`, `reached`, `min_rtt_ms`, `next`, and every distinct MPLS stack and RFC 5837 interface the address reported). `partial` means that some hop got fewer answers than the rule asks for, or that the search was stopped. After `failed` (no free sockets for the flows) the trace itself is reported, with status `partial` and exit code `1`. An address without `next` that is not the destination: no flow through it was answered at the hop after.
 
-`--filter-map` traces the target with ICMP, UDP (`--destination-port` with `--protocol udp`, otherwise 33434) and TCP 80 and 443 (plus `--destination-port` with `--protocol tcp`) one after another, without the path MTU, and compares where each protocol ends. The runs never overlap, because routers limit their ICMP errors. A run takes about as long as a normal trace. The table has one row per hop and one column per protocol: `ok` (the address in the row answered), `other` (another address answered), `*` (silent), `!X` and similar (the hop rejected it), `target`, or `-` (the run ended before this hop):
+`--filtermap` traces the target with ICMP, UDP (`--destination-port` with `--protocol udp`, otherwise 33434) and TCP 80 and 443 (plus `--destination-port` with `--protocol tcp`) one after another, without the path MTU, and compares where each protocol ends. The runs never overlap, because routers limit their ICMP errors. A run takes about as long as a normal trace. The table has one row per hop and one column per protocol: `ok` (the address in the row answered), `other` (another address answered), `*` (silent), `!X` and similar (the hop rejected it), `target`, or `-` (the run ended before this hop):
 
 ```text
 HOP  ADDRESS       ICMP       UDP 33434  TCP 80     TCP 443

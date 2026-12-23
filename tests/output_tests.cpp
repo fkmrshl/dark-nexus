@@ -500,7 +500,7 @@ bool test_trace_reports() {
         std::filesystem::remove_all(dir);
     }
     {
-        check(!result.trace_filter && !encoded.contains("trace_filter"), "no filter map without --filter-map");
+        check(!result.trace_filter && !encoded.contains("trace_filter"), "no filter map without --filtermap");
         TraceFilterMap map;
         map.summary = "ICMP reaches the target; TCP 443 does not.";
         map.findings = {"TCP 443: hop 2 (192.0.2.6) rejects it (!X)\x1b[2J."};

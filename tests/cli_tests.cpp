@@ -260,8 +260,8 @@ void valid_cases() {
           "traceroute protocol default port");
     check(cli::parse({"--traceroute", "192.0.2.1", "--probe-interval=0"}).probe_interval_ms == 0,
           "traceroute accepts --probe-interval=0");
-    check(cli::parse({"--traceroute", "192.0.2.1", "--filter-map"}).filter_map && !trace_defaults.filter_map, "filter map flag");
-    rejects({"--traceroute", "192.0.2.1", "--filter-map", "--paths"}, "filter map with paths");
+    check(cli::parse({"--traceroute", "192.0.2.1", "--filtermap"}).filter_map && !trace_defaults.filter_map, "filter map flag");
+    rejects({"--traceroute", "192.0.2.1", "--filtermap", "--paths"}, "filter map with paths");
     const auto monitor = cli::parse({"--traceroute", "192.0.2.1", "--continuous", "--cycles=5", "--compare", "a.json"});
     check(monitor.continuous && monitor.cycles == 5 && monitor.compare == "a.json" && !trace_defaults.continuous &&
               trace_defaults.cycles == 0 && trace_defaults.compare.empty(), "continuous mode and comparison flags");
@@ -269,8 +269,8 @@ void valid_cases() {
     rejects({"--traceroute", "192.0.2.1", "--cycles=5"}, "cycles without continuous mode");
     rejects({"--traceroute", "192.0.2.1", "--continuous", "--cycles=0"}, "zero cycles");
     rejects({"--traceroute", "192.0.2.1", "--continuous", "--probe-interval=99"}, "continuous mode without a pause");
-    rejects({"--traceroute", "192.0.2.1", "--filter-map", "--continuous"}, "filter map with continuous mode");
-    rejects({"--traceroute", "192.0.2.1", "--filter-map", "--compare=a.json"}, "filter map with a comparison");
+    rejects({"--traceroute", "192.0.2.1", "--filtermap", "--continuous"}, "filter map with continuous mode");
+    rejects({"--traceroute", "192.0.2.1", "--filtermap", "--compare=a.json"}, "filter map with a comparison");
     rejects({"--traceroute", "192.0.2.1", "--compare="}, "comparison without a file");
     check(cli::help().find('\033') == std::string::npos &&
               cli::modules().find('\033') == std::string::npos, "plain help and catalog");
@@ -310,7 +310,7 @@ void valid_cases() {
         {"traceroute", "--timeout", "10"}, {"traceroute", "--destination-port", "80"},
         {"traceroute", "--no-rdns", nullptr}, {"traceroute", "--no-asn", nullptr},
         {"traceroute", "--no-mtu", nullptr},
-        {"traceroute", "--paths", nullptr}, {"traceroute", "--filter-map", nullptr},
+        {"traceroute", "--paths", nullptr}, {"traceroute", "--filtermap", nullptr},
         {"traceroute", "--continuous", nullptr}, {"traceroute", "--compare", "a.json"},
         {"traceroute", "--ipv4", nullptr}, {"traceroute", "--ipv6", nullptr},
         {"traceroute", "--probe-interval", "0"}, {"traceroute", "--gap-limit", "1"},
@@ -521,7 +521,7 @@ void invalid_cases() {
             {"--no-permutations", ""}, {"--no-enrich", ""}, {"--no-deep-passive", ""},
             {"--protocol", "tcp"}, {"--max-hops", "2"}, {"--probes", "2"},
             {"--parallel-hops", "2"}, {"--destination-port", "80"},
-            {"--no-rdns", ""}, {"--no-asn", ""}, {"--no-mtu", ""}, {"--paths", ""}, {"--filter-map", ""},
+            {"--no-rdns", ""}, {"--no-asn", ""}, {"--no-mtu", ""}, {"--paths", ""}, {"--filtermap", ""},
             {"--continuous", ""}, {"--compare", "a.json"},
             {"--probe-interval", "10"}, {"--gap-limit", "2"}}) {
         std::vector<std::string> args {"--whois", "x", item.first};

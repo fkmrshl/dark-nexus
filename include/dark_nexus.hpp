@@ -306,7 +306,7 @@ struct TraceReport {
     TraceAnalysis analysis;
 };
 
-// Which protocols get through to a target (--filter-map).
+// Which protocols get through to a target (--filtermap).
 struct TraceFilterHop {
     int ttl = 0;
     std::string addr;             // "" when silent

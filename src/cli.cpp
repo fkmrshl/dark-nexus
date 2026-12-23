@@ -400,8 +400,8 @@ Options parse(const std::vector<std::string>& args) {
             options.compare = value();
             if (options.compare.empty()) throw Error("--compare needs a file name");
             scope("traceroute");
-        } else if (flag == "--filter-map") {
-            switch_option(options.filter_map, "filter-map");
+        } else if (flag == "--filtermap") {
+            switch_option(options.filter_map, "filtermap");
             scope("traceroute");
         } else if (flag == "--paths") {
             switch_option(options.paths, "paths");
@@ -501,7 +501,7 @@ Options parse(const std::vector<std::string>& args) {
     if (seen.count("rate"))
         options.rate = integer(rate_text, 1, options.module == "traceroute" ? 1000 : 100000, "--rate");
     if (options.filter_map && (options.paths || options.continuous || !options.compare.empty()))
-        throw Error("--filter-map conflicts with --paths, --continuous and --compare");
+        throw Error("--filtermap conflicts with --paths, --continuous and --compare");
     if (options.cycles != 0 && !options.continuous) throw Error("--cycles requires --continuous");
     if (options.continuous && options.probe_interval_ms < 100)
         throw Error("--continuous needs a --probe-interval of at least 100 ms");
@@ -658,7 +658,7 @@ std::string help(const std::string& module) {
             << "      --no-mtu             Do not set DF; skip path MTU discovery\n"
             << "      --paths              Then look for parallel paths (load balancing), 6 or more\n"
             << "                         flows per hop\n"
-            << "      --filter-map         Trace with ICMP, UDP and TCP (80, 443) in turn and show\n"
+            << "      --filtermap          Trace with ICMP, UDP and TCP (80, 443) in turn and show\n"
             << "                         where each protocol is filtered; conflicts with --paths,\n"
             << "                         --continuous and --compare\n"
             << "      --continuous         After the trace keep probing every hop, one round per\n"

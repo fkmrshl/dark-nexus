@@ -533,7 +533,7 @@ def sc_filter_map(lab):
     build_topology()
     nft("r2", "forward", "ip daddr %s udp dport 33434 drop" % TARGET)
     nft("r2", "forward", "ip daddr %s tcp dport 443 reject with icmp type admin-prohibited" % TARGET)
-    run = lab.trace(*FAST, "--max-hops", "10", "--gap-limit", "3", "--filter-map", timeout=90)
+    run = lab.trace(*FAST, "--max-hops", "10", "--gap-limit", "3", "--filtermap", timeout=90)
     got = filter_map(run)
     expect(got == {("icmp", 0): ("reached", 4, TARGET), ("udp", 33434): ("silent", 2, R2),
                    ("tcp", 80): ("reached", 4, TARGET), ("tcp", 443): ("rejected", 2, R2)}, run, "filter map %s" % got)
@@ -547,7 +547,7 @@ def sc_filter_map(lab):
 
 def sc_v6_filter_map(lab):
     build_topology6()
-    run = lab.trace(*FAST, "--max-hops", "10", "--filter-map", "--protocol", "tcp", "--destination-port", "8443",
+    run = lab.trace(*FAST, "--max-hops", "10", "--filtermap", "--protocol", "tcp", "--destination-port", "8443",
                     target=TARGET6, timeout=90)
     got = filter_map(run)
     expect(sorted(got) == [("icmp", 0), ("tcp", 80), ("tcp", 443), ("tcp", 8443), ("udp", 33434)], run, "runs %s" % got)
