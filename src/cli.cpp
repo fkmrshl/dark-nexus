@@ -632,7 +632,7 @@ std::string help(const std::string& module) {
             << "      --dns-timeout MS     Reverse DNS / ASN lookup deadline, 100..5000 (default: 2000)\n"
             << "      --no-rdns            Skip reverse DNS lookups\n"
             << "      --no-asn             Skip ASN lookups\n"
-            << "      --no-mtu             Do not set DF; skip MTU reporting\n"
+            << "      --no-mtu             Do not set DF; skip path MTU discovery\n"
             << "\nExample: dark-nexus --traceroute 192.0.2.1 --protocol udp --max-hops 20\n";
     } else if (module.empty()) {
         out << "\nExamples\n"

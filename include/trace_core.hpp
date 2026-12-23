@@ -77,9 +77,19 @@ struct CoreConfig {
     Millis min_wait{500};
 };
 
+// True when `quote` is a datagram of this run's flow: protocol, destination,
+// ports or echo identifier. The probe keys are not looked at.
+bool quote_of_flow(const CoreConfig& config, const QuotedProbe& quote);
+
 // Probe records are limited so keys never wrap: key_base + index stays within
 // [1, 0xFFFE]. Validate configs with valid_config().
 constexpr std::size_t kMaxProbeRecords = 8192;
+// Keys right after them, for path MTU discovery (trace_pmtu.hpp).
+constexpr std::size_t kMaxSizedProbes = 64;
+// Is this the key of a probe of this run, of whichever phase? A UDP checksum
+// behind a NAT is shifted by a constant and may look like another probe's key,
+// so a quote whose second key is ours is matched by that key only.
+bool key_of_run(const CoreConfig& config, std::uint16_t key);
 constexpr double kMaxRate = 1000.0;
 constexpr double kMinRate = 0.01;  // keeps 1e9 / rate nanoseconds far inside int64
 bool valid_config(const CoreConfig& config, std::string* why = nullptr);

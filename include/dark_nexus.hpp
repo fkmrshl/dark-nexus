@@ -200,7 +200,7 @@ struct TraceHop {
     double jitter_ms = -1.0;
     bool reached = false;         // the destination answered at this hop
     std::string annotation;       // "!H", "!N", "!X", ... (Destination Unreachable)
-    int mtu = 0;                  // next-hop MTU from Fragmentation Needed
+    int mtu = 0;                  // of the link after this router, when it limits the path; 0 otherwise
     std::vector<TraceResponder> responders;
 };
 
@@ -208,7 +208,7 @@ struct TraceHop {
 // One conclusion of the trace analyzer (src/trace_analyze.cpp).
 struct TraceFinding {
     int ttl = 0;                  // first hop it is about; 0 = the whole trace
-    std::string kind;             // loss, rate_limited, late, silent_hop, rtt_spike, rtt_jump
+    std::string kind;             // loss, rate_limited, late, silent_hop, rtt_spike, rtt_jump, mtu_black_hole
     std::string severity;         // info, warning
     std::string text;             // one sentence
 };
@@ -218,6 +218,24 @@ struct TraceAnalysis {
     std::string verdict;
     std::string summary;
     std::vector<TraceFinding> findings;
+};
+
+// A router that reported "packet too big".
+struct TraceMtuLimit {
+    std::string addr;
+    int ttl = 0;                  // its hop; 0 when it is not in the hop table
+    int mtu = 0;                  // of the link after it; 0 when it did not say
+};
+
+// Path MTU, measured with full-size datagrams after the hops.
+struct TracePathMtu {
+    std::string status;           // ok, black_hole, unknown, incomplete, skipped; "" in older reports
+    int mtu = 0;                  // largest datagram that got through; 0 when unknown
+    int failed = 0;               // smallest one that did not; 0 when none failed
+    int interface_mtu = 0;
+    int ttl = 0;                  // measured up to this hop
+    int probes = 0;
+    std::vector<TraceMtuLimit> limits;
 };
 
 struct TraceReport {
@@ -235,6 +253,7 @@ struct TraceReport {
              udp_unattributed = 0;
     bool serial_mode = false;     // open UDP port: probes above the last router sent one at a time
     std::string enrichment_error;
+    TracePathMtu path_mtu;
     TraceAnalysis analysis;
 };
 

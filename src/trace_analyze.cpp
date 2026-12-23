@@ -219,6 +219,12 @@ TraceAnalysis analyze_trace(const TraceReport& info, const std::vector<TraceHop>
         }
         prev = i;
     }
+    if (info.path_mtu.status == "black_hole")
+        add(a, 0, "mtu_black_hole", "warning",
+            "Packets of " + std::to_string(info.path_mtu.failed) + " bytes and more get no answer and no ICMP error, "
+                "packets of " + std::to_string(info.path_mtu.mtu) + " bytes pass: a link with a smaller MTU drops them "
+                "silently (a path MTU black hole, large transfers can hang), or a filter drops large probes.");
+
     std::stable_sort(a.findings.begin(), a.findings.end(),
                      [](const TraceFinding& x, const TraceFinding& y) { return x.ttl < y.ttl; });
 

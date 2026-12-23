@@ -18,6 +18,28 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+std::string trace_path_mtu_text(const TraceReport& info) {
+    const TracePathMtu& m = info.path_mtu;
+    if (m.status.empty() || m.status == "skipped") return "";
+    const std::string where = info.reached || m.ttl <= 0 ? std::string() : " up to hop " + std::to_string(m.ttl);
+    if (m.status == "incomplete") return "Path MTU not determined: the search was cut short";
+    if (m.status == "unknown" || m.mtu <= 0) return "Path MTU unknown: large probes got no answer";
+    // Exact when a router named it, the interface sets it or the next size failed.
+    const bool named = std::any_of(m.limits.begin(), m.limits.end(),
+                                   [&](const TraceMtuLimit& limit) { return limit.mtu == m.mtu; });
+    std::string text = "Path MTU " + std::to_string(m.mtu);
+    if (!named && m.mtu != m.interface_mtu && m.failed > m.mtu + 1) text += "-" + std::to_string(m.failed - 1);
+    text += where;
+    if (m.status == "black_hole") return text + ": larger packets vanish without an ICMP error";
+    if (m.mtu == m.interface_mtu) return text + " (the interface MTU)";
+    for (auto it = m.limits.rbegin(); it != m.limits.rend(); ++it) {
+        if (it->mtu != m.mtu && it->mtu != 0) continue;
+        return text + (it->ttl > 0 ? " (limited after hop " + std::to_string(it->ttl) + ")"
+                                   : " (limited by " + sanitize_display(it->addr) + ")");
+    }
+    return text;
+}
+
 std::vector<std::string> trace_extension_lines(const TraceResponder& r) {
     std::vector<std::string> lines;
     if (!r.mpls.empty()) {
@@ -271,6 +293,10 @@ void write_trace_text(const ScanResult& r, std::ostream& out) {
             out << '\n';
             write_extension_lines(responder, out);
         }
+    }
+    if (r.trace_info) {
+        const std::string path_mtu = trace_path_mtu_text(*r.trace_info);
+        if (!path_mtu.empty()) out << path_mtu << '\n';
     }
     if (r.trace_info && !r.trace_info->analysis.verdict.empty()) {
         const TraceAnalysis& analysis = r.trace_info->analysis;

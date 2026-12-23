@@ -260,6 +260,15 @@ def findings(run, kind):
     return [f for f in analysis(run).get("findings", []) if f.get("kind") == kind]
 
 
+def path_mtu(run):
+    return run.info.get("path_mtu") or {}
+
+
+def expect_path_mtu(run, status, mtu):
+    p = path_mtu(run)
+    expect(p.get("status") == status and p.get("mtu") == mtu, run, "path MTU %s, expected %s %d" % (p, status, mtu))
+
+
 def expect_clean(run, protocol_rows=4, addrs=(R1, R2, R3, TARGET)):
     expect(run.info.get("stop_reason") == "destination", run, "expected destination")
     expect(len(run.hops) == protocol_rows, run, "expected %d rows" % protocol_rows)
@@ -284,6 +293,9 @@ def sc_base(lab, protocol):
     if protocol == "tcp":
         expect("TCP port 80 is closed" in analysis(run)["summary"], run, "port state in the summary")
     expect(run.elapsed < 4.0, run, "a 3-probe trace takes about 2 s")
+    expect_path_mtu(run, "ok", 1500)
+    expect(path_mtu(run).get("probes") == 1, run, "one large probe is enough on a clean path")
+    expect("Path MTU 1500 (the interface MTU)" in run.stdout, run, "path MTU on the terminal")
 
 
 def sc_back_to_back(lab, protocol):
@@ -355,6 +367,61 @@ def sc_silent_target(lab):
     expect(run.elapsed < 9.0, run, "gap ends the trace in time")
     expect_verdict(run, "filtered", "Probes pass hop 3, then nothing answers for 5 hops")
     expect(not findings(run, "silent_hop"), run, "the silent tail is not a silent router")
+    expect_path_mtu(run, "ok", 1500)
+    expect(path_mtu(run).get("ttl") == 3 and "Path MTU 1500 up to hop 3" in run.stdout, run, "measured to hop 3")
+
+
+def link_mtu(mtu, a_ns, a_if, b_ns, b_if):
+    for ns, ifname in ((a_ns, a_if), (b_ns, b_if)):
+        sh("ip", "-n", ns, "link", "set", ifname, "mtu", str(mtu))
+
+
+def sc_pmtu(lab, v6):
+    """Two smaller links, each reported by the router before it."""
+    (build_topology6 if v6 else build_topology)()
+    link_mtu(1400, "r2", "b0", "r3", "a0")
+    link_mtu(1300, "r3", "b0", "t", "a0")
+    target, routers = (TARGET6, (V6_R2, V6_R3)) if v6 else (TARGET, (R2, R3))
+    for protocol in ("icmp", "udp", "tcp"):
+        run = lab.trace(*FAST, "--max-hops", "10", *proto_args(protocol), target=target)
+        expect_clean(run, addrs=(V6_R1, V6_R2, V6_R3, TARGET6) if v6 else (R1, R2, R3, TARGET))
+        expect_path_mtu(run, "ok", 1300)
+        expect([(x["addr"], x["ttl"], x["mtu"]) for x in path_mtu(run)["limits"]] ==
+               [(routers[0], 2, 1400), (routers[1], 3, 1300)], run, protocol + ": both limits")
+        expect([h.get("mtu") for h in run.hops] == [0, 1400, 1300, 0], run, protocol + ": MTU per hop")
+        expect("Path MTU 1300 (limited after hop 3)" in run.stdout, run, "path MTU on the terminal")
+        expect(not findings(run, "mtu_black_hole"), run, "reported limits are no black hole")
+
+
+def sc_pmtu_black_hole(lab, v6):
+    """r2 drops what does not fit the 1400-byte link and its error is filtered."""
+    (build_topology6 if v6 else build_topology)()
+    link_mtu(1400, "r2", "b0", "r3", "a0")
+    nft("r2", "output", "icmpv6 type packet-too-big drop" if v6 else
+        "icmp type destination-unreachable icmp code frag-needed drop")
+    run = lab.trace(*FAST, "--max-hops", "10", target=TARGET6 if v6 else TARGET)
+    expect_path_mtu(run, "black_hole", 1400)
+    expect(path_mtu(run).get("failed") == 1412 and not path_mtu(run).get("limits"), run, "between 1400 and 1411")
+    expect("Path MTU 1400-1411: larger packets vanish" in run.stdout, run, "black hole on the terminal")
+    found = findings(run, "mtu_black_hole")
+    expect(len(found) == 1 and found[0].get("severity") == "warning", run, "black hole finding")
+
+
+def sc_pmtu_off(lab):
+    """--no-mtu sends no large probe; without it there is one."""
+    build_topology()
+    nft("r1", "forward", "meta length > 200 counter")
+
+    def large():
+        text = sh("nft", "list", "chain", "inet", "lab", "forward", netns="r1").stdout
+        return int(text.split("packets", 1)[1].split()[0])
+
+    run = lab.trace(*FAST, "--max-hops", "10", "--no-mtu")
+    expect_clean(run)
+    expect(path_mtu(run).get("status") == "skipped" and "Path MTU" not in run.stdout, run, "phase skipped")
+    expect(large() == 0, run, "no large probe with --no-mtu")
+    lab.trace(*FAST, "--max-hops", "10")
+    expect(large() > 0, run, "a large probe without it")
 
 
 def sc_ecmp(lab):
@@ -688,6 +755,7 @@ def sc_v6_base(lab, protocol):
         first = run.hops[0]["responders"][0]
         expect((first.get("icmp_type"), first.get("icmp_code")) == (3, 0), run, "ICMPv6 time exceeded")
         expect_verdict(run, "clean", "Destination reached at hop 4")
+        expect_path_mtu(run, "ok", 1500)
 
 
 def sc_v6_reject(lab):
@@ -894,6 +962,11 @@ SCENARIOS = {
     "rfc5837-icmp": lambda lab: sc_rfc5837(lab, "icmp"),
     "rate-limited-router": sc_rate_limited_router,
     "path-loss": sc_path_loss,
+    "pmtu": lambda lab: sc_pmtu(lab, False),
+    "pmtu-black-hole": lambda lab: sc_pmtu_black_hole(lab, False),
+    "pmtu-off": sc_pmtu_off,
+    "v6-pmtu": lambda lab: sc_pmtu(lab, True),
+    "v6-pmtu-black-hole": lambda lab: sc_pmtu_black_hole(lab, True),
     "v6-base-icmp": lambda lab: sc_v6_base(lab, "icmp"),
     "v6-base-udp": lambda lab: sc_v6_base(lab, "udp"),
     "v6-base-tcp": lambda lab: sc_v6_base(lab, "tcp"),

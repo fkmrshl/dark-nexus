@@ -97,6 +97,7 @@ enum : std::uint8_t {
 // families: 4 is "fragmentation needed" in ICMP and "port unreachable" here.
 enum : std::uint8_t {
     kIcmp6DestUnreachable = 1,
+    kIcmp6PacketTooBig = 2,
     kIcmp6TimeExceeded = 3,
     kIcmp6EchoRequest = 128,
     kIcmp6EchoReply = 129,
@@ -185,6 +186,13 @@ struct ProbePacket {
 // UDP checksum target of 0 or 0xFFFF (not representable by every receiver).
 bool build_probe(const ProbeSpec& spec, ProbePacket& out);
 
+// Length of the datagram build_probe makes; 0 for an unknown protocol or family.
+std::size_t probe_length(Family family, std::uint8_t protocol);
+
+// The same datagram padded with payload to `length` bytes in total, for path
+// MTU discovery. Also false when `length` is below probe_length or above 65535.
+bool build_sized_probe(const ProbeSpec& spec, std::size_t length, std::vector<std::uint8_t>& out);
+
 // The first eight transport bytes of the datagram quoted in an ICMP error,
 // decoded according to the quoted IP protocol.
 struct QuotedProbe {
@@ -253,18 +261,25 @@ struct IcmpExtensions {
 };
 
 // What a message means, independent of the address family.
-enum class IcmpClass : std::uint8_t { Other, EchoReply, TimeExceeded, Unreachable };
+enum class IcmpClass : std::uint8_t {
+    Other,
+    EchoReply,
+    TimeExceeded,
+    Unreachable,
+    PacketTooBig,  // ICMPv6 type 2; ICMP reports the same as Unreachable with too_big set
+};
 
 struct IcmpMessage {
     Ipv4Header ip;  // outer header, IPv4 only
     Address from;   // sender, either family
     IcmpClass meaning = IcmpClass::Other;  // TimeExceeded only for TTL / hop limit, not reassembly
     bool port_unreachable = false;         // Unreachable: code 3 in ICMP, 4 in ICMPv6
+    bool too_big = false;                  // ICMP "fragmentation needed" or ICMPv6 Packet Too Big
     std::uint8_t type = 0;
     std::uint8_t code = 0;
     std::uint16_t echo_id = 0;        // Echo Reply
     std::uint16_t echo_seq = 0;       // Echo Reply
-    std::uint16_t next_hop_mtu = 0;   // Destination Unreachable, code 4
+    std::uint32_t next_hop_mtu = 0;   // too_big only; 0 when the router did not say
     bool has_quote = false;           // an error with a usable quoted probe
     QuotedProbe quote;
     IcmpExtensions extensions;

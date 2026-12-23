@@ -247,6 +247,21 @@ void robustness() {
     CHECK(a.verdict == "clean");
 }
 
+void path_mtu() {
+    const std::vector<TraceHop> hops = {hop(1, 3, 3, 1), dest(2, 3, 3, 2, "echo-reply")};
+    TraceReport r = report("icmp", "destination");
+    r.path_mtu.mtu = 1400;
+    r.path_mtu.failed = 1412;
+    for (const char* status : {"", "ok", "unknown", "skipped"}) {
+        r.path_mtu.status = status;
+        CHECK(analyze_trace(r, hops).findings.empty());
+    }
+    r.path_mtu.status = "black_hole";
+    const auto a = analyze_trace(r, hops);
+    CHECK(a.verdict == "clean" && a.findings.size() == 1U && a.findings[0].kind == "mtu_black_hole");
+    CHECK(a.findings[0].severity == "warning" && a.findings[0].ttl == 0 && contains(a.findings[0].text, "1412 bytes"));
+}
+
 }  // namespace
 
 int main() {
@@ -259,6 +274,7 @@ int main() {
     not_reached();
     port_states();
     robustness();
+    path_mtu();
     std::puts("trace_analyze_tests: ok");
     return 0;
 }

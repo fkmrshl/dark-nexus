@@ -334,6 +334,7 @@ bool test_trace_reports() {
     info.analysis.findings = {{2, "loss", "warning", "3 of 3 probes lost."},
                               {3, "rtt_spike", "info", "One slow probe."},
                               {0, "late", "info", "Replies arrived late."}};
+    info.path_mtu = {"ok", 1400, 1500, 1500, 3, 2, {{"192.0.2.9", 2, 1400}}};
     result.trace_info = info;
 
     const json encoded = json(result);
@@ -395,6 +396,32 @@ bool test_trace_reports() {
     check(text.find("r1.example.test") != std::string::npos, "text hostname");
     check(text.find("MTU 0") == std::string::npos, "no MTU 0");
     check(text.find("198.51.100.7  0.00 ms  AS64497") != std::string::npos, "text secondary responder ASN");
+
+    check(decoded.trace_info->path_mtu.status == "ok" && decoded.trace_info->path_mtu.limits.size() == 1U &&
+              decoded.trace_info->path_mtu.limits[0].ttl == 2, "path MTU round trip");
+    check(text.find("\nPath MTU 1400 (limited after hop 2)\n") != std::string::npos, "text path MTU");
+    {
+        TraceReport m = info;
+        const auto line = [&](TracePathMtu value) {
+            m.path_mtu = std::move(value);
+            return trace_path_mtu_text(m);
+        };
+        check(line({}).empty() && line({"skipped", 0, 0, 0, 0, 0, {}}).empty(), "no path MTU line when not measured");
+        check(line({"ok", 1500, 0, 1500, 3, 1, {}}) == "Path MTU 1500 (the interface MTU)", "interface MTU");
+        check(line({"ok", 1380, 1392, 1500, 3, 9, {{"192.0.2.9", 0, 0}}}) == "Path MTU 1380-1391 (limited by 192.0.2.9)",
+              "range when the router gave no value");
+        check(line({"black_hole", 1400, 1412, 1500, 3, 20, {}}) ==
+                  "Path MTU 1400-1411: larger packets vanish without an ICMP error", "black hole");
+        check(line({"unknown", 0, 1500, 1500, 3, 6, {}}) == "Path MTU unknown: large probes got no answer", "unknown");
+        check(line({"incomplete", 0, 1500, 1500, 3, 2, {}}) == "Path MTU not determined: the search was cut short", "cut short");
+        m.reached = false;
+        check(line({"ok", 1500, 0, 1500, 7, 1, {}}) == "Path MTU 1500 up to hop 7 (the interface MTU)", "partial path");
+        check(line({"ok", 1400, 1500, 1500, 0, 1, {{"a\x1b[2J", 0, 1400}}}).find('\x1b') == std::string::npos,
+              "path MTU text sanitized");
+        json no_mtu = encoded;
+        no_mtu["trace_info"].erase("path_mtu");
+        check(no_mtu.get<ScanResult>().trace_info->path_mtu.status.empty(), "older report without path MTU");
+    }
 
     check(text.find("Analysis (loss): Loss at hop 2.\n  hop 2 [warning]: 3 of 3 probes lost.\n"
                     "  hop 3: One slow probe.\n  Replies arrived late.\n") != std::string::npos,

@@ -177,6 +177,7 @@ constexpr std::size_t kMinimumQuote6 = kIpv6HeaderLength + 8;
 // IPv6 ICMP / UDP probes: the second probe key follows the checksum
 // compensation word, counted from the transport header.
 constexpr std::size_t kPayloadKeyOffset = 10;
+constexpr std::size_t kMaxDatagram = 65535;
 // RFC 5837 Interface Information Object class.
 constexpr std::uint8_t kClassInterfaceInfo = 2;
 
@@ -323,34 +324,31 @@ bool datagram_payload(const std::uint8_t* data, std::size_t size, std::uint8_t p
 
 }  // namespace
 
-bool build_probe(const ProbeSpec& spec, ProbePacket& out) {
+namespace {
+
+// Writes the datagram of `total` bytes into `bytes`, which holds as many.
+bool write_probe(const ProbeSpec& spec, std::uint8_t* bytes, std::size_t total) {
     if (spec.src.empty() || spec.src.family() != spec.dst.family()) return false;
     if (spec.ttl == 0U || spec.flow_label > kMaxFlowLabel) return false;
     const bool v6 = spec.src.is_v6();
     const std::size_t header_length = v6 ? kIpv6HeaderLength : kIpHeaderLength;
-    std::size_t total = 0;
     switch (spec.protocol) {
         case kProtoIcmp:
             if (spec.icmp_checksum == 0U || spec.icmp_checksum == 0xFFFFU) return false;
-            total = kIcmpProbeLength;
             break;
         case kProtoUdp:
             if (spec.udp_checksum == 0U || spec.udp_checksum == 0xFFFFU) return false;
-            total = kUdpProbeLength;
             break;
         case kProtoTcp:
-            total = kTcpProbeLength;
             break;
         default:
             return false;
     }
-    if (v6) total += kIpv6ProbeExtra;
+    if (total < probe_length(spec.src.family(), spec.protocol) || total > kMaxDatagram) return false;
     const std::size_t transport_length = total - header_length;
     const std::uint8_t wire_protocol = v6 && spec.protocol == kProtoIcmp ? std::uint8_t{kProtoIcmp6} : spec.protocol;
 
-    ProbePacket packet;
-    std::uint8_t* bytes = packet.bytes.data();
-    ByteWriter w(bytes, packet.bytes.size());
+    ByteWriter w(bytes, total);
     if (v6) {
         w.be32((6U << 28U) | spec.flow_label);  // traffic class 0
         w.be16(static_cast<std::uint16_t>(transport_length));
@@ -416,6 +414,7 @@ bool build_probe(const ProbeSpec& spec, ProbePacket& out) {
             const std::array<std::uint8_t, 12> options{
                 {2U, 4U, 0x05U, v6 ? std::uint8_t{0xA0U} : std::uint8_t{0xB4U}, 1U, 1U, 4U, 2U, 1U, 3U, 3U, 7U}};
             for (const std::uint8_t option : options) w.u8(option);
+            write_payload_pattern(w, total - w.size());  // only in sized probes
             if (!w.ok() || w.size() != total) return false;
             w.be16_at(header_length + 16U, internet_checksum(transport, transport_length, pseudo));
             if (!w.ok()) return false;
@@ -424,8 +423,36 @@ bool build_probe(const ProbeSpec& spec, ProbePacket& out) {
         default:
             return false;
     }
-    packet.length = total;
+    return true;
+}
+
+}  // namespace
+
+std::size_t probe_length(Family family, std::uint8_t protocol) {
+    if (family == Family::None) return 0U;
+    const std::size_t extra = family == Family::V6 ? kIpv6ProbeExtra : 0U;
+    switch (protocol) {
+        case kProtoIcmp: return kIcmpProbeLength + extra;
+        case kProtoUdp: return kUdpProbeLength + extra;
+        case kProtoTcp: return kTcpProbeLength + extra;
+        default: return 0U;
+    }
+}
+
+bool build_probe(const ProbeSpec& spec, ProbePacket& out) {
+    ProbePacket packet;
+    packet.length = probe_length(spec.src.family(), spec.protocol);
+    if (packet.length == 0U || packet.length > packet.bytes.size()) return false;
+    if (!write_probe(spec, packet.bytes.data(), packet.length)) return false;
     out = packet;
+    return true;
+}
+
+bool build_sized_probe(const ProbeSpec& spec, std::size_t length, std::vector<std::uint8_t>& out) {
+    if (length < probe_length(spec.src.family(), spec.protocol) || length > kMaxDatagram) return false;
+    std::vector<std::uint8_t> packet(length);
+    if (length == 0U || !write_probe(spec, packet.data(), length)) return false;
+    out = std::move(packet);
     return true;
 }
 
@@ -572,7 +599,8 @@ bool parse_icmp_datagram(const std::uint8_t* data, std::size_t size, IcmpMessage
         if (msg.type == kIcmpDestUnreachable) {
             msg.meaning = IcmpClass::Unreachable;
             msg.port_unreachable = msg.code == 3U;
-            if (msg.code == 4U) msg.next_hop_mtu = word67;
+            msg.too_big = msg.code == 4U;
+            if (msg.too_big) msg.next_hop_mtu = word67;
         } else if (msg.code == 0U) {
             msg.meaning = IcmpClass::TimeExceeded;
         }
@@ -612,6 +640,15 @@ bool parse_icmp6_message(const std::uint8_t* data, std::size_t size, const Addre
         ByteReader body;
         icmp.sub(icmp.remaining(), body);
         parse_error_body(body, static_cast<std::size_t>(byte4) * 8U, true, msg);  // length in 64-bit words
+    } else if (msg.type == kIcmp6PacketTooBig) {
+        // Bytes 4-7 are the MTU, so there is no RFC 4884 length and no extension.
+        msg.meaning = IcmpClass::PacketTooBig;
+        msg.too_big = true;
+        msg.next_hop_mtu = (static_cast<std::uint32_t>(byte4) << 24U) | (static_cast<std::uint32_t>(byte5) << 16U) |
+                           static_cast<std::uint32_t>(word67);
+        ByteReader body;
+        icmp.sub(icmp.remaining(), body);
+        msg.has_quote = parse_quote(body, true, msg.quote);
     }
     out = std::move(msg);
     return true;

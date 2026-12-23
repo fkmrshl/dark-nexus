@@ -132,6 +132,27 @@ TraceHop to_trace_hop(const trace::RowReport& report, bool detect_mtu) {
     return hop;
 }
 
+TracePathMtu to_path_mtu(const trace::PathMtuResult& result, const std::vector<TraceHop>& hops) {
+    TracePathMtu out;
+    out.status = trace::path_mtu_status_name(result.status);
+    out.mtu = static_cast<int>(result.mtu);
+    out.failed = static_cast<int>(result.failed);
+    out.interface_mtu = static_cast<int>(result.interface_mtu);
+    out.ttl = result.ttl;
+    out.probes = result.probes;
+    for (const trace::MtuLimit& source : result.limits) {
+        TraceMtuLimit limit;
+        limit.addr = source.from.text();
+        limit.mtu = static_cast<int>(source.mtu);
+        for (const TraceHop& hop : hops) {
+            for (const TraceResponder& responder : hop.responders)
+                if (limit.ttl == 0 && responder.addr == limit.addr) limit.ttl = hop.ttl;
+        }
+        out.limits.push_back(std::move(limit));
+    }
+    return out;
+}
+
 // ADDRESS column: the IPv6 width fits the longest numeric address (39).
 constexpr int kAddressWidthV4 = 18;
 constexpr int kAddressWidthV6 = 41;
@@ -249,6 +270,7 @@ void traceroute(const std::string& target, const TraceConfig& config) {
     request.timeout = trace::Millis(cfg.timeout_ms);
     request.gap_limit = cfg.gap_limit;
     request.dont_fragment = cfg.detect_mtu;
+    request.path_mtu = cfg.detect_mtu;
     request.enrich.rdns = cfg.resolve_dns;
     request.enrich.asn = cfg.as_lookup;
     request.enrich.lookup_timeout = trace::Millis(cfg.dns_timeout_ms);
@@ -310,6 +332,7 @@ void traceroute(const std::string& target, const TraceConfig& config) {
     info.udp_unattributed = outcome.counters.udp_unattributed;
     info.serial_mode = outcome.serial_mode;
     info.enrichment_error = outcome.enrich_error;
+    info.path_mtu = to_path_mtu(outcome.path_mtu, hops);
     info.analysis = analyze_trace(info, hops);
     {
         std::lock_guard<std::mutex> lock(g_result_mtx);
@@ -320,6 +343,8 @@ void traceroute(const std::string& target, const TraceConfig& config) {
 
     std::cout << "\n  " << printed << " hops  " << timeouts << " timeouts  "
               << outcome_text(outcome, hops, cfg.gap_limit) << '\n';
+    const std::string path_mtu = trace_path_mtu_text(info);
+    if (!path_mtu.empty()) std::cout << "  " << sanitize(path_mtu) << '\n';
     if (outcome.counters.late > 0U)
         std::cout << "  " << outcome.counters.late << " late replies (after their hop was shown; counted in the report)\n";
     if (outcome.serial_mode)

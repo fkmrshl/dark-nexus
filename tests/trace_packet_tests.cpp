@@ -844,10 +844,26 @@ void icmp6_messages() {
     }
     // Reassembly timeouts and other types mean nothing to the trace, including
     // the IPv4 numbers of the errors.
-    const std::uint8_t others[][2] = {{3, 1}, {2, 0}, {4, 0}, {11, 0}, {0, 0}, {128, 0}, {129, 1}, {135, 0}};
+    const std::uint8_t others[][2] = {{3, 1}, {4, 0}, {11, 0}, {0, 0}, {128, 0}, {129, 1}, {135, 0}};
     for (const auto& other : others) {
         const Bytes msg = icmp6_error(other[0], other[1], probe);
         CHECK(trace::parse_icmp6_message(msg.data(), msg.size(), kRouter6, m) && m.meaning == IcmpClass::Other);
+    }
+    // Packet Too Big: bytes 4-7 are a 32-bit MTU, never an RFC 4884 length; the
+    // receiver ignores the code (RFC 4443).
+    for (const std::uint8_t code : {std::uint8_t{0}, std::uint8_t{7}}) {
+        Bytes big = icmp6_error(trace::kIcmp6PacketTooBig, code, probe);
+        big[4] = 0x02; big[5] = 0x01; big[6] = 0x05; big[7] = 0x78;
+        big.resize(big.size() + 24U, 0xA5U);  // not an extension either
+        CHECK(trace::parse_icmp6_message(big.data(), big.size(), kRouter6, m));
+        CHECK(m.meaning == IcmpClass::PacketTooBig && m.too_big && m.next_hop_mtu == 0x2010578U && !m.port_unreachable);
+        CHECK(m.has_quote && m.quote.second_key && m.quote.dst == kTarget6 && m.from == kRouter6);
+        for (std::size_t n = 0; n < big.size(); ++n) {
+            const Bytes cut(big.begin(), big.begin() + static_cast<std::ptrdiff_t>(n));
+            trace::IcmpMessage c;
+            CHECK(trace::parse_icmp6_message(cut.data(), cut.size(), kRouter6, c) == (n >= 8U));
+            CHECK(!c.has_quote || n >= 8U + 40U + 8U);
+        }
     }
     Bytes echo = {129, 0, 0, 0, 0x42, 0x42, 0x0B, 0xAD};
     CHECK(trace::parse_icmp6_message(echo.data(), echo.size(), kTarget6, m));

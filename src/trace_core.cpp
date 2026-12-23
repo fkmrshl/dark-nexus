@@ -91,6 +91,18 @@ bool valid_config(const CoreConfig& c, std::string* why) {
     return true;
 }
 
+bool key_of_run(const CoreConfig& c, std::uint16_t key) {
+    return static_cast<std::uint16_t>(key - c.key_base) < kMaxProbeRecords + kMaxSizedProbes;
+}
+
+bool quote_of_flow(const CoreConfig& c, const QuotedProbe& q) {
+    if (q.protocol != c.protocol || q.dst != c.target) return false;
+    if (c.protocol != kProtoIcmp) return q.sport == c.sport && q.dport == c.dport;
+    const std::uint8_t echo_request =
+        c.target.is_v6() ? std::uint8_t{kIcmp6EchoRequest} : std::uint8_t{kIcmpEchoRequest};
+    return q.icmp_type == echo_request && q.icmp_code == 0U && q.echo_id == c.ident;
+}
+
 TraceCore::TraceCore(const CoreConfig& config) : cfg_(config), rng_state_(config.seed) {
     std::string why;
     if (!valid_config(cfg_, &why)) throw std::invalid_argument("invalid trace config: " + why);
@@ -369,33 +381,15 @@ void TraceCore::handle_icmp(const IcmpMessage& m, TimePoint rx, std::optional<ti
         index = find_probe(m.echo_seq);
     } else if (m.meaning == IcmpClass::TimeExceeded || m.meaning == IcmpClass::Unreachable) {
         const QuotedProbe& q = m.quote;
-        if (!m.has_quote || q.protocol != cfg_.protocol || q.dst != cfg_.target) {
+        if (!m.has_quote || !quote_of_flow(cfg_, q)) {
             ++counters_.unmatched;
             return;
         }
-        const std::uint8_t echo_request =
-            cfg_.target.is_v6() ? std::uint8_t{kIcmp6EchoRequest} : std::uint8_t{kIcmpEchoRequest};
         std::optional<std::size_t> by_transport;
         switch (cfg_.protocol) {
-            case kProtoIcmp:
-                if (q.icmp_type != echo_request || q.icmp_code != 0U || q.echo_id != cfg_.ident) {
-                    ++counters_.unmatched;
-                    return;
-                }
-                by_transport = find_probe(q.echo_seq);
-                break;
-            case kProtoUdp:
-                if (q.sport != cfg_.sport || q.dport != cfg_.dport) {
-                    ++counters_.unmatched;
-                    return;
-                }
-                by_transport = find_probe(q.udp_checksum);
-                break;
+            case kProtoIcmp: by_transport = find_probe(q.echo_seq); break;
+            case kProtoUdp: by_transport = find_probe(q.udp_checksum); break;
             default: {  // TCP
-                if (q.sport != cfg_.sport || q.dport != cfg_.dport) {
-                    ++counters_.unmatched;
-                    return;
-                }
                 const std::uint32_t offset = q.tcp_seq - cfg_.tcp_base;  // wraps by design
                 if (offset <= 0xFFFFU) by_transport = find_probe(static_cast<std::uint16_t>(offset));
                 break;
@@ -419,7 +413,7 @@ void TraceCore::handle_icmp(const IcmpMessage& m, TimePoint rx, std::optional<ti
             // In ICMP and TCP mode a port unreachable is a filter's reject
             // (iptables/nft default); it is "reached" only from the target.
             reply.kind = ReplyKind::Unreachable;
-            reply.mtu = m.next_hop_mtu;
+            reply.mtu = static_cast<std::uint16_t>(std::min(m.next_hop_mtu, std::uint32_t{0xFFFF}));
         }
         reply.mpls = m.extensions.mpls;
         reply.interfaces = m.extensions.interfaces;
