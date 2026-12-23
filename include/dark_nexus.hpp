@@ -291,7 +291,7 @@ struct TraceReport {
     int port = 0;                 // destination port (UDP/TCP)
     int max_hops = 0, probes = 0, parallel_hops = 0, probe_interval_ms = 0, timeout_ms = 0, gap_limit = 0;
     int rate = 0;
-    std::string stop_reason;      // destination, unreachable, gap_limit, max_hops, cancelled, error
+    std::string stop_reason;      // destination, unreachable, gap_limit, max_hops, target_lost (--continuous), cancelled, error
     std::string error;
     bool reached = false;
     int destination_ttl = 0;      // 0 when not reached
@@ -333,7 +333,7 @@ struct TraceFilterMap {
 
 // What changed since an earlier trace (--compare).
 struct TraceChange {
-    std::string kind;             // settings, target, length, hop_*, rtt, loss, mtu
+    std::string kind;             // settings, target, length, filter, hop_*, rtt, loss, mtu
     int ttl_before = 0;           // 0: not about one hop
     int ttl_after = 0;
     std::string text;

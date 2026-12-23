@@ -79,6 +79,9 @@ void filter_map() {
     // The router at hop 2 rejects the probe meant for hop 3.
     m = build_filter_map({rejected({A, B, B}, "!X", "tcp", 443)});
     CHECK(m.runs[0].ttl == 2 && m.runs[0].hops.size() == 3U && m.findings[0] == "TCP 443: hop 2 (192.0.2.6) rejects it (!X).");
+    // That is no answer from hop 3.
+    m = build_filter_map({run({A, B, "", ""}), rejected({A, B, B}, "!X", "tcp", 443)});
+    CHECK(m.findings[0] == "ICMP: nothing answers after hop 2 (192.0.2.6).");
 
     m = build_filter_map({rejected({A, B}, "!N", "icmp", 0), run({"", "", ""}, "udp", 33434), run({A, B}, "tcp", 80)});
     CHECK(m.summary == "None of ICMP, UDP 33434 and TCP 80 reaches the target.");
@@ -142,6 +145,24 @@ void path_changes() {
     d = compare_traces(run({A, B, C, kTarget}), run({A, B, C, ""}));
     CHECK(find(d, "target") != nullptr && contains(find(d, "target")->text, "does not answer any more"));
     CHECK(contains(find(compare_traces(run({A, B}), run({A, B, kTarget})), "target")->text, "answers now"));
+
+    // A router that starts or stops refusing the probes; it is not a hop of its own.
+    d = compare_traces(run({A, B, "", ""}), rejected({A, B, B}, "!X", "icmp", 0));
+    CHECK(d.changes.size() == 1U && d.changes[0].kind == "filter" && d.changes[0].ttl_after == 2 && d.changes[0].ttl_before == 0);
+    CHECK(d.changes[0].text == "hop 2 (192.0.2.6) refuses the probes now (!X).");
+    d = compare_traces(rejected({A, B, B}, "!X", "icmp", 0), run({A, B, "", ""}));
+    CHECK(d.changes.size() == 1U && d.changes[0].text == "hop 2 (192.0.2.6) no longer refuses the probes (!X).");
+    d = compare_traces(rejected({A, B}, "!N", "icmp", 0), rejected({A, B}, "!X", "icmp", 0));
+    CHECK(d.changes.size() == 1U && d.changes[0].text == "hop 2 (192.0.2.6) refuses the probes (!X), before it was hop 2 (192.0.2.6) (!N).");
+    CHECK(compare_traces(rejected({A, B}, "!X", "icmp", 0), rejected({A, B, B}, "!X", "icmp", 0)).changes.empty());
+    CHECK(!contains(compare_traces(run({A, B}), rejected({A, B}, "!\x1b[", "icmp", 0)).changes.at(0).text, "\x1b"));
+    TraceRun trailing = rejected({A, B, B}, "!X", "icmp", 0);
+    trailing.hops.push_back(hop(4, ""));  // sent before the error came
+    CHECK(compare_traces(trailing, rejected({A, B}, "!X", "icmp", 0)).changes.empty());
+    // An error from the target itself is its answer.
+    TraceRun closed = run({A, kTarget});
+    closed.hops[1].annotation = "!P";
+    CHECK(compare_traces(run({A, kTarget}), closed).changes.empty());
 
     // A router that answers from two addresses is still the same one.
     TraceRun two = run({A, B, kTarget});

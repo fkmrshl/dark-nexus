@@ -57,7 +57,7 @@ trace::MonitorConfig config(const Net& net, std::uint8_t protocol, std::uint64_t
     c.flow.dport = protocol == trace::kProtoTcp ? 80 : 33434;
     c.flow.ident = 0x4242;
     // The highest base: all keys of a run end at 0xFFFE.
-    c.flow.key_base = static_cast<std::uint16_t>(0xFFFFU - trace::kMaxProbeRecords - trace::kMaxSizedProbes - trace::kMaxPathProbes);
+    c.flow.key_base = static_cast<std::uint16_t>(0xFFFFU - trace::kRunKeys);
     c.flow.tcp_base = 0x7FFFFFF0U;      // the sequence numbers wrap
     c.flow.max_hops = 12;
     c.flow.timeout = Ms(1000);
@@ -460,6 +460,18 @@ void data_in_order() {
     CHECK(second.hops()[0].received == 1U && near(second.hops()[0].rtt.last_ms(), 450.0));
 }
 
+// A slow answer does not hide the one to the next probe, sent after it came.
+void delayed_data() {
+    Net net;
+    net.open = true;
+    net.rtt = [](int ttl, std::uint64_t c) { return ttl < 4 ? 2.0 : c % 5U == 1U ? 425.0 : 20.0; };
+    const auto cfg = config(net, trace::kProtoUdp, 20);
+    TraceMonitor monitor(cfg);
+    const auto e = drive(monitor, net, cfg);
+    verify(monitor, e);
+    CHECK(monitor.hops()[3].received == 20U);
+}
+
 // After a suspend the rhythm starts anew; the missed cycles are not made up for.
 void stall_and_pace() {
     Net net;
@@ -482,6 +494,37 @@ void stall_and_pace() {
     const TimePoint resumed = now;
     cycle();
     CHECK(monitor.cycle() == 2U && !monitor.next_probe(resumed + Ms(499)) && monitor.next_probe(resumed + Ms(500)));
+}
+
+// "Measured" needs a result from every hop of the path, whatever its length.
+void all_measured() {
+    Net net;
+    net.silent = 2;
+    auto cfg = config(net, trace::kProtoIcmp, 1);
+    TraceMonitor monitor(cfg);
+    TimePoint now{};
+    for (int ttl = 1; ttl <= 4; ++ttl, now += Ms(5)) {
+        const auto probe = monitor.next_probe(now);
+        CHECK(probe);
+        if (!probe) return;
+        monitor.on_sent(probe->index, now);
+        if (ttl != 2) CHECK(answer(net, trace::kProtoIcmp, probe->packet, ttl == 4 ? 0 : ttl)(monitor, now));
+        monitor.on_timer(now);
+        CHECK(!monitor.measured());
+    }
+    monitor.on_timer(TimePoint{} + Ms(1005));
+    CHECK(monitor.measured() && monitor.finished());
+
+    // The path is shorter than the trace found it, from the first round on.
+    net.silent = 0;
+    net.path = [](std::uint64_t) { return std::vector<int>{1, 2}; };
+    for (const std::uint64_t cycles : {1U, 3U}) {
+        cfg.cycles = cycles;
+        cfg.flow.rate = 2;  // the target answers hop 3 before hop 4 is sent
+        TraceMonitor shorter(cfg);
+        (void)drive(shorter, net, cfg);
+        CHECK(shorter.measured() && shorter.last_ttl() == 3 && shorter.hops().size() == 3U);
+    }
 }
 
 // "Reached" is what the last hop of the path says now.
@@ -621,6 +664,8 @@ int main() {
     late_foreign_duplicate();
     strangers();
     data_in_order();
+    delayed_data();
+    all_measured();
     stall_and_pace();
     many_addresses();
     target_lost();

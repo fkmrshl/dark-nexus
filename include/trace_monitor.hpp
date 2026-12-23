@@ -108,7 +108,7 @@ public:
     // Is the target at the end of the path? By the last hop's latest reply, or
     // as the trace found it while there is no result yet.
     bool reached() const;
-    bool measured() const { return hops_[static_cast<std::size_t>(cfg_.last_ttl)].sent > 0U; }  // the traced path, once
+    bool measured() const { return measured_; }  // every hop of the path has had a result
     int last_ttl() const { return last_ttl_; }
     std::vector<Address> take_new_addresses();
 
@@ -133,6 +133,7 @@ private:
     void answer(std::size_t slot, const Address& from, ReplyKind kind, int type, int code, TimePoint now);
     void follow_path(int ttl, bool target);
     void drop_settled();
+    void check_measured();
 
     MonitorConfig cfg_;
     std::vector<Slot> slots_;
@@ -141,7 +142,8 @@ private:
     std::uint64_t serial_ = 0;    // probes sent
     std::uint64_t data_from_ = 0;  // UDP data answers this probe or a later one
     double data_rtt_ms_ = 0;      // of the latest data
-    TimePoint data_due_{};        // data before this repeats the latest
+    TimePoint data_at_{};         // when the latest data came
+    TimePoint data_due_{};        // data before this repeats it, unless a later probe is out
     std::uint64_t cycle_ = 0;
     int next_ttl_ = 1;            // next hop of this cycle; past last_ttl_: the cycle is sent
     int last_ttl_ = 0;
@@ -155,6 +157,7 @@ private:
     std::vector<Address> fresh_;
     bool sending_ = false;
     int send_retries_ = 0;
+    bool measured_ = false;
     bool finished_ = false;
     bool failed_ = false;
 };

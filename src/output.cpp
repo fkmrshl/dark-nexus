@@ -25,7 +25,7 @@
 std::string trace_path_mtu_text(const TraceReport& info) {
     const TracePathMtu& m = info.path_mtu;
     if (m.status.empty() || m.status == "skipped") return "";
-    const std::string where = info.reached || m.ttl <= 0 ? std::string() : " up to hop " + std::to_string(m.ttl);
+    const std::string where = (info.reached && m.ttl >= info.destination_ttl) || m.ttl <= 0 ? std::string() : " up to hop " + std::to_string(m.ttl);
     if (m.status == "incomplete") return "Path MTU not determined: the search was cut short";
     if (m.status == "unknown" || m.mtu <= 0) return "Path MTU unknown: large probes got no answer";
     // Exact when a router named it, the interface sets it or the next size failed.
@@ -86,15 +86,19 @@ std::vector<std::string> trace_filter_lines(const TraceFilterMap& map) {
         if (text.size() < width) text.append(width - text.size(), ' ');
         return text;
     };
-    std::map<int, std::string> addresses;  // per hop: the first one any protocol met
-    std::size_t width = 7;
-    for (const auto& run : map.runs) {
-        for (const auto& hop : run.hops) {
-            std::string& known = addresses[hop.ttl];
-            if (known.empty()) known = hop.addr;
-            width = std::max(width, sanitize_display(known).size());
+    // Per hop the first address any protocol met: the target's, else a router's
+    // own, and only then that of a router that refused the probe.
+    std::map<int, std::string> addresses;
+    for (const int rank : {0, 1, 2}) {
+        for (const auto& run : map.runs) {
+            for (const auto& hop : run.hops) {
+                std::string& known = addresses[hop.ttl];
+                if (known.empty() && rank == (hop.reached ? 0 : hop.annotation.empty() ? 1 : 2)) known = hop.addr;
+            }
         }
     }
+    std::size_t width = 7;
+    for (const auto& entry : addresses) width = std::max(width, sanitize_display(entry.second).size());
     std::string head = pad("HOP", 5) + pad("ADDRESS", width + 2U);
     for (const auto& run : map.runs) head += pad(sanitize_display(trace_run_label(run.protocol, run.port)), 11);
     lines.push_back(std::move(head));
@@ -158,6 +162,7 @@ ScanResult load_trace_report(const std::string& path) {
     struct stat status{};
     if (fd.get() < 0) refuse("");
     if (::fstat(fd.get(), &status) != 0 || !S_ISREG(status.st_mode)) refuse(" is not a regular file");
+    if (::fcntl(fd.get(), F_SETFL, 0) != 0) refuse("");  // a network file may take time
     std::string text;
     std::array<char, 65536> chunk{};
     while (text.size() <= kMaxBytes) {  // the size a file reports may be wrong
@@ -174,7 +179,8 @@ ScanResult load_trace_report(const std::string& path) {
     } catch (const json::exception&) {
         throw std::runtime_error("cannot read the earlier trace: " + shown + " is not a JSON report of this tool");
     }
-    if (!result.trace_info || result.trace.empty()) throw std::runtime_error("cannot read the earlier trace: " + shown + " has no trace in it");
+    if (result.trace.empty()) refuse(" has no trace in it");
+    if (!result.trace_info) refuse(" was written by an older version, without the details a comparison needs");
     return result;
 }
 
@@ -390,6 +396,7 @@ std::string trace_stop_text(const TraceReport& info, const std::vector<TraceHop>
     }
     if (info.stop_reason == "gap_limit") return std::to_string(info.gap_limit) + " silent hops";
     if (info.stop_reason == "max_hops") return "max hops reached";
+    if (info.stop_reason == "target_lost") return "the destination was reached but does not answer any more";
     if (info.stop_reason == "cancelled") return "interrupted";
     if (info.stop_reason == "error") return "error: " + sanitize_display(info.error);
     return sanitize_display(info.stop_reason);

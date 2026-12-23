@@ -80,7 +80,7 @@ bool valid_config(const CoreConfig& c, std::string* why) {
     if (c.timeout.count() < 1 || c.timeout.count() > 600000) return bad("timeout must be 1..600000 ms");
     if (c.gap_limit < 1 || c.gap_limit > 255) return bad("gap limit must be 1..255");
     if (c.here_factor < 1 || c.near_factor < 1 || c.min_wait.count() < 1) return bad("bad adaptive wait");
-    if (c.key_base < 1U || static_cast<std::size_t>(c.key_base) + (kMaxProbeRecords - 1U) > 0xFFFEU)
+    if (c.key_base < 1U || static_cast<std::size_t>(c.key_base) + (kRunKeys - 1U) > 0xFFFEU)
         return bad("key base out of range");
     if (c.icmp_checksum == 0U || c.icmp_checksum == 0xFFFFU) return bad("bad ICMP checksum");
     if (c.protocol != kProtoIcmp && (c.sport == 0U || c.dport == 0U)) return bad("ports required");
@@ -92,7 +92,7 @@ bool valid_config(const CoreConfig& c, std::string* why) {
 }
 
 bool key_of_run(const CoreConfig& c, std::uint16_t key) {
-    return static_cast<std::uint16_t>(key - c.key_base) < kMaxProbeRecords + kMaxSizedProbes + kMaxPathProbes;
+    return static_cast<std::uint16_t>(key - c.key_base) < kRunKeys;
 }
 
 bool quote_of_flow(const CoreConfig& c, const QuotedProbe& q) {

@@ -1050,7 +1050,7 @@ void final_review_rules() {
         CHECK(rows.size() == 2U && rows[0].sent == 0 && rows[0].received == 0 && rows[1].received == 1);
     }
     trace::CoreConfig edge = core_config(trace::kProtoUdp);
-    edge.key_base = static_cast<std::uint16_t>(0xFFFEU - trace::kMaxProbeRecords + 1U);
+    edge.key_base = static_cast<std::uint16_t>(0xFFFEU - trace::kRunKeys + 1U);
     CHECK(trace::valid_config(edge));
     edge.key_base = static_cast<std::uint16_t>(edge.key_base + 1U);
     CHECK(!trace::valid_config(edge));

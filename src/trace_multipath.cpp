@@ -39,7 +39,6 @@ int PathFinder::flows_needed(std::size_t addresses) {
 PathFinder::PathFinder(const PathFinderConfig& config) : cfg_(config), last_ttl_(config.last_ttl), next_send_(config.start) {
     std::string why;
     if (!valid_config(cfg_.flow, &why)) throw std::invalid_argument("invalid path finder config: " + why);
-    if (cfg_.flow.key_base + kFirstKey + kMaxPathProbes > 0xFFFFU) throw std::invalid_argument("invalid path finder keys");
     if (cfg_.last_ttl < 1 || cfg_.last_ttl > cfg_.flow.max_hops || cfg_.wait.count() < 1)
         throw std::invalid_argument("invalid path finder config");
     flow_count_ = cfg_.flow.protocol == kProtoIcmp ? kMaxFlows : std::min(kMaxFlows, cfg_.sports.size() + 1U);
@@ -95,22 +94,32 @@ PathFinder::Tally PathFinder::tally(int ttl) const {
         if (seen.state == State::None || !valid(ttl, f)) continue;
         if (seen.state == State::Pending) ++t.pending;
         if (seen.state == State::Silent) ++t.silent;
-        if (seen.state != State::Answered || !confirmed(ttl, f)) continue;
-        ++t.answered;
-        if (std::find(t.nodes.begin(), t.nodes.end(), seen.addr) == t.nodes.end()) t.nodes.push_back(seen.addr);
+        if (seen.state != State::Answered) continue;
+        const bool sure = confirmed(ttl, f);
+        if (!sure) {
+            const Seen& before = hops_[static_cast<std::size_t>(ttl) - 1U].flows[f];
+            if (before.state != State::Silent || before.probes < kSilentTries || ended(ttl - 1, seen.addr)) continue;
+        } else {
+            ++t.answered;
+        }
+        auto& list = sure ? t.nodes : t.doubtful;
+        if (std::find(list.begin(), list.end(), seen.addr) == list.end()) list.push_back(seen.addr);
     }
+    const auto known = [&t](const Address& addr) { return std::find(t.nodes.begin(), t.nodes.end(), addr) != t.nodes.end(); };
+    t.doubtful.erase(std::remove_if(t.doubtful.begin(), t.doubtful.end(), known), t.doubtful.end());
     return t;
 }
 
 // Neighbour hops that both have several addresses are probed with the same
 // flows, or the links between them would stay unknown.
 int PathFinder::needed(int ttl) const {
-    const std::size_t own = tally(ttl).nodes.size();
+    const Tally t = tally(ttl);
+    const std::size_t own = t.width();
     int need = flows_needed(own);
     if (own < 2U) return need;
     for (const int other : {ttl - 1, ttl + 1}) {
         if (other < 1 || other > last_ttl_) continue;
-        const std::size_t count = tally(other).nodes.size();
+        const std::size_t count = tally(other).width();
         if (count >= 2U) need = std::max(need, flows_needed(count));
     }
     return need;
@@ -131,28 +140,48 @@ bool PathFinder::heard(int ttl) const {
     return false;
 }
 
+bool PathFinder::ended(int ttl, const Address& addr) const {
+    const Hop& hop = hops_[static_cast<std::size_t>(ttl)];
+    for (std::size_t f = 0; f < flow_count_; ++f)
+        if (hop.flows[f].state == State::Answered && hop.flows[f].end && hop.flows[f].addr == addr) return true;
+    return false;
+}
+
 // The target answers every probe that goes far enough. That a flow's path ends
-// at this very hop is known only from the hop before it.
+// at this very hop is known only from the hop before it: a router answered
+// there, or several flows meet a silent one. Silence proves nothing when the
+// same address ended a path there: it may just have left a probe unanswered.
 bool PathFinder::confirmed(int ttl, std::size_t flow) const {
     if (!hops_[static_cast<std::size_t>(ttl)].flows[flow].end || ttl == 1) return true;
     if (flow == 0U && cfg_.reached && ttl == cfg_.last_ttl) return true;  // the trace itself found it
     const Seen& before = hops_[static_cast<std::size_t>(ttl) - 1U].flows[flow];
     if (before.state == State::Answered) return !before.end;
-    if (heard(ttl - 1)) return false;
     const auto& flows = hops_[static_cast<std::size_t>(ttl) - 1U].flows;
+    if (heard(ttl - 1)) {
+        const auto silent = [](const Seen& s) { return s.state == State::Silent && s.probes >= kSilentTries; };
+        return silent(before) && std::count_if(flows.begin(), flows.end(), silent) >= kSilentProof &&
+               !ended(ttl - 1, hops_[static_cast<std::size_t>(ttl)].flows[flow].addr);
+    }
     return before.state == State::Silent ||
            std::count_if(flows.begin(), flows.end(), [](const Seen& s) { return s.state == State::Silent; }) >= kSilentFlows;
 }
 
 // A flow whose end at the next hop only this hop can confirm.
 std::optional<std::size_t> PathFinder::unconfirmed(int ttl) const {
-    if (ttl >= last_ttl_ || tally(ttl + 1).answered >= needed(ttl + 1)) return std::nullopt;
+    if (ttl >= last_ttl_) return std::nullopt;
+    const Tally next = tally(ttl + 1);
+    const bool enough = next.answered >= needed(ttl + 1);
     const Hop& hop = hops_[static_cast<std::size_t>(ttl)];
     const Hop& after = hops_[static_cast<std::size_t>(ttl) + 1U];
-    for (std::size_t f = 0; f < flow_count_; ++f)
-        if (hop.flows[f].state == State::None && after.flows[f].state == State::Answered && valid(ttl + 1, f) &&
+    for (std::size_t f = 0; f < flow_count_; ++f) {
+        const Seen& here = hop.flows[f];
+        // With enough flows, only an address that is not shown yet matters.
+        if (enough && std::find(next.nodes.begin(), next.nodes.end(), after.flows[f].addr) != next.nodes.end()) continue;
+        const bool again = here.state == State::Silent && here.probes < kSilentTries && !ended(ttl, after.flows[f].addr);
+        if ((here.state == State::None || again) && after.flows[f].state == State::Answered && valid(ttl + 1, f) &&
             !confirmed(ttl + 1, f) && eligible(ttl, f))
             return f;
+    }
     return std::nullopt;
 }
 
@@ -183,7 +212,10 @@ std::optional<std::size_t> PathFinder::want(int ttl) const {
     const Tally t = tally(ttl);
     int most = needed(ttl);  // a single router needs a flow for each neighbour
     for (const int other : {ttl - 1, ttl + 1})
-        if (other >= 1 && other <= last_ttl_) most = std::max(most, flows_needed(tally(other).nodes.size()));
+        if (other >= 1 && other <= last_ttl_) most = std::max(most, flows_needed(tally(other).width()));
+    // Only flows that pass here get to the hops beyond the traced destination.
+    for (int other = std::max(ttl, cfg_.last_ttl) + 1; other <= last_ttl_; ++other)
+        most = std::max(most, flows_needed(tally(other).width()));
     if (hops_[static_cast<std::size_t>(ttl)].probes >= most * kProbesPerFlow) return std::nullopt;
     if (!t.nodes.empty()) {
         if (const auto flow = unlinked(ttl)) return flow;
@@ -191,6 +223,10 @@ std::optional<std::size_t> PathFinder::want(int ttl) const {
     }
     if (lacking(ttl) || (t.pending == 0 && hungry(ttl + 1))) return pick_flow(ttl);
     return std::nullopt;
+}
+
+bool PathFinder::idle() const {
+    return !sending_ && std::none_of(probes_.begin(), probes_.end(), [](const Probe& p) { return p.pending; });
 }
 
 // Recomputes what each hop needs after any change.
@@ -206,14 +242,15 @@ void PathFinder::refresh() {
         if (!longer) break;
         ++last_ttl_;
     }
-    bool idle = true;
+    bool satisfied = true;
     for (int ttl = 1; ttl <= last_ttl_; ++ttl) {
         auto& wanted = wanted_[static_cast<std::size_t>(ttl)];
         wanted = want(ttl);
-        if (wanted) idle = false;
+        if (wanted) satisfied = false;
     }
-    if (idle && !sending_ && std::none_of(probes_.begin(), probes_.end(), [](const Probe& p) { return p.pending; }))
-        finished_ = true;
+    if (!idle()) return;
+    if (satisfied) finished_ = true;
+    else if (probes_.size() >= kMaxPathProbes) stop();  // the probe budget is used up
 }
 
 // When the wanted probe of this hop may go.
@@ -291,6 +328,7 @@ void PathFinder::on_sent(std::size_t index, TimePoint now) {
     ++hop.probes;
     Seen& seen = hop.flows[probe.flow];
     seen.state = State::Pending;
+    ++seen.probes;
     next_send_ = now + pacing_;
     if (cfg_.flow.protocol == kProtoUdp) flow_probe_[probe.flow] = index;
     flow_used_[probe.flow] = true;
@@ -374,6 +412,7 @@ bool PathFinder::on_udp_reply(const Address& from, std::uint16_t from_port, std:
     std::size_t flow = 0;
     while (flow < flow_count_ && sport(flow) != local_port) ++flow;
     if (flow == flow_count_ || !flow_used_[flow]) return false;
+    cfg_.udp_data = true;
     if (const auto index = flow_probe_[flow]) {
         answer(*index, from, true, true, nullptr, nullptr, now);
         flow_due_[flow] = now + cfg_.wait;
@@ -422,16 +461,13 @@ void PathFinder::on_timer(TimePoint now) {
         Probe& probe = probes_[i];
         if (!probe.pending || now < probe.tx + cfg_.wait) continue;
         probe.pending = false;
-        release(i, now);
+        // Late data would be taken for the answer to the flow's next probe.
+        release(i, cfg_.udp_data ? now + cfg_.wait : now);
         Seen& seen = hops_[static_cast<std::size_t>(probe.ttl)].flows[probe.flow];
         if (seen.state == State::Pending) seen.state = State::Silent;
         changed = true;
     }
     if (changed) refresh();
-    // The probe budget is used up and nothing is in flight any more.
-    if (!finished_ && probes_.size() >= kMaxPathProbes && !sending_ &&
-        std::none_of(probes_.begin(), probes_.end(), [](const Probe& p) { return p.pending; }))
-        stop();
 }
 
 void PathFinder::stop() {

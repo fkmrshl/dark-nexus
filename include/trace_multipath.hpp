@@ -54,6 +54,7 @@ struct PathFinderConfig {
     std::vector<std::uint16_t> sports;  // UDP, TCP: reserved source ports of flows 1, 2, ...
     int last_ttl = 0;                  // the destination's hop, or the last one that answered
     bool reached = false;              // last_ttl is the destination: longer paths are followed further
+    bool udp_data = false;             // the target answers with data, see on_udp_reply()
     Millis wait{1000};                 // per probe
     TimePoint start{};
 };
@@ -94,6 +95,10 @@ public:
     static constexpr std::size_t kMaxFlows = 96;  // enough for 16 addresses
     static constexpr int kProbesPerFlow = 3;      // at most, per answered flow a hop or its neighbours need
     static constexpr int kSilentFlows = 6;        // unanswered flows that make a hop silent
+    // Unanswered probes of one flow, and flows with that many, that stand for a
+    // silent router beside others that answer.
+    static constexpr int kSilentTries = 2;
+    static constexpr int kSilentProof = 3;
     static constexpr Millis kBackoff{10};
     static constexpr int kMaxSendRetries = 100;
 
@@ -103,6 +108,7 @@ private:
         State state = State::None;
         bool end = false;
         bool reached = false;
+        int probes = 0;
         double rtt_ms = 0;
         Address addr;
     };
@@ -125,9 +131,11 @@ private:
     };
     struct Tally {
         std::vector<Address> nodes;
-        int answered = 0;  // confirmed() only
+        std::vector<Address> doubtful;  // ended paths behind silence, but too few to be confirmed()
+        int answered = 0;               // confirmed() only
         int pending = 0;
         int silent = 0;
+        std::size_t width() const { return nodes.size() + doubtful.size(); }
     };
 
     std::uint16_t sport(std::size_t flow) const;
@@ -145,6 +153,8 @@ private:
     std::optional<std::size_t> unconfirmed(int ttl) const;
     bool confirmed(int ttl, std::size_t flow) const;
     bool heard(int ttl) const;  // some flow got an answer here
+    bool ended(int ttl, const Address& addr) const;  // for some flow, with this answer
+    bool idle() const;                               // nothing is being sent or in flight
     TimePoint sendable(int ttl) const;
     void release(std::size_t index, TimePoint at);
     void answer(std::size_t index, const Address& from, bool end, bool reached, const std::vector<MplsEntry>* mpls,

@@ -158,6 +158,22 @@ TraceAnalysis analyze_trace(const TraceReport& info, const std::vector<TraceHop>
         add(a, h.ttl, "late", "info", std::move(text));
     }
 
+    // The hop of the router that answered row k. An error for a probe comes from
+    // the router that did not pass it on, often the one of an earlier row.
+    const auto own_ttl = [&](std::size_t k) {
+        if (rows[k]->annotation.empty() || rows[k]->reached || rows[k]->addr.empty()) return rows[k]->ttl;
+        for (std::size_t i = 0; i < k; ++i)
+            if (rows[i]->addr == rows[k]->addr) return rows[i]->ttl;
+        return rows[k]->ttl;
+    };
+    // Traffic passes the hops before this one, as an answer to row k shows. A
+    // router that refuses probes and is met only there may be the hop before.
+    const auto passed_until = [&](std::size_t k) {
+        const bool refused = !rows[k]->annotation.empty() && !rows[k]->reached;
+        const int own = own_ttl(k);
+        return refused && own == rows[k]->ttl ? own - 1 : own;
+    };
+
     // Silent routers that traffic passes through (a later hop answers).
     for (std::size_t i = 0; i < end;) {
         if (responding(*rows[i]) || !rows[i]->annotation.empty()) {
@@ -166,11 +182,14 @@ TraceAnalysis analyze_trace(const TraceReport& info, const std::vector<TraceHop>
         }
         std::size_t j = i;
         while (j < end && !responding(*rows[j]) && rows[j]->annotation.empty()) ++j;
-        bool passes = false;
-        for (std::size_t k = j; k < end; ++k) passes = passes || responding(*rows[k]);
-        if (passes) {
+        int until = 0;
+        for (std::size_t k = j; k < end; ++k)
+            if (responding(*rows[k])) until = std::max(until, passed_until(k));
+        std::size_t passed = i;
+        while (passed < j && rows[passed]->ttl < until) ++passed;
+        if (passed > i) {
             const int first = rows[i]->ttl;
-            const int last = rows[j - 1U]->ttl;
+            const int last = rows[passed - 1U]->ttl;
             const std::string which =
                 first == last ? "Hop " + std::to_string(first) : "Hops " + std::to_string(first) + "-" + std::to_string(last);
             add(a, first, "silent_hop", "info",
@@ -264,14 +283,16 @@ TraceAnalysis analyze_trace(const TraceReport& info, const std::vector<TraceHop>
         }
     } else if (info.stop_reason == "unreachable") {
         const TraceHop* r = nullptr;
+        int ttl = 0;
         for (std::size_t i = n; i-- > 0;)
             if (!rows[i]->annotation.empty()) {
                 r = rows[i];
+                ttl = own_ttl(i);
                 break;
             }
         const std::string code = r != nullptr && known_annotation(r->annotation) ? r->annotation : std::string();
-        const std::string where = r != nullptr ? hop_name(r->ttl) : std::string("a router");
-        const std::string where_cap = r != nullptr ? "Hop " + std::to_string(r->ttl) : std::string("A router");
+        const std::string where = r != nullptr ? hop_name(ttl) : std::string("a router");
+        const std::string where_cap = r != nullptr ? "Hop " + std::to_string(ttl) : std::string("A router");
         if (code == "!X" || code == "!C") {
             a.verdict = "filtered";
             a.summary = where_cap + " rejects the probes as administratively prohibited (" + code + "): a firewall filters " +

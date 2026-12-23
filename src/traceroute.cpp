@@ -259,8 +259,9 @@ std::string column(const std::string& text, std::size_t width) {
     return out;
 }
 
-// One line per address, like mtr. Every line is cut to `columns` (0: no limit),
-// so a redraw knows how many screen lines it wrote.
+// One line per address, like mtr. Every line is cut to fewer than `columns` (0:
+// no limit): a redraw knows how many screen lines it wrote, and clearing the
+// rest of a line does not hit a character in the last column.
 std::vector<std::string> monitor_table(const TraceConfig& cfg, const trace::MonitorReport& report, int address_width, std::size_t columns) {
     const std::size_t width = static_cast<std::size_t>(address_width);
     std::vector<std::string> lines;
@@ -291,8 +292,8 @@ std::vector<std::string> monitor_table(const TraceConfig& cfg, const trace::Moni
         }
     }
     for (std::string& line : lines) {
-        if (columns > 0U && line.size() > columns) {
-            std::size_t cut = columns;  // not inside a UTF-8 character
+        if (columns > 0U && line.size() >= columns) {
+            std::size_t cut = columns - 1U;  // not inside a UTF-8 character
             while (cut > 0U && (static_cast<unsigned char>(line[cut]) & 0xC0U) == 0x80U) --cut;
             line.resize(cut);
         }
@@ -312,7 +313,7 @@ public:
             // cursor's, one the note's.
             const std::size_t shown = size.ws_row > 2U ? size.ws_row - 2U : 0U;
             std::string note = "  ... " + std::to_string(lines.size() - shown) + " more lines";
-            note.resize(std::min(note.size(), columns));
+            note.resize(std::min(note.size(), columns - 1U));
             lines.resize(shown);
             if (size.ws_row > 1U) lines.push_back(std::move(note));
         }
@@ -484,6 +485,11 @@ TraceRun to_run(const TraceConfig& cfg, const std::string& target_ip, const trac
             run.hops = to_monitor_hops(monitor, run.hops, trace::Address::parse(target_ip).family());
             info.reached = monitor.reached;
             info.destination_ttl = monitor.reached ? monitor.last_ttl : 0;
+            // The reason belongs to this table, not to the trace before it.
+            if (monitor.reached) info.stop_reason = trace::stop_reason_name(trace::StopReason::Destination);
+            else if (!run.hops.empty() && !run.hops.back().annotation.empty())
+                info.stop_reason = trace::stop_reason_name(trace::StopReason::Unreachable);
+            else if (outcome.reached) info.stop_reason = "target_lost";
         }
     }
     info.analysis = analyze_trace(info, run.hops);
@@ -649,8 +655,10 @@ void traceroute(const std::string& target, const TraceConfig& config) {
     }
     store_run(run, std::nullopt, diff);
 
+    std::vector<TraceHop> traced;  // the continuous mode has replaced the trace's own rows in the report
+    for (const auto& row : outcome.rows) traced.push_back(to_trace_hop(row, cfg.detect_mtu));
     std::cout << "\n  " << printed << " hops  " << timeouts << " timeouts  "
-              << outcome_text(outcome, run.hops, cfg.gap_limit) << '\n';
+              << outcome_text(outcome, traced, cfg.gap_limit) << '\n';
     const std::string path_mtu = trace_path_mtu_text(info);
     if (!path_mtu.empty()) std::cout << "  " << sanitize(path_mtu) << '\n';
     for (const auto& line : trace_paths_lines(info.paths)) std::cout << "  " << line << '\n';
@@ -673,6 +681,10 @@ void traceroute(const std::string& target, const TraceConfig& config) {
                                " stop=" + trace::stop_reason_name(outcome.reason));
     if (outcome.reason == trace::StopReason::Error)
         throw std::runtime_error("traceroute stopped: " + sanitize(outcome.error));
+    // The trace itself is complete and stored, but not all that was asked for.
+    if (!outcome.paths_error.empty()) throw std::runtime_error("path search failed: " + sanitize(outcome.paths_error));
+    if (outcome.monitor && !outcome.monitor->error.empty())
+        throw std::runtime_error("continuous mode ended early: " + sanitize(outcome.monitor->error));
 }
 
 void full_recon(const std::string& ip) {

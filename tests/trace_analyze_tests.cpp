@@ -207,6 +207,22 @@ void not_reached() {
     a = unreach("!\x1b[2J");  // a loaded report: unknown text is not copied
     CHECK(a.verdict == "unreachable" && !contains(a.summary, "\x1b") && contains(a.summary, "from hop 3."));
 
+    // A router refuses the probes for the hops after it: it is named by its own
+    // hop, and what it refused did not pass a silent hop.
+    const auto refused = [](std::vector<TraceHop> rows, const std::string& addr) {
+        TraceHop h = hop(static_cast<int>(rows.size()) + 1, 3, 3, 3, "unreachable");
+        h.annotation = "!X";
+        h.addr = h.responders[0].addr = addr;
+        rows.push_back(h);
+        return analyze_trace(report("tcp", "unreachable", 443), rows);
+    };
+    CHECK(contains(refused({hop(1, 3, 3, 1), hop(2, 3, 3, 2)}, "192.0.2.2").summary, "Hop 2 rejects"));
+    CHECK(contains(refused({hop(1, 3, 3, 1), hop(2, 3, 3, 2)}, "192.0.2.77").summary, "Hop 3 rejects"));
+    CHECK(of_kind(refused({hop(1, 3, 3, 1), hop(2, 3, 0, 0)}, "192.0.2.77"), "silent_hop").empty());
+    CHECK(of_kind(refused({hop(1, 3, 3, 1), hop(2, 3, 0, 0), hop(3, 3, 0, 0)}, "192.0.2.1"), "silent_hop").empty());
+    a = refused({hop(1, 3, 3, 1), hop(2, 3, 0, 0), hop(3, 3, 0, 0)}, "192.0.2.77");
+    CHECK(of_kind(a, "silent_hop").size() == 1U && contains(of_kind(a, "silent_hop")[0]->text, "Hop 2 does not answer"));
+
     // Max hops while routers still answer.
     a = analyze_trace(report("udp", "max_hops"), {hop(1, 3, 3, 1), hop(2, 3, 3, 2)});
     CHECK(a.verdict == "not_reached" && contains(a.summary, "--max-hops 30"));

@@ -64,6 +64,7 @@ struct Net {
     int hops = 4;                  // the target answers at this TTL
     bool target_silent = false;
     bool open = false;             // UDP data / SYN-ACK
+    bool repeats = false;          // every answer comes twice
     int drop_first = 0;            // the first N replies are lost
     std::uint32_t device_mtu = 0;  // sends above it are refused locally (0: no limit)
     std::uint32_t forged_mtu = 0;  // the reporting routers lie with this value
@@ -188,6 +189,7 @@ Outcome run(const Net& net, std::uint8_t protocol, trace::PathMtuConfig cfg, dou
             out.sizes.push_back(size);
             pmtu.on_sent(probe->index, now);
             Reply reply = answer(net, protocol, probe->packet);
+            if (reply && net.repeats) queue.emplace_back(now + Ms(static_cast<int>(rtt_ms) + 12), reply);
             if (reply && ++replies > net.drop_first)
                 queue.emplace_back(now + std::chrono::duration_cast<trace::Clock::duration>(
                                              std::chrono::duration<double, std::milli>(rtt_ms)), std::move(reply));
@@ -570,6 +572,20 @@ std::vector<Bytes> drive(trace::PathMtu& pmtu, const Net& net, std::uint8_t prot
     return sent;
 }
 
+// Data from an open UDP port that comes twice, or after the next try was sent,
+// must not count for the larger size sent next.
+void ambiguous_data() {
+    for (const bool v6 : {false, true}) {
+        for (const double rtt_ms : {20.0, 300.0, 1050.0, 1500.0}) {
+            Net net = net_of(v6, {{1400, Link::Mode::Silent}});
+            net.open = true;
+            net.repeats = true;
+            const auto r = run(net, trace::kProtoUdp, config(net, trace::kProtoUdp), rtt_ms);
+            CHECK(r.result.status == PathMtuStatus::BlackHole && r.result.mtu <= 1400U && r.result.mtu >= 1280U);
+        }
+    }
+}
+
 void repeated_answers() {
     // The confirmation round needs its own silence: a second copy of an older
     // answer (UDP duplicate, SYN-ACK retransmission) must neither end it nor
@@ -590,7 +606,7 @@ void repeated_answers() {
             CHECK(answer(net, protocol, sent.back())(pmtu, now));
             CHECK(answer(net, protocol, sent[3])(pmtu, now));  // the trace's own size, long answered
             CHECK(!pmtu.finished());
-            now += Ms(50);
+            now = pmtu.next_wakeup(now + Ms(50));  // after data it waits for repeats
             const Bytes again = send_next(pmtu, now);
             CHECK(again.size() == 1500U);
             if (hole || i + 1 < trace::PathMtu::kTries) {
@@ -787,6 +803,7 @@ int main() {
     stale_and_late();
     timing_and_stops();
     repeated_answers();
+    ambiguous_data();
     contradicted_limits();
     repeated_errors();
     cut_short();

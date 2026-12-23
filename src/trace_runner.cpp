@@ -414,7 +414,10 @@ std::optional<MonitorConfig> monitor_config(const TraceCore& core, const TraceRe
 
 // The network is gone for now (interface down, route lost). A monitor counts
 // the probe as lost and goes on: the outage is what it is there to show.
-bool network_down(int err) { return err == ENETUNREACH || err == EHOSTUNREACH || err == ENETDOWN; }
+// EADDRNOTAVAIL: an IPv6 address is not usable yet right after the link is back.
+bool network_down(int err) {
+    return err == ENETUNREACH || err == EHOSTUNREACH || err == ENETDOWN || err == EADDRNOTAVAIL;
+}
 
 MonitorReport monitor_report(const TraceMonitor& monitor, const Enricher& enricher, TimePoint started, TimePoint now) {
     MonitorReport report;
@@ -497,7 +500,7 @@ TraceOutcome run_trace(const TraceRequest& request, const RowSink& sink, const s
         return std::uniform_int_distribution<std::uint32_t>(low, high)(device);
     };
     cfg.ident = static_cast<std::uint16_t>(draw(1U, 0xFFFEU));
-    cfg.key_base = static_cast<std::uint16_t>(draw(1U, static_cast<std::uint32_t>(0xFFFEU - kMaxProbeRecords - kMaxSizedProbes - kMaxPathProbes)));
+    cfg.key_base = static_cast<std::uint16_t>(draw(1U, static_cast<std::uint32_t>(0xFFFFU - kRunKeys)));
     cfg.tcp_base = draw(0U, 0xFFFFFFFFU);
     cfg.icmp_checksum = static_cast<std::uint16_t>(draw(1U, 0xFFFEU));
     cfg.flow_label = draw(1U, kMaxFlowLabel);
@@ -533,6 +536,7 @@ TraceOutcome run_trace(const TraceRequest& request, const RowSink& sink, const s
         config.start = now;
         // Data from an open UDP port names no probe: let that of the phases before come in.
         if (udp_answered) config.start += config.wait;
+        config.udp_data = udp_answered;
         if (config.last_ttl == 0) return;  // nothing answered the trace
         std::vector<FlowPort> ports;
         if (request.protocol != kProtoIcmp) {

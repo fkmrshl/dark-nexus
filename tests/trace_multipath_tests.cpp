@@ -53,7 +53,9 @@ struct Net {
     bool repeats = false;         // every answer comes twice
     bool open = false;            // UDP data / SYN-ACK
     bool target_silent = false;
-    int target_mute_at = 0;       // the target does not answer probes with this TTL
+    int target_mute_at = 0;       // the target does not answer probes with this TTL ...
+    int mute_except = 0;          // ... but every so many
+    mutable int muted = 0;
 };
 
 std::uint16_t get16(const std::uint8_t* b) { return static_cast<std::uint16_t>((static_cast<unsigned>(b[0]) << 8U) | b[1]); }
@@ -168,7 +170,8 @@ Reply answer(const Net& net, std::uint8_t protocol, const trace::PathProbe& prob
         const auto m = icmp_error(net, trace::IcmpClass::TimeExceeded, false, p, node_address(net.v6, node));
         return [m](PathFinder& f, TimePoint now) { return f.on_icmp(m, now); };
     }
-    if (net.target_silent || p.bytes[net.v6 ? 7 : 8] == net.target_mute_at) return {};
+    if (net.target_silent) return {};
+    if (p.bytes[net.v6 ? 7 : 8] == net.target_mute_at && (net.mute_except == 0 || ++net.muted % net.mute_except != 0)) return {};
     const Address target = net.v6 ? kTarget6 : kTarget4;
     if (protocol == trace::kProtoIcmp) {
         trace::IcmpMessage m;
@@ -250,6 +253,7 @@ Outcome run(const Net& net, std::uint8_t protocol, const trace::PathFinderConfig
         }
         if (finder.finished()) break;
         TimePoint next = finder.next_wakeup(now);
+        CHECK(next > now);  // nothing is left to do at this time
         for (const auto& item : queue) next = std::min(next, item.first);
         now = std::max(next, now + std::chrono::microseconds(1));
     }
@@ -453,13 +457,32 @@ void silent_and_unreached() {
     r = run(last, trace::kProtoUdp, config(last, trace::kProtoUdp, 3), 3);
     CHECK(r.result.hops[2].nodes.size() == 1U && r.result.hops[2].flows == 6 && r.result.hops[2].nodes[0].reached);
 
-    // The target is at hop 2 for some flows but silent there; it answers hop 3.
-    // That the path ends at hop 3 is not known and not claimed.
+    // The target is at hop 2 for some flows and answers only a few probes there,
+    // but all at hop 3: that a path ends at hop 3 is not claimed.
     Net mute;
     mute.routers = {to({1, kTargetNode}), to({2}), to({kTargetNode})};
     mute.target_mute_at = 2;
-    r = run(mute, trace::kProtoUdp, config(mute, trace::kProtoUdp, 4), 3);
-    CHECK(r.result.hops[2].nodes.size() == 1U && !r.result.hops[2].nodes[0].reached && r.result.hops[3].nodes[0].reached);
+    for (std::uint32_t seed = 0; seed < 300; ++seed) {
+        mute.mute_except = 4 + static_cast<int>(seed % 3U);
+        mute.muted = 0;
+        auto cfg = config(mute, trace::kProtoUdp, 4);
+        cfg.flow.sport = static_cast<std::uint16_t>(30000U + seed * 11U);
+        r = run(mute, trace::kProtoUdp, cfg, seed);
+        const auto& nodes = r.result.hops[2].nodes;
+        CHECK(std::none_of(nodes.begin(), nodes.end(), [](const trace::PathNode& n) { return n.reached; }));
+        CHECK(r.result.hops[3].nodes[0].reached);
+    }
+    // Nor by two flows alone, when it never answers there.
+    mute.mute_except = 0;
+    for (std::uint32_t seed = 0; seed < 100; ++seed) {
+        auto cfg = config(mute, trace::kProtoUdp, 4);
+        cfg.sports.resize(2);
+        cfg.flow.sport = static_cast<std::uint16_t>(30000U + seed * 11U);
+        r = run(mute, trace::kProtoUdp, cfg, seed);
+        const auto& nodes = r.result.hops[2].nodes;
+        CHECK(r.result.hops[1].nodes.empty() ||
+              std::none_of(nodes.begin(), nodes.end(), [](const trace::PathNode& n) { return n.reached; }));
+    }
 
     // Too few flows for the rule: what was found is shown as incomplete.
     Net wide;
@@ -506,6 +529,44 @@ void silent_and_unreached() {
     for (auto& router : net.routers) router.silent = true;
     r = run(net, trace::kProtoIcmp, config(net, trace::kProtoIcmp, 3, false), 5);
     CHECK(r.result.routes == 0 && !r.result.complete && r.result.probes == 3 * PathFinder::kSilentFlows);
+}
+
+// Every second flow goes through a silent router, and the target right behind it
+// is met on no other path: two unanswered probes per flow stand for that router.
+void silent_branch() {
+    int found = 0;
+    for (std::uint32_t seed = 0; seed < 300; ++seed) {
+        Net net;
+        net.v6 = seed % 2U == 0U;
+        net.loss = seed % 4U < 2U ? 0.0 : 0.15;
+        net.routers = {to({1, 2}), to({kTargetNode}), to({3}), to({kTargetNode})};
+        net.routers[1].silent = true;
+        const std::uint8_t protocol = kProtocols[seed % 3U];
+        auto cfg = config(net, protocol, 4);
+        cfg.flow.sport = static_cast<std::uint16_t>(30000U + seed * 11U);
+        cfg.flow.flow_label = 1000U + seed;
+        cfg.flow.icmp_checksum = static_cast<std::uint16_t>(500U + seed * 7U);
+        if (verify(net, run(net, protocol, cfg, seed).result)) ++found;
+    }
+    std::printf("silent branch: %d of 300\n", found);
+    CHECK(found >= 284);
+}
+
+// A long path only a part of the flows takes, with a wide hop at its end: the
+// hops before must let enough flows through for it.
+void wide_far_hop() {
+    int complete = 0;
+    for (std::uint32_t seed = 0; seed < 40; ++seed) {
+        Net net;
+        net.routers = {to({1, kTargetNode}), to({2}), to({3, 4, 5, 6}), to({kTargetNode}), to({kTargetNode}), to({kTargetNode}), to({kTargetNode})};
+        auto cfg = config(net, trace::kProtoTcp, 2);
+        for (std::uint16_t& port : cfg.sports) port = static_cast<std::uint16_t>(port + seed * 7U);
+        cfg.flow.sport = static_cast<std::uint16_t>(30000U + seed);
+        const auto r = run(net, trace::kProtoTcp, cfg, seed);
+        if (verify(net, r.result) && r.result.complete) ++complete;
+    }
+    std::printf("wide far hop: %d of 40\n", complete);
+    CHECK(complete >= 36);
 }
 
 // One flow in three takes a path that is three hops longer and splits on
@@ -726,6 +787,59 @@ void foreign_and_late() {
     CHECK(r.hops[0].nodes[0].flows == 4);
 }
 
+// More hops and addresses than the probe budget covers: the search ends by itself.
+void budget() {
+    Net net;
+    net.v6 = true;
+    net.routers.push_back(Router{});
+    constexpr int kWide = 16;
+    constexpr int kLayers = 28;
+    for (int layer = 0; layer < kLayers; ++layer) {
+        std::vector<int> next;
+        for (int i = 0; i < kWide; ++i) next.push_back(1 + layer * kWide + i);
+        const std::size_t before = layer == 0 ? 1U : static_cast<std::size_t>(kWide);
+        for (std::size_t i = net.routers.size() - before; i < net.routers.size(); ++i) net.routers[i].next = next;
+        for (int i = 0; i < kWide; ++i) net.routers.push_back(to({kTargetNode}));
+    }
+    const auto r = run(net, trace::kProtoIcmp, config(net, trace::kProtoIcmp, kLayers + 2), 1);
+    CHECK(r.result.probes == static_cast<int>(trace::kMaxPathProbes) && !r.result.complete);
+}
+
+// With a target that answers with data a flow also rests after a timeout: late
+// data would be taken for the answer to its next probe.
+void late_data() {
+    Net net;
+    net.routers = {to({1}), to({kTargetNode})};
+    for (const bool known : {true, false}) {
+        auto cfg = config(net, trace::kProtoUdp, 3);
+        cfg.udp_data = known;
+        PathFinder finder(cfg);
+        TimePoint now{};
+        std::map<std::size_t, TimePoint> timed_out;
+        bool again = false;
+        if (!known) {  // the first data shows it
+            const auto probe = finder.next_probe(now);
+            CHECK(probe && probe->flow == 0U);
+            finder.on_sent(0, now);
+            CHECK(finder.on_udp_reply(kTarget4, cfg.flow.dport, cfg.flow.sport, now));
+        }
+        for (int step = 0; step < 400 && !finder.finished(); ++step) {
+            while (auto probe = finder.next_probe(now)) {
+                const auto last = timed_out.find(probe->flow);
+                if (last != timed_out.end()) {
+                    CHECK(now >= last->second + cfg.wait);
+                    again = true;
+                }
+                finder.on_sent(probe->index, now);
+                timed_out[probe->flow] = now + cfg.wait;
+            }
+            now = finder.next_wakeup(now);
+            finder.on_timer(now);
+        }
+        CHECK(finder.finished() && again);
+    }
+}
+
 // Data from an open UDP port names the flow, not the probe.
 void udp_data() {
     Net net;
@@ -816,10 +930,14 @@ int main() {
     meshes();
     unequal_lengths();
     silent_and_unreached();
+    silent_branch();
+    wide_far_hop();
     rare_long_path();
     wide_balancer();
     randomized();
+    budget();
     udp_data();
+    late_data();
     foreign_and_late();
     shifted_checksums();
     send_errors();

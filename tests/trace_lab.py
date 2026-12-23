@@ -218,12 +218,13 @@ class Lab:
         self.workdir = workdir
         self.count = 0
 
-    def trace(self, *args, timeout=60, expect_code=0, target=TARGET):
+    def trace(self, *args, timeout=60, expect_code=0, target=TARGET, files=None):
         self.count += 1
         out = os.path.join(self.workdir, "run%d.json" % self.count)
         cmd = [self.binary, "--no-color", "--traceroute", target] + list(args) + ["--output", out]
         start = time.monotonic()
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        limit = ["prlimit", "--nofile=%d" % files] if files else []
+        proc = subprocess.run(limit + cmd, capture_output=True, text=True, timeout=timeout)
         elapsed = time.monotonic() - start
         report = None
         if os.path.exists(out):
@@ -510,6 +511,16 @@ def sc_paths_single(lab):
     finally:
         responder.kill()
         responder.wait()
+
+
+def sc_paths_failed(lab):
+    """No descriptors for the flows' ports: the trace is kept, the run is not a success."""
+    build_topology()
+    run = lab.trace(*FAST, "--max-hops", "10", "--protocol", "udp", "--paths", "--no-mtu", files=40, expect_code=1)
+    expect([h["addr"] for h in run.hops] == [R1, R2, R3, TARGET] and run.info.get("stop_reason") == "destination", run, "the trace itself")
+    expect(paths(run).get("status") == "failed" and paths(run).get("error"), run, "paths %s" % paths(run))
+    expect(run.report.get("status") == "partial" and any("path search failed" in e for e in run.report.get("errors", [])), run,
+           "status %s, errors %s" % (run.report.get("status"), run.report.get("errors")))
 
 
 def filter_map(run):
@@ -1226,6 +1237,7 @@ SCENARIOS = {
     "v6-pmtu-black-hole": lambda lab: sc_pmtu_black_hole(lab, True),
     "paths": lambda lab: sc_paths(lab, False),
     "paths-single": sc_paths_single,
+    "paths-failed": sc_paths_failed,
     "v6-paths": lambda lab: sc_paths(lab, True),
     "filter-map": sc_filter_map,
     "v6-filter-map": sc_v6_filter_map,

@@ -472,6 +472,18 @@ bool test_trace_reports() {
         };
         const auto loaded = load_trace_report(file("good.json", OutputWriter::to_json_str(monitored)));
         check(json(loaded) == j, "earlier trace loads");
+        const auto reason = [&](const char* name, ScanResult report) {
+            try {
+                (void)load_trace_report(file(name, OutputWriter::to_json_str(report)));
+            } catch (const std::runtime_error& error) {
+                return std::string(error.what());
+            }
+            return std::string();
+        };
+        ScanResult old = result;
+        old.trace_info.reset();
+        check(reason("old.json", old).find("older version") != std::string::npos &&
+                  reason("none.json", ScanResult{}).find("no trace in it") != std::string::npos, "reports without trace details");
         ScanResult other;
         check(refused((dir / "missing.json").string()) && refused(dir.string()) && refused(file("cut.json", "{\"trace\": [")) &&
                   refused(file("types.json", "{\"schema_version\": 3, \"trace\": 5}")) && refused(file("list.json", "[1, 2]")) &&
@@ -500,6 +512,12 @@ bool test_trace_reports() {
             "3    *             *          -", "4    203.0.113.10  target     -", "",
             "Filter map: ICMP reaches the target; TCP 443 does not.", "  ! TCP 443: hop 2 (192.0.2.6) rejects it (!X)."};
         check(trace_filter_lines(map) == expected, "filter map table");
+        // A router that refuses one protocol does not stand for the hop others reach.
+        TraceFilterMap refused = map;
+        refused.runs = {{"icmp", 0, "rejected", 2, "192.0.2.6", "!X", {{1, "192.0.2.2", "", false}, {2, "192.0.2.6", "", false}, {3, "192.0.2.6", "!X", false}, {4, "192.0.2.6", "!X", false}}},
+                        {"tcp", 80, "reached", 4, "203.0.113.10", "", {{1, "192.0.2.2", "", false}, {2, "192.0.2.6", "", false}, {3, "192.0.2.10", "", false}, {4, "203.0.113.10", "", true}}}};
+        const auto lines = trace_filter_lines(refused);
+        check(lines[3] == "3    192.0.2.10    !X         ok" && lines[4] == "4    203.0.113.10  !X         target", "filter map addresses");
         ScanResult mapped = result;
         mapped.trace_filter = map;
         const json j = mapped;
@@ -527,6 +545,9 @@ bool test_trace_reports() {
                   "Path MTU 1400-1411: larger packets vanish without an ICMP error", "black hole");
         check(line({"unknown", 0, 1500, 1500, 3, 6, {}}) == "Path MTU unknown: large probes got no answer", "unknown");
         check(line({"incomplete", 0, 1500, 1500, 3, 2, {}}) == "Path MTU not determined: the search was cut short", "cut short");
+        // The continuous mode met the target further away than the search went.
+        m.destination_ttl = 6;
+        check(line({"ok", 1500, 0, 1500, 3, 1, {}}) == "Path MTU 1500 up to hop 3 (the interface MTU)", "path got longer");
         m.reached = false;
         check(line({"ok", 1500, 0, 1500, 7, 1, {}}) == "Path MTU 1500 up to hop 7 (the interface MTU)", "partial path");
         check(line({"ok", 1400, 1500, 1500, 0, 1, {{"a\x1b[2J", 0, 1400}}}).find('\x1b') == std::string::npos,

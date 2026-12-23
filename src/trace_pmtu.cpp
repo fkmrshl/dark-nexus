@@ -33,7 +33,6 @@ const char* path_mtu_status_name(PathMtuStatus status) {
 PathMtu::PathMtu(const PathMtuConfig& config) : cfg_(config), not_before_(config.start) {
     std::string why;
     if (!valid_config(cfg_.flow, &why)) throw std::invalid_argument("invalid path MTU config: " + why);
-    if (cfg_.flow.key_base + kMaxProbeRecords + kMaxSizedProbes > 0xFFFFU) throw std::invalid_argument("invalid path MTU keys");
     if (cfg_.ttl < 1 || cfg_.ttl > 255 || cfg_.wait.count() < 1 || cfg_.spacing.count() < 0)
         throw std::invalid_argument("invalid path MTU config");
     const bool v6 = cfg_.flow.target.is_v6();
@@ -193,7 +192,12 @@ bool PathMtu::on_udp_reply(const Address& from, std::uint16_t from_port, TimePoi
     // Without the target at the measured hop it is a late answer to the trace.
     if (cfg_.flow.protocol != kProtoUdp || from != cfg_.flow.target || from_port != cfg_.flow.dport) return false;
     if (probes_.empty() || !from_measured_hop(from)) return false;
-    if (outstanding_) answered(probes_.back().size, now);
+    if (!outstanding_) return true;
+    // It may come twice, and the earlier tries may be answered yet: none of that
+    // may count for the next, larger size.
+    const TimePoint quiet = now + cfg_.wait * std::max(1, tries_);
+    answered(probes_.back().size, now);
+    not_before_ = std::max(not_before_, quiet);
     return true;
 }
 

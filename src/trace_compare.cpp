@@ -101,10 +101,10 @@ TraceFilterMap build_filter_map(const std::vector<TraceRun>& runs) {
             out.ttl = end->ttl;
             out.addr = end->addr;
             out.annotation = end->annotation;
-            farthest = std::max(farthest, end->ttl);
             // A router rejects probes meant for the hops after it: name its own hop.
             for (const TraceHop& h : rows)
                 if (end == stop && !end->addr.empty() && h.addr == end->addr) out.ttl = std::min(out.ttl, h.ttl);
+            farthest = std::max(farthest, out.ttl);
         }
         map.runs.push_back(std::move(out));
     }
@@ -198,6 +198,27 @@ void compare_gap(TraceDiff& d, const Rows& a, std::size_t a0, std::size_t a1, co
     else change(d, "hop_changed", a[a0].ttl, b[b0].ttl, range_text(b, b0, b1) + " replaced " + range_text(a, a0, a1) + ".");
 }
 
+// An error from a router: it did not pass the probe on.
+bool refuses(const TraceHop& h) { return !h.annotation.empty() && !h.reached && !h.addr.empty(); }
+
+// Where the trace ended with such an error, by the router's own hop.
+struct Refusal {
+    int ttl = 0;  // 0: nowhere
+    std::string where;
+    std::string code;
+};
+
+Refusal refusal_of(const Rows& rows) {
+    Refusal out;
+    if (rows.empty() || !refuses(rows.back())) return out;
+    const auto own = std::find_if(rows.begin(), rows.end(), [&](const TraceHop& h) { return h.addr == rows.back().addr; });
+    const std::string code = code_text(rows.back().annotation);
+    out.ttl = own->ttl;
+    out.where = hop_text(*own);
+    out.code = code.empty() ? std::string("?") : code;
+    return out;
+}
+
 double rtt_of(const TraceHop& h) {
     if (std::isfinite(h.min_rtt_ms) && h.min_rtt_ms >= 0.0) return h.min_rtt_ms;
     return std::isfinite(h.avg_rtt_ms) ? h.avg_rtt_ms : -1.0;
@@ -219,8 +240,15 @@ TraceDiff compare_traces(const TraceRun& before, const TraceRun& after) {
         while (!rows.empty() && rows.back().addr.empty()) rows.pop_back();
         return rows;
     };
-    const Rows a = trimmed(before.hops);
-    const Rows b = trimmed(after.hops);
+    Rows a = trimmed(before.hops);
+    Rows b = trimmed(after.hops);
+    const Refusal refused_a = refusal_of(a);
+    const Refusal refused_b = refusal_of(b);
+    // A router's errors for the hops after it are not hops of their own.
+    for (Rows* rows : {&a, &b})
+        while (!rows->empty() && (rows->back().addr.empty() ||
+                                  (refuses(rows->back()) && std::any_of(rows->begin(), rows->end() - 1, [&](const TraceHop& h) { return h.addr == rows->back().addr; }))))
+            rows->pop_back();
 
     if (before.info.address != after.info.address)
         change(d, "settings", 0, 0, "The traces go to different addresses: " + ip_text(before.info.address) + " and " + ip_text(after.info.address) + ".");
@@ -235,6 +263,14 @@ TraceDiff compare_traces(const TraceRun& before, const TraceRun& after) {
     else if (after.info.reached && before.info.destination_ttl != after.info.destination_ttl)
         change(d, "length", before.info.destination_ttl, after.info.destination_ttl,
                "The path has " + std::to_string(after.info.destination_ttl) + " hops, it had " + std::to_string(before.info.destination_ttl) + ".");
+
+    if (refused_a.ttl == 0 && refused_b.ttl != 0)
+        change(d, "filter", 0, refused_b.ttl, refused_b.where + " refuses the probes now (" + refused_b.code + ").");
+    else if (refused_a.ttl != 0 && refused_b.ttl == 0)
+        change(d, "filter", refused_a.ttl, 0, refused_a.where + " no longer refuses the probes (" + refused_a.code + ").");
+    else if (refused_a.where != refused_b.where || refused_a.code != refused_b.code)
+        change(d, "filter", refused_a.ttl, refused_b.ttl, refused_b.where + " refuses the probes (" + refused_b.code + "), before it was " +
+               refused_a.where + " (" + refused_a.code + ").");
 
     // Longest common subsequence of routers: an inserted hop is one change and
     // does not make every later hop look different.

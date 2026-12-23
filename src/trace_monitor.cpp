@@ -182,12 +182,12 @@ bool TraceMonitor::on_udp_reply(const Address& from, std::uint16_t from_port, Ti
     // twice, but answers to different probes are about a cycle apart. It comes
     // in order: only probes after the last answered one, and of those the one
     // that fits the usual round trip.
-    if (now < data_due_) return true;
     std::optional<std::size_t> best;
     double best_off = 0;
     for (const std::size_t index : order_) {
         const Slot& slot = slots_[index];
         if (!slot.pending || slot.ttl != last_ttl_ || slot.serial < data_from_) continue;
+        if (now < data_due_ && slot.tx < data_at_) continue;  // more likely the latest data again
         const double off = std::abs(std::chrono::duration<double, std::milli>(now - slot.tx).count() - data_rtt_ms_);
         if (best && off >= best_off) continue;
         best = index;
@@ -195,6 +195,7 @@ bool TraceMonitor::on_udp_reply(const Address& from, std::uint16_t from_port, Ti
     }
     if (best) {
         data_from_ = slots_[*best].serial + 1U;
+        data_at_ = now;
         data_due_ = now + cfg_.flow.probe_interval / 4;
         data_rtt_ms_ = std::chrono::duration<double, std::milli>(now - slots_[*best].tx).count();
         answer(*best, from, ReplyKind::UdpReply, -1, -1, now);
@@ -242,6 +243,12 @@ void TraceMonitor::answer(std::size_t index, const Address& from, ReplyKind kind
     follow_path(slot.ttl, target);
 }
 
+// Latched: a path that gets longer later does not make the results void.
+void TraceMonitor::check_measured() {
+    if (measured_) return;
+    measured_ = std::all_of(hops_.begin() + 1, hops_.begin() + 1 + last_ttl_, [](const MonitorHop& hop) { return hop.sent > 0U; });
+}
+
 bool TraceMonitor::reached() const {
     const MonitorHop& last = hops_[static_cast<std::size_t>(last_ttl_)];
     return last.sent == 0U ? follow_ : last.reached;
@@ -275,6 +282,7 @@ void TraceMonitor::on_timer(TimePoint now) {
         }
         order_.pop_front();
     }
+    check_measured();
     if (order_.empty() && !sending_ && cfg_.cycles != 0U && cycle_ >= cfg_.cycles && next_ttl_ > last_ttl_) finished_ = true;
 }
 
