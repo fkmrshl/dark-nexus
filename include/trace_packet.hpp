@@ -6,6 +6,8 @@
 // RFC 4950 MPLS label stacks and RFC 5837 interface information. No sockets,
 // clocks or global state live here.
 
+#include "trace_address.hpp"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -121,8 +123,8 @@ constexpr std::size_t kMaxProbeLength = 64;
 
 struct ProbeSpec {
     std::uint8_t protocol = kProtoIcmp;
-    std::uint32_t src = 0;  // host byte order
-    std::uint32_t dst = 0;  // host byte order
+    Address src;
+    Address dst;
     std::uint8_t ttl = 1;
     std::uint16_t ip_id = 0;
     bool dont_fragment = true;
@@ -145,8 +147,9 @@ struct ProbePacket {
 };
 
 // Builds a complete IPv4 datagram (header included) for an IPPROTO_RAW socket.
-// Returns false for an invalid spec: unknown protocol, TTL 0, or an ICMP / UDP
-// checksum target of 0 or 0xFFFF (not representable by every receiver).
+// Returns false for an invalid spec: a source or destination that is not IPv4,
+// unknown protocol, TTL 0, or an ICMP / UDP checksum target of 0 or 0xFFFF (not
+// representable by every receiver).
 bool build_probe(const ProbeSpec& spec, ProbePacket& out);
 
 // The first eight transport bytes of the datagram quoted in an ICMP error,

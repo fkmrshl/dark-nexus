@@ -83,8 +83,8 @@ std::uint32_t host_order(const char* text) {
 
 void cymru_query_names() {
     // Octets are reversed for the origin zone; a wrong shift order would query the wrong name.
-    CHECK(cymru::origin_query(0x08080401U) == "1.4.8.8.origin.asn.cymru.com");
-    CHECK(cymru::origin_query(0x01020304U) == "4.3.2.1.origin.asn.cymru.com");
+    CHECK(cymru::origin_query(Address::v4(0x08080401U)) == "1.4.8.8.origin.asn.cymru.com");
+    CHECK(cymru::origin_query(Address::v4(0x01020304U)) == "4.3.2.1.origin.asn.cymru.com");
     CHECK(cymru::name_query("15169") == "AS15169.asn.cymru.com");
     CHECK(cymru::name_query("4294967295") == "AS4294967295.asn.cymru.com");
     for (const char* bad : {"", "0", "AS15169", "15169 13335", "-1", "4294967296", "15a"})
@@ -93,7 +93,7 @@ void cymru_query_names() {
     for (const char* ip : {"10.0.0.1", "192.168.1.1", "192.0.2.1", "127.0.0.1", "100.64.0.1", "172.16.0.1",
                            "169.254.0.1", "198.18.0.1", "198.51.100.1", "203.0.113.1", "224.0.0.1",
                            "0.0.0.0", "255.255.255.255"})
-        CHECK(cymru::origin_query(host_order(ip)).empty());
+        CHECK(cymru::origin_query(Address::v4(host_order(ip))).empty());
 }
 
 void display_helpers() {
@@ -123,10 +123,10 @@ void disabled_enricher() {
     Enricher enricher(options);
     CHECK(!enricher.active() && enricher.init_error().empty());
     const TimePoint now = Clock::now();
-    enricher.add(0xC6336401U, now);
+    enricher.add(Address::v4(0xC6336401U), now);
     enricher.pump(now);
-    CHECK(enricher.ready(0xC6336401U, now) && enricher.hostname(0xC6336401U).empty() &&
-          enricher.asn_label(0xC6336401U).empty());
+    CHECK(enricher.ready(Address::v4(0xC6336401U), now) && enricher.hostname(Address::v4(0xC6336401U)).empty() &&
+          enricher.asn_label(Address::v4(0xC6336401U)).empty());
     std::vector<pollfd> fds;
     enricher.append_pollfds(fds);
     CHECK(fds.empty());

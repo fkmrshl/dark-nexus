@@ -46,8 +46,8 @@ std::string loss_label(double pct);
 
 struct CoreConfig {
     std::uint8_t protocol = kProtoIcmp;
-    std::uint32_t source = 0;  // host byte order
-    std::uint32_t target = 0;  // host byte order
+    Address source;            // required: not empty, not 0.0.0.0
+    Address target;            // required, as above
     std::uint16_t sport = 0;   // UDP/TCP, reserved by the caller
     std::uint16_t dport = 33434;
     std::uint16_t ident = 1;           // ICMP Echo identifier
@@ -83,7 +83,7 @@ constexpr double kMinRate = 0.01;  // keeps 1e9 / rate nanoseconds far inside in
 bool valid_config(const CoreConfig& config, std::string* why = nullptr);
 
 struct Responder {
-    std::uint32_t addr = 0;
+    Address addr;
     int count = 0;
     std::vector<double> rtts;  // in probe send order
     double min_ms = 0;
@@ -146,7 +146,7 @@ public:
     void on_tcp(const std::uint8_t* data, std::size_t size, TimePoint rx,
                 std::optional<timespec> rx_real);
     // A UDP datagram received on the reserved source port.
-    void on_udp_reply(std::uint32_t from, std::uint16_t from_port, TimePoint rx,
+    void on_udp_reply(const Address& from, std::uint16_t from_port, TimePoint rx,
                       std::optional<timespec> rx_real);
 
     // Expires probes and re-evaluates the stop rules.
@@ -172,7 +172,7 @@ public:
     // what it has (pending probes count neither as sent nor as lost).
     std::vector<HopRow> take_remaining_rows();
     // Responder addresses in order of first sighting, each reported once.
-    std::vector<std::uint32_t> take_new_responders();
+    std::vector<Address> take_new_responders();
 
     // Every row released so far, in TTL order; `late` keeps counting after
     // release, so build exported reports from this at the end.
@@ -201,7 +201,7 @@ private:
     enum class ProbeState : std::uint8_t { Sending, Pending, Answered, Expired, Cancelled, Failed, Voided };
 
     struct Reply {
-        std::uint32_t from = 0;
+        Address from;
         ReplyKind kind = ReplyKind::None;
         int icmp_type = -1;
         int icmp_code = -1;
@@ -265,7 +265,7 @@ private:
     TimePoint deadline(const Probe& probe, const std::vector<double>& higher) const;
     HopRow build_row(int ttl) const;
     void release(int ttl, std::vector<HopRow>& out);
-    void note_responder(std::uint32_t addr);
+    void note_responder(const Address& addr);
     std::uint64_t next_random();
 
     CoreConfig cfg_;
@@ -292,8 +292,8 @@ private:
     StopReason forced_reason_ = StopReason::None;
     std::string error_;
     CoreCounters counters_;
-    std::vector<std::uint32_t> seen_responders_;
-    std::vector<std::uint32_t> new_responders_;
+    std::vector<Address> seen_responders_;
+    std::vector<Address> new_responders_;
 };
 
 }  // namespace trace

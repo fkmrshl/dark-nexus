@@ -101,7 +101,9 @@ std::string parse_as_name(const std::string& raw) {
     return "";
 }
 
-std::string origin_query(std::uint32_t h) {
+std::string origin_query(const Address& addr) {
+    if (!addr.is_v4()) return "";
+    const std::uint32_t h = addr.v4_host();
     if (!InputGuard::is_public_ipv4_host_order(h)) return "";
     return std::to_string(h & 0xFFU) + "." + std::to_string((h >> 8U) & 0xFFU) + "." +
            std::to_string((h >> 16U) & 0xFFU) + "." + std::to_string((h >> 24U) & 0xFFU) +
@@ -217,7 +219,11 @@ void Enricher::on_txt(void* arg, ares_status_t status, std::size_t /*timeouts*/,
     context->self->finish(context->id, raw);
 }
 
-void Enricher::start_ptr(std::uint32_t addr) {
+void Enricher::start_ptr(const Address& addr) {
+    if (!addr.is_v4()) {
+        addrs_[addr].ptr_done = true;  // IPv4 only for now: no query, empty name
+        return;
+    }
     const std::uint64_t id = next_id_++;
     Lookup lookup;
     lookup.kind = Kind::Ptr;
@@ -225,13 +231,13 @@ void Enricher::start_ptr(std::uint32_t addr) {
     inflight_.emplace(id, lookup);  // before the call: the callback may run synchronously
     sockaddr_in sa{};
     sa.sin_family = AF_INET;
-    sa.sin_addr.s_addr = htonl(addr);
+    sa.sin_addr.s_addr = htonl(addr.v4_host());
     auto* context = new CallbackContext{this, id};
     ares_getnameinfo(channel_, reinterpret_cast<const sockaddr*>(&sa), static_cast<ares_socklen_t>(sizeof(sa)),
                      ARES_NI_LOOKUPHOST | ARES_NI_NAMEREQD, &Enricher::on_nameinfo, context);
 }
 
-void Enricher::start_txt(Kind kind, std::uint32_t addr, const std::string& asn, const std::string& name) {
+void Enricher::start_txt(Kind kind, const Address& addr, const std::string& asn, const std::string& name) {
     const std::uint64_t id = next_id_++;
     Lookup lookup;
     lookup.kind = kind;
@@ -275,7 +281,7 @@ void Enricher::finish(std::uint64_t id, const std::string& value) {
     }
 }
 
-void Enricher::add(std::uint32_t addr, TimePoint now) {
+void Enricher::add(const Address& addr, TimePoint now) {
     if (!active() || addrs_.find(addr) != addrs_.end()) return;
     AddrState& state = addrs_[addr];
     const std::string origin = options_.asn ? cymru::origin_query(addr) : std::string();
@@ -306,7 +312,7 @@ void Enricher::pump(TimePoint now) {
             state.done = true;
             continue;
         }
-        start_txt(Kind::Name, 0, asn, query);
+        start_txt(Kind::Name, Address(), asn, query);
     }
 }
 
@@ -354,7 +360,7 @@ TimePoint Enricher::next_deadline(TimePoint now) const {
     return std::max(wake, now);
 }
 
-bool Enricher::ready(std::uint32_t addr, TimePoint now) const {
+bool Enricher::ready(const Address& addr, TimePoint now) const {
     if (!active()) return true;
     const auto it = addrs_.find(addr);
     if (it == addrs_.end()) return true;
@@ -371,12 +377,12 @@ bool Enricher::ready(std::uint32_t addr, TimePoint now) const {
     return true;
 }
 
-std::string Enricher::hostname(std::uint32_t addr) const {
+std::string Enricher::hostname(const Address& addr) const {
     const auto it = addrs_.find(addr);
     return it == addrs_.end() ? std::string() : it->second.hostname;
 }
 
-std::string Enricher::asn_label(std::uint32_t addr) const {
+std::string Enricher::asn_label(const Address& addr) const {
     const auto it = addrs_.find(addr);
     if (it == addrs_.end() || it->second.asn.empty()) return "";
     const auto a = asns_.find(it->second.asn);

@@ -32,9 +32,9 @@ bool parse_asn_token(const std::string& field, std::uint32_t& asn);
 std::string parse_origin(const std::string& raw);
 // NAME of the first well-formed five-field line; "" when none.
 std::string parse_as_name(const std::string& raw);
-// "d.c.b.a.origin.asn.cymru.com" for a public host-order IPv4 address; ""
-// for private, reserved or documentation addresses (never queried).
-std::string origin_query(std::uint32_t addr);
+// "d.c.b.a.origin.asn.cymru.com" for a public IPv4 address; "" for anything
+// else (private, reserved, documentation, not IPv4), which is never queried.
+std::string origin_query(const Address& addr);
 std::string name_query(const std::string& asn);
 // "AS15169 GOOGLE, US" (name cut to 30 bytes, sanitized); "" without an ASN.
 std::string format_label(const std::string& asn, const std::string& name);
@@ -61,7 +61,7 @@ public:
     const std::string& init_error() const { return init_error_; }
 
     // Starts the lookups for a newly seen responder (once per address).
-    void add(std::uint32_t addr, TimePoint now);
+    void add(const Address& addr, TimePoint now);
     // Issues queued follow-up queries (AS names). Call once per loop turn,
     // before next_deadline(): process() can queue new names, and
     // next_deadline() does not account for queued (not yet issued) ones.
@@ -73,16 +73,16 @@ public:
     TimePoint next_deadline(TimePoint now) const;
 
     // All lookups of `addr` finished or past their deadline.
-    bool ready(std::uint32_t addr, TimePoint now) const;
-    std::string hostname(std::uint32_t addr) const;
-    std::string asn_label(std::uint32_t addr) const;
+    bool ready(const Address& addr, TimePoint now) const;
+    std::string hostname(const Address& addr) const;
+    std::string asn_label(const Address& addr) const;
     std::size_t inflight() const { return inflight_.size(); }
 
 private:
     enum class Kind : std::uint8_t { Ptr, Origin, Name };
     struct Lookup {
         Kind kind = Kind::Ptr;
-        std::uint32_t addr = 0;
+        Address addr;  // empty for Kind::Name
         std::string asn;
     };
     struct AddrState {
@@ -109,8 +109,8 @@ private:
     static void on_sock_state(void* data, ares_socket_t fd, int readable, int writable);
     static void on_nameinfo(void* arg, int status, int timeouts, char* node, char* service);
     static void on_txt(void* arg, ares_status_t status, std::size_t timeouts, const ares_dns_record_t* record);
-    void start_ptr(std::uint32_t addr);
-    void start_txt(Kind kind, std::uint32_t addr, const std::string& asn, const std::string& name);
+    void start_ptr(const Address& addr);
+    void start_txt(Kind kind, const Address& addr, const std::string& asn, const std::string& name);
     void finish(std::uint64_t id, const std::string& value);
 
     EnrichOptions options_;
@@ -118,7 +118,7 @@ private:
     std::string init_error_;
     std::uint64_t next_id_ = 1;
     std::unordered_map<std::uint64_t, Lookup> inflight_;
-    std::unordered_map<std::uint32_t, AddrState> addrs_;
+    std::unordered_map<Address, AddrState, AddressHash> addrs_;
     std::unordered_map<std::string, AsnState> asns_;
     std::vector<std::string> name_queue_;
     std::vector<std::pair<ares_socket_t, short>> sockets_;

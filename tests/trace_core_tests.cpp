@@ -303,8 +303,8 @@ private:
 trace::CoreConfig core_config(std::uint8_t protocol) {
     trace::CoreConfig c;
     c.protocol = protocol;
-    c.source = kHost;
-    c.target = kTarget;
+    c.source = trace::Address::v4(kHost);
+    c.target = trace::Address::v4(kTarget);
     c.sport = 40000;
     c.dport = protocol == trace::kProtoTcp ? 80 : 33434;
     c.ident = 0x4242;
@@ -341,7 +341,7 @@ struct RunResult {
     double duration_ms = 0;
     int dest_ttl = 0;
     trace::CoreCounters counters;
-    std::vector<std::uint32_t> responders;
+    std::vector<trace::Address> responders;
     std::vector<double> send_ms;
     std::map<int, std::vector<double>> ttl_send_ms;
     bool serial = false;
@@ -367,7 +367,7 @@ RunResult run(trace::TraceCore& core, SimNet& net, double start_ms = 0,
             const TimePoint at = now;
             if (d.kind == 0) core.on_icmp(d.bytes.data(), d.bytes.size(), at, std::nullopt);
             else if (d.kind == 1) core.on_tcp(d.bytes.data(), d.bytes.size(), at, std::nullopt);
-            else core.on_udp_reply(d.from, d.port, at, std::nullopt);
+            else core.on_udp_reply(trace::Address::v4(d.from), d.port, at, std::nullopt);
         }
         if (hook && hook(core, now_ms - start_ms)) {
             // hook asked to stop the loop (e.g. after cancel)
@@ -422,7 +422,7 @@ void dump(const RunResult& r) {
         std::fprintf(stderr, "  ttl %2d sent %d recv %d late %d dup %d reached %d ann '%s' resp", row.ttl, row.sent,
                      row.received, row.late, row.duplicates, row.reached ? 1 : 0, row.annotation.c_str());
         for (const auto& x : row.responders)
-            std::fprintf(stderr, " [%u.%u x%d %.1f-%.1f %s]", (x.addr >> 8U) & 0xFFU, x.addr & 0xFFU, x.count, x.min_ms,
+            std::fprintf(stderr, " [%u.%u x%d %.1f-%.1f %s]", (x.addr.v4_host() >> 8U) & 0xFFU, x.addr.v4_host() & 0xFFU, x.count, x.min_ms,
                          x.max_ms, trace::reply_kind_name(x.kind));
         std::fputc('\n', stderr);
     }
@@ -453,7 +453,7 @@ void expect_clean_path(const RunResult& r, int dest, int probes) {
     for (const auto& row : r.rows) {
         CHECK_RUN(r, row.sent == probes && row.received == probes && row.loss_pct == 0.0);
         CHECK_RUN(r, row.responders.size() == 1U);
-        CHECK_RUN(r, row.responders[0].addr == (row.ttl == dest ? kTarget : router_addr(row.ttl)));
+        CHECK_RUN(r, row.responders[0].addr == trace::Address::v4(row.ttl == dest ? kTarget : router_addr(row.ttl)));
         CHECK_RUN(r, row.reached == (row.ttl == dest));
         CHECK_RUN(r, row.annotation.empty());
     }
@@ -590,7 +590,7 @@ void unreachable_stops() {
     SimNet multi_net(multi);
     const auto m = trace_once(trace::kProtoUdp, multi_net, core_config(trace::kProtoUdp));
     CHECK(m.reason == trace::StopReason::Destination && m.dest_ttl == 4 &&
-          m.rows[3].responders[0].addr == 0xCB007163U);
+          m.rows[3].responders[0].addr == trace::Address::v4(0xCB007163U));
 }
 
 void silent_target_gap_limit() {
@@ -763,7 +763,7 @@ void matching_robustness() {
     core.on_icmp(code1.data(), code1.size(), now + Ms(5), std::nullopt);
     Bytes echo = icmp_message(kTarget, 0, 0, Bytes(32, 0), 0x4242, static_cast<std::uint16_t>(probe->index + 1000U));
     core.on_icmp(echo.data(), echo.size(), now + Ms(5), std::nullopt);  // wrong protocol
-    core.on_udp_reply(0x0A000001U, 33434, now + Ms(5), std::nullopt);
+    core.on_udp_reply(trace::Address::v4(0x0A000001U), 33434, now + Ms(5), std::nullopt);
     CHECK(core.counters().replies == 0U && core.counters().unmatched == 6U);
     Bytes good = icmp_message(router_addr(1), 11, 0, q);
     core.on_icmp(good.data(), good.size(), now + Ms(5), std::nullopt);
@@ -899,7 +899,7 @@ void replies_above_the_stop() {
         CHECK(core.counters().late == 1U && core.counters().replies == 1U);
         CHECK(!core.reached() && core.dest_ttl() == 0);
         const auto responders = core.take_new_responders();
-        CHECK(std::find(responders.begin(), responders.end(), kTarget) == responders.end());
+        CHECK(std::find(responders.begin(), responders.end(), trace::Address::v4(kTarget)) == responders.end());
         const auto rows = core.take_completed_rows();
         CHECK(rows.size() == 2U && rows[1].annotation == "!H" && !rows[1].reached);
         CHECK(core.finished() && core.stop_reason() == trace::StopReason::Unreachable);

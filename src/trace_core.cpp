@@ -75,7 +75,8 @@ bool valid_config(const CoreConfig& c, std::string* why) {
         return bad("key base out of range");
     if (c.icmp_checksum == 0U || c.icmp_checksum == 0xFFFFU) return bad("bad ICMP checksum");
     if (c.protocol != kProtoIcmp && (c.sport == 0U || c.dport == 0U)) return bad("ports required");
-    if (c.target == 0U || c.source == 0U) return bad("addresses required");
+    const auto unset = [](const Address& a) { return a.empty() || a == Address::v4(0U); };
+    if (unset(c.target) || unset(c.source)) return bad("addresses required");
     return true;
 }
 
@@ -324,7 +325,7 @@ void TraceCore::on_icmp(const std::uint8_t* data, std::size_t size, TimePoint rx
         return;
     }
     Reply reply;
-    reply.from = m.ip.src;
+    reply.from = Address::v4(m.ip.src);
     reply.icmp_type = m.type;
     reply.icmp_code = m.code;
     std::optional<std::size_t> index;
@@ -332,7 +333,7 @@ void TraceCore::on_icmp(const std::uint8_t* data, std::size_t size, TimePoint rx
     if (m.type == kIcmpEchoReply) {
         // Only the target answers our echo requests; a raw ICMP socket also sees
         // every other host's echo replies (other pings, other traces).
-        if (cfg_.protocol != kProtoIcmp || m.code != 0U || m.echo_id != cfg_.ident || m.ip.src != cfg_.target) {
+        if (cfg_.protocol != kProtoIcmp || m.code != 0U || m.echo_id != cfg_.ident || Address::v4(m.ip.src) != cfg_.target) {
             ++counters_.unmatched;
             return;
         }
@@ -340,7 +341,7 @@ void TraceCore::on_icmp(const std::uint8_t* data, std::size_t size, TimePoint rx
         index = find_probe(m.echo_seq);
     } else if ((m.type == kIcmpTimeExceeded && m.code == 0U) || m.type == kIcmpDestUnreachable) {
         const QuotedProbe& q = m.quote;
-        if (!m.has_quote || q.ip.protocol != cfg_.protocol || q.ip.dst != cfg_.target) {
+        if (!m.has_quote || q.ip.protocol != cfg_.protocol || Address::v4(q.ip.dst) != cfg_.target) {
             ++counters_.unmatched;
             return;
         }
@@ -408,11 +409,11 @@ void TraceCore::on_tcp(const std::uint8_t* data, std::size_t size, TimePoint rx,
     TcpSegment s;
     if (!parse_tcp_datagram(data, size, s)) return;
     // The raw TCP socket sees all inbound TCP: only our flow is relevant.
-    if (s.ip.src != cfg_.target || s.sport != cfg_.dport || s.dport != cfg_.sport) return;
+    if (Address::v4(s.ip.src) != cfg_.target || s.sport != cfg_.dport || s.dport != cfg_.sport) return;
     if ((s.flags & kTcpAck) == 0U) return;
     if ((s.flags & kTcpSyn) != 0U && (s.flags & kTcpRst) != 0U) return;  // invalid
     Reply reply;
-    reply.from = s.ip.src;
+    reply.from = Address::v4(s.ip.src);
     if ((s.flags & (kTcpSyn | kTcpAck)) == (kTcpSyn | kTcpAck)) {
         reply.kind = ReplyKind::TcpSynAck;
     } else if ((s.flags & kTcpRst) != 0U) {
@@ -433,7 +434,7 @@ void TraceCore::on_tcp(const std::uint8_t* data, std::size_t size, TimePoint rx,
     resolve(*index, std::move(reply), rx, rx_real);
 }
 
-void TraceCore::on_udp_reply(std::uint32_t from, std::uint16_t from_port, TimePoint rx,
+void TraceCore::on_udp_reply(const Address& from, std::uint16_t from_port, TimePoint rx,
                              std::optional<timespec> rx_real) {
     if (stopped_) return;
     if (cfg_.protocol != kProtoUdp || from != cfg_.target || from_port != cfg_.dport) {
@@ -616,7 +617,7 @@ void TraceCore::lower_bound_to(int limit) {
     }
 }
 
-void TraceCore::note_responder(std::uint32_t addr) {
+void TraceCore::note_responder(const Address& addr) {
     if (std::find(seen_responders_.begin(), seen_responders_.end(), addr) != seen_responders_.end()) return;
     seen_responders_.push_back(addr);
     new_responders_.push_back(addr);
@@ -892,8 +893,8 @@ std::uint64_t TraceCore::next_random() {
     return z ^ (z >> 31U);
 }
 
-std::vector<std::uint32_t> TraceCore::take_new_responders() {
-    std::vector<std::uint32_t> out;
+std::vector<Address> TraceCore::take_new_responders() {
+    std::vector<Address> out;
     out.swap(new_responders_);
     return out;
 }

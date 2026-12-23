@@ -38,14 +38,6 @@ const char* proto_key(TraceConfig::Protocol protocol) {
     return "unknown";
 }
 
-std::string ipv4_text(std::uint32_t host_order) {
-    in_addr addr{};
-    addr.s_addr = htonl(host_order);
-    char text[INET_ADDRSTRLEN] = {};
-    if (inet_ntop(AF_INET, &addr, text, sizeof(text)) == nullptr) return "";
-    return text;
-}
-
 std::string interface_addr_text(const trace::InterfaceInfo& info) {
     char text[INET6_ADDRSTRLEN] = {};
     if (info.afi == trace::kAfiIpv4) {
@@ -99,7 +91,7 @@ TraceHop to_trace_hop(const trace::RowReport& report, bool detect_mtu) {
     for (std::size_t i = 0; i < row.responders.size(); ++i) {
         const trace::Responder& source = row.responders[i];
         TraceResponder responder;
-        responder.addr = ipv4_text(source.addr);
+        responder.addr = source.addr.text();
         if (i < report.info.size()) {
             responder.hostname = report.info[i].hostname;
             responder.asn = report.info[i].asn;
@@ -234,13 +226,13 @@ void traceroute(const std::string& target, const TraceConfig& config) {
     }
 
     const std::string target_ip = resolve_for_scan(target, ScanAddrFamily::IPv4);
-    in_addr parsed{};
-    if (target_ip.empty() || inet_pton(AF_INET, target_ip.c_str(), &parsed) != 1)
+    const trace::Address address = trace::Address::parse(target_ip);
+    if (!address.is_v4())
         throw std::runtime_error("could not resolve traceroute target to an IPv4 address: " + sanitize(target));
 
     trace::TraceRequest request;
     request.protocol = wire_protocol(cfg.protocol);
-    request.target = ntohl(parsed.s_addr);
+    request.target = address;
     request.dport = static_cast<std::uint16_t>(cfg.dst_port);
     request.max_hops = cfg.max_hops;
     request.probes = cfg.queries_per_hop;

@@ -166,8 +166,8 @@ Bytes icmp_error(std::uint8_t type, std::uint8_t code, const Bytes& quoted, cons
 trace::ProbeSpec spec_for(std::uint8_t protocol, std::uint16_t key) {
     trace::ProbeSpec spec;
     spec.protocol = protocol;
-    spec.src = kSource;
-    spec.dst = kTarget;
+    spec.src = trace::Address::v4(kSource);
+    spec.dst = trace::Address::v4(kTarget);
     spec.ttl = 3;
     spec.ip_id = key;
     spec.sport = 40000;
@@ -275,6 +275,53 @@ void probe_headers() {
     bad = spec_for(trace::kProtoIcmp, 1);
     bad.protocol = 47;
     CHECK(!trace::build_probe(bad, out));
+}
+
+void address_values() {
+    using trace::Address;
+    const Address four = Address::v4(kSource);
+    CHECK(four.family() == trace::Family::V4 && four.is_v4() && !four.is_v6() && !four.empty());
+    CHECK(four.size() == 4U && four.v4_host() == kSource);
+    CHECK((four.bytes() == Address::Bytes{{192U, 0U, 2U, 1U}}));
+    CHECK(four.text() == "192.0.2.1" && Address::parse("192.0.2.1") == four);
+
+    const Address::Bytes documentation{{0x20U, 0x01U, 0x0DU, 0xB8U, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1U}};
+    const Address six = Address::v6(documentation);
+    CHECK(six.family() == trace::Family::V6 && six.is_v6() && !six.is_v4() && !six.empty());
+    CHECK(six.size() == 16U && six.v4_host() == 0U && six.bytes() == documentation);
+    CHECK(six.text() == "2001:db8::1" && Address::parse("2001:db8::1") == six);
+    CHECK(Address::parse(six.text()) == six && Address::parse(four.text()) == four);
+
+    for (const char* bad : {"", "192.0.2", "192.0.2.256", "2001:db8::g", "fe80::1%lo", "host.invalid"})
+        CHECK(Address::parse(bad).empty());
+
+    // No address is neither 0.0.0.0 nor ::.
+    const Address none;
+    CHECK(none.empty() && none.family() == trace::Family::None && none.size() == 0U && none.v4_host() == 0U);
+    CHECK(none.text().empty() && none == Address() && none != Address::v4(0U));
+    CHECK(none != Address::v6(Address::Bytes{}) && Address::v4(0U) != Address::v6(Address::Bytes{}));
+
+    // The same bytes in another family are another address.
+    const Address alias = Address::v6(four.bytes());
+    CHECK(alias.bytes() == four.bytes() && alias != four && !(alias == four));
+
+    // Ordering: none < IPv4 < IPv6, then by network-order bytes.
+    CHECK(none < Address::v4(0U) && Address::v4(0xFFFFFFFFU) < Address::v6(Address::Bytes{}));
+    CHECK(four < Address::v4(kRouter) && !(Address::v4(kRouter) < four) && !(four < four));
+    CHECK(four < alias && !(alias < four) && alias < Address::v6(Address::Bytes{{193U}}));
+
+    // The probe builder is IPv4 only.
+    for (const std::uint8_t protocol : {trace::kProtoIcmp, trace::kProtoUdp, trace::kProtoTcp}) {
+        for (const Address& other : {none, six}) {
+            trace::ProbePacket out;
+            auto bad = spec_for(protocol, 1);
+            bad.src = other;
+            CHECK(!trace::build_probe(bad, out) && out.length == 0U);
+            bad = spec_for(protocol, 1);
+            bad.dst = other;
+            CHECK(!trace::build_probe(bad, out) && out.length == 0U);
+        }
+    }
 }
 
 // Every key yields a valid packet whose checksum is the requested value: the
@@ -821,6 +868,7 @@ int main() {
     reader_bounds();
     checksum_basics();
     probe_headers();
+    address_values();
     checksum_compensation_all_keys();
     time_exceeded_quotes();
     unreachable_and_echo();

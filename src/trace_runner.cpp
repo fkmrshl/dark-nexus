@@ -58,16 +58,17 @@ Fd open_socket(int domain, int type, int protocol, const char* what) {
     return fd;
 }
 
-sockaddr_in endpoint(std::uint32_t addr, std::uint16_t port) {
+// `addr` must be IPv4: run_trace rejects every other target up front.
+sockaddr_in endpoint(const Address& addr, std::uint16_t port) {
     sockaddr_in sa{};
     sa.sin_family = AF_INET;
     sa.sin_port = htons(port);
-    sa.sin_addr.s_addr = htonl(addr);
+    sa.sin_addr.s_addr = htonl(addr.v4_host());
     return sa;
 }
 
 // Source address the kernel would use for the target (no packet is sent).
-std::uint32_t route_source(std::uint32_t target, std::uint16_t port) {
+Address route_source(const Address& target, std::uint16_t port) {
     Fd fd = open_socket(AF_INET, SOCK_DGRAM, 0, "cannot open a UDP socket");
     const sockaddr_in dst = endpoint(target, port);
     if (::connect(fd.get(), reinterpret_cast<const sockaddr*>(&dst), sizeof(dst)) != 0)
@@ -76,12 +77,12 @@ std::uint32_t route_source(std::uint32_t target, std::uint16_t port) {
     socklen_t length = sizeof(local);
     if (::getsockname(fd.get(), reinterpret_cast<sockaddr*>(&local), &length) != 0)
         throw_errno("cannot determine the source address", errno);
-    return ntohl(local.sin_addr.s_addr);
+    return Address::v4(ntohl(local.sin_addr.s_addr));
 }
 
 // Binds a socket to source:0 for the whole run; its port is the probe source
 // port, so no other local socket receives (or sends from) the same port.
-Fd reserve_port(int type, std::uint32_t source, std::uint16_t& port) {
+Fd reserve_port(int type, const Address& source, std::uint16_t& port) {
     Fd fd = open_socket(AF_INET, type | SOCK_NONBLOCK, 0, "cannot reserve a source port");
     const sockaddr_in local = endpoint(source, 0);
     if (::bind(fd.get(), reinterpret_cast<const sockaddr*>(&local), sizeof(local)) != 0)
@@ -115,10 +116,10 @@ void set_icmp_filter(int fd, std::uint8_t protocol) {
 
 // Classic BPF over the IPv4 datagram seen by a raw TCP socket: keep only
 // segments from target:remote_port to our local_port.
-void attach_tcp_filter(int fd, std::uint32_t target, std::uint16_t remote_port, std::uint16_t local_port) {
+void attach_tcp_filter(int fd, const Address& target, std::uint16_t remote_port, std::uint16_t local_port) {
     sock_filter code[] = {
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 12),             // source address
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, target, 0, 6),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, target.v4_host(), 0, 6),
         BPF_STMT(BPF_LDX | BPF_B | BPF_MSH, 0),             // X = IPv4 header length
         BPF_STMT(BPF_LD | BPF_H | BPF_IND, 0),              // TCP source port
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, remote_port, 0, 3),
@@ -225,6 +226,9 @@ constexpr std::size_t kBufferSize = 4096;
 }  // namespace
 
 TraceOutcome run_trace(const TraceRequest& request, const RowSink& sink, const std::atomic<bool>& cancelled) {
+    // Temporary: the sockets, filter and probe builder below are IPv4 only.
+    if (!request.target.is_v4()) throw std::runtime_error("only IPv4 targets are supported");
+
     TraceOutcome outcome;
     const TimePoint started = Clock::now();
 
@@ -321,7 +325,7 @@ TraceOutcome run_trace(const TraceRequest& request, const RowSink& sink, const s
             now = Clock::now();
         }
 
-        for (const std::uint32_t addr : core.take_new_responders()) enricher.add(addr, now);
+        for (const Address& addr : core.take_new_responders()) enricher.add(addr, now);
         enricher.pump(now);
         for (auto& row : core.take_completed_rows()) waiting.push_back(std::move(row));
         deliver_ready(now, false);
@@ -369,7 +373,7 @@ TraceOutcome run_trace(const TraceRequest& request, const RowSink& sink, const s
                 } else if (p.fd == tcp_fd.get()) {
                     core.on_tcp(buffer, length, rx, d.stamp);
                 } else {
-                    core.on_udp_reply(ntohl(d.from.sin_addr.s_addr), ntohs(d.from.sin_port), rx, d.stamp);
+                    core.on_udp_reply(Address::v4(ntohl(d.from.sin_addr.s_addr)), ntohs(d.from.sin_port), rx, d.stamp);
                 }
             }
         }

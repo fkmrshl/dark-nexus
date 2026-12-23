@@ -235,7 +235,10 @@ bool datagram_payload(const std::uint8_t* data, std::size_t size, std::uint8_t p
 }  // namespace
 
 bool build_probe(const ProbeSpec& spec, ProbePacket& out) {
+    if (!spec.src.is_v4() || !spec.dst.is_v4()) return false;
     if (spec.ttl == 0U) return false;
+    const std::uint32_t src = spec.src.v4_host();
+    const std::uint32_t dst = spec.dst.v4_host();
     std::size_t total = 0;
     switch (spec.protocol) {
         case kProtoIcmp:
@@ -264,8 +267,8 @@ bool build_probe(const ProbeSpec& spec, ProbePacket& out) {
     w.u8(spec.ttl);
     w.u8(spec.protocol);
     w.be16(0U);
-    w.be32(spec.src);
-    w.be32(spec.dst);
+    w.be32(src);
+    w.be32(dst);
     if (!w.ok()) return false;
     w.be16_at(10U, internet_checksum(bytes, kIpHeaderLength));
 
@@ -290,7 +293,7 @@ bool build_probe(const ProbeSpec& spec, ProbePacket& out) {
             w.be16(spec.udp_checksum);
             write_payload_pattern(w, transport_length - 8U);
             if (!w.ok() || w.size() != total) return false;
-            const std::uint32_t seed = pseudo_header_sum(spec.src, spec.dst, kProtoUdp, transport_length);
+            const std::uint32_t seed = pseudo_header_sum(src, dst, kProtoUdp, transport_length);
             if (!compensate(transport, transport_length, 8U, seed)) return false;
             break;
         }
@@ -309,7 +312,7 @@ bool build_probe(const ProbeSpec& spec, ProbePacket& out) {
                 {2U, 4U, 0x05U, 0xB4U, 1U, 1U, 4U, 2U, 1U, 3U, 3U, 7U}};
             for (const std::uint8_t option : options) w.u8(option);
             if (!w.ok() || w.size() != total) return false;
-            const std::uint32_t seed = pseudo_header_sum(spec.src, spec.dst, kProtoTcp, transport_length);
+            const std::uint32_t seed = pseudo_header_sum(src, dst, kProtoTcp, transport_length);
             w.be16_at(kIpHeaderLength + 16U, internet_checksum(transport, transport_length, seed));
             if (!w.ok()) return false;
             break;
