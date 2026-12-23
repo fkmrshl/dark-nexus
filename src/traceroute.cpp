@@ -216,19 +216,22 @@ void traceroute(const std::string& target, const TraceConfig& config) {
          cfg.protocol != TraceConfig::TCP_SYN))
         throw std::invalid_argument("invalid traceroute configuration");
 
+    // IPv4 when the name has an A record, otherwise IPv6; the CLI passes an
+    // address already resolved in the family the user asked for.
+    const std::string target_ip = resolve_for_scan(target, ScanAddrFamily::Auto);
+    const trace::Address address = trace::Address::parse(target_ip);
+    if (address.empty())
+        throw std::runtime_error("could not resolve traceroute target: " + sanitize(target));
+
     // Every protocol needs raw ICMP reception for intermediate hops. Fail once
     // with a useful error instead of returning an entire table of false timeouts.
     {
-        FdGuard permission_check(socket(AF_INET, SOCK_RAW | SOCK_CLOEXEC, IPPROTO_ICMP));
+        FdGuard permission_check(socket(address.is_v6() ? AF_INET6 : AF_INET, SOCK_RAW | SOCK_CLOEXEC,
+                                        address.is_v6() ? int{IPPROTO_ICMPV6} : int{IPPROTO_ICMP}));
         if (permission_check.get() < 0)
             throw std::runtime_error("traceroute requires raw socket access (CAP_NET_RAW): " +
                                      std::string(std::strerror(errno)));
     }
-
-    const std::string target_ip = resolve_for_scan(target, ScanAddrFamily::IPv4);
-    const trace::Address address = trace::Address::parse(target_ip);
-    if (!address.is_v4())
-        throw std::runtime_error("could not resolve traceroute target to an IPv4 address: " + sanitize(target));
 
     trace::TraceRequest request;
     request.protocol = wire_protocol(cfg.protocol);

@@ -3,6 +3,7 @@
 #include <arpa/inet.h>
 #include <linux/filter.h>
 #include <linux/icmp.h>
+#include <netinet/icmp6.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -58,40 +59,90 @@ Fd open_socket(int domain, int type, int protocol, const char* what) {
     return fd;
 }
 
-// `addr` must be IPv4: run_trace rejects every other target up front.
-sockaddr_in endpoint(const Address& addr, std::uint16_t port) {
-    sockaddr_in sa{};
-    sa.sin_family = AF_INET;
-    sa.sin_port = htons(port);
-    sa.sin_addr.s_addr = htonl(addr.v4_host());
-    return sa;
+// A socket address of either family, sized for its system calls.
+struct Endpoint {
+    sockaddr_storage storage{};
+    socklen_t length = sizeof(sockaddr_storage);
+    const sockaddr* get() const { return reinterpret_cast<const sockaddr*>(&storage); }
+    sockaddr* get() { return reinterpret_cast<sockaddr*>(&storage); }
+};
+
+int socket_domain(const Address& address) { return address.is_v6() ? AF_INET6 : AF_INET; }
+
+// `addr` must not be empty: run_trace rejects such a target up front.
+Endpoint endpoint(const Address& addr, std::uint16_t port) {
+    Endpoint e;
+    if (addr.is_v6()) {
+        sockaddr_in6 sa{};
+        sa.sin6_family = AF_INET6;
+        sa.sin6_port = htons(port);
+        std::memcpy(&sa.sin6_addr, addr.bytes().data(), sizeof(sa.sin6_addr));
+        std::memcpy(&e.storage, &sa, sizeof(sa));
+        e.length = sizeof(sa);
+    } else {
+        sockaddr_in sa{};
+        sa.sin_family = AF_INET;
+        sa.sin_port = htons(port);
+        sa.sin_addr.s_addr = htonl(addr.v4_host());
+        std::memcpy(&e.storage, &sa, sizeof(sa));
+        e.length = sizeof(sa);
+    }
+    return e;
+}
+
+// Address and port the kernel filled in; empty for anything but IPv4 / IPv6.
+Address endpoint_address(const Endpoint& e, std::uint16_t& port) {
+    port = 0;
+    if (e.storage.ss_family == AF_INET6 && e.length >= sizeof(sockaddr_in6)) {
+        sockaddr_in6 sa{};
+        std::memcpy(&sa, &e.storage, sizeof(sa));
+        port = ntohs(sa.sin6_port);
+        Address::Bytes bytes{};
+        std::memcpy(bytes.data(), &sa.sin6_addr, bytes.size());
+        return Address::v6(bytes);
+    }
+    if (e.storage.ss_family == AF_INET && e.length >= sizeof(sockaddr_in)) {
+        sockaddr_in sa{};
+        std::memcpy(&sa, &e.storage, sizeof(sa));
+        port = ntohs(sa.sin_port);
+        return Address::v4(ntohl(sa.sin_addr.s_addr));
+    }
+    return {};
+}
+
+// UDP or TCP socket of the address's family. IPv6 only: an IPv4-mapped target
+// must fail as unroutable instead of silently turning into an IPv4 flow.
+Fd open_port_socket(const Address& address, int type, const char* what) {
+    Fd fd = open_socket(socket_domain(address), type, 0, what);
+    const int on = 1;
+    if (address.is_v6() && ::setsockopt(fd.get(), IPPROTO_IPV6, IPV6_V6ONLY, &on, sizeof(on)) != 0)
+        throw_errno(what, errno);
+    return fd;
 }
 
 // Source address the kernel would use for the target (no packet is sent).
 Address route_source(const Address& target, std::uint16_t port) {
-    Fd fd = open_socket(AF_INET, SOCK_DGRAM, 0, "cannot open a UDP socket");
-    const sockaddr_in dst = endpoint(target, port);
-    if (::connect(fd.get(), reinterpret_cast<const sockaddr*>(&dst), sizeof(dst)) != 0)
+    Fd fd = open_port_socket(target, SOCK_DGRAM, "cannot open a UDP socket");
+    const Endpoint dst = endpoint(target, port);
+    if (::connect(fd.get(), dst.get(), dst.length) != 0)
         throw_errno("no route to the traceroute target", errno);
-    sockaddr_in local{};
-    socklen_t length = sizeof(local);
-    if (::getsockname(fd.get(), reinterpret_cast<sockaddr*>(&local), &length) != 0)
+    Endpoint local;
+    if (::getsockname(fd.get(), local.get(), &local.length) != 0)
         throw_errno("cannot determine the source address", errno);
-    return Address::v4(ntohl(local.sin_addr.s_addr));
+    std::uint16_t ignored = 0;
+    return endpoint_address(local, ignored);
 }
 
 // Binds a socket to source:0 for the whole run; its port is the probe source
 // port, so no other local socket receives (or sends from) the same port.
 Fd reserve_port(int type, const Address& source, std::uint16_t& port) {
-    Fd fd = open_socket(AF_INET, type | SOCK_NONBLOCK, 0, "cannot reserve a source port");
-    const sockaddr_in local = endpoint(source, 0);
-    if (::bind(fd.get(), reinterpret_cast<const sockaddr*>(&local), sizeof(local)) != 0)
-        throw_errno("cannot reserve a source port", errno);
-    sockaddr_in bound{};
-    socklen_t length = sizeof(bound);
-    if (::getsockname(fd.get(), reinterpret_cast<sockaddr*>(&bound), &length) != 0)
+    Fd fd = open_port_socket(source, type | SOCK_NONBLOCK, "cannot reserve a source port");
+    const Endpoint local = endpoint(source, 0);
+    if (::bind(fd.get(), local.get(), local.length) != 0) throw_errno("cannot reserve a source port", errno);
+    Endpoint bound;
+    if (::getsockname(fd.get(), bound.get(), &bound.length) != 0)
         throw_errno("cannot read the reserved source port", errno);
-    port = ntohs(bound.sin_port);
+    (void)endpoint_address(bound, port);
     return fd;
 }
 
@@ -114,6 +165,24 @@ void set_icmp_filter(int fd, std::uint8_t protocol) {
     (void)::setsockopt(fd, SOL_RAW, ICMP_FILTER, &filter, sizeof(filter));
 }
 
+// ICMP6_FILTER takes the set of types to PASS.
+void set_icmp6_filter(int fd, std::uint8_t protocol) {
+    icmp6_filter filter{};
+    ICMP6_FILTER_SETBLOCKALL(&filter);
+    ICMP6_FILTER_SETPASS(kIcmp6DestUnreachable, &filter);
+    ICMP6_FILTER_SETPASS(kIcmp6TimeExceeded, &filter);
+    if (protocol == kProtoIcmp) ICMP6_FILTER_SETPASS(kIcmp6EchoReply, &filter);
+    (void)::setsockopt(fd, IPPROTO_ICMPV6, ICMP6_FILTER, &filter, sizeof(filter));
+}
+
+void attach_filter(int fd, sock_filter* code, std::size_t count) {
+    sock_fprog program{};
+    program.len = static_cast<unsigned short>(count);
+    program.filter = code;
+    // Without the filter the socket still works; user space filters too.
+    (void)::setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, &program, sizeof(program));
+}
+
 // Classic BPF over the IPv4 datagram seen by a raw TCP socket: keep only
 // segments from target:remote_port to our local_port.
 void attach_tcp_filter(int fd, const Address& target, std::uint16_t remote_port, std::uint16_t local_port) {
@@ -128,11 +197,21 @@ void attach_tcp_filter(int fd, const Address& target, std::uint16_t remote_port,
         BPF_STMT(BPF_RET | BPF_K, 0xFFFF),
         BPF_STMT(BPF_RET | BPF_K, 0),
     };
-    sock_fprog program{};
-    program.len = static_cast<unsigned short>(sizeof(code) / sizeof(code[0]));
-    program.filter = code;
-    // Without the filter the socket still works; user space filters too.
-    (void)::setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, &program, sizeof(program));
+    attach_filter(fd, code, sizeof(code) / sizeof(code[0]));
+}
+
+// A raw IPv6 TCP socket sees the segment without the IPv6 header, so only the
+// ports can be filtered here; the core checks the sender.
+void attach_tcp6_filter(int fd, std::uint16_t remote_port, std::uint16_t local_port) {
+    sock_filter code[] = {
+        BPF_STMT(BPF_LD | BPF_H | BPF_ABS, 0),              // TCP source port
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, remote_port, 0, 3),
+        BPF_STMT(BPF_LD | BPF_H | BPF_ABS, 2),              // TCP destination port
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, local_port, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, 0xFFFF),
+        BPF_STMT(BPF_RET | BPF_K, 0),
+    };
+    attach_filter(fd, code, sizeof(code) / sizeof(code[0]));
 }
 
 struct Datagram {
@@ -140,7 +219,8 @@ struct Datagram {
     Status status = Status::Empty;
     std::size_t length = 0;  // may be 0 for Data (an empty UDP reply)
     std::optional<timespec> stamp;
-    sockaddr_in from{};
+    Address from;            // sender
+    std::uint16_t port = 0;  // its UDP port
 };
 
 // allow_truncated: a datagram larger than the buffer still counts (the UDP
@@ -152,8 +232,9 @@ Datagram receive(int fd, std::uint8_t* buffer, std::size_t capacity, bool allow_
     iov.iov_len = capacity;
     alignas(cmsghdr) unsigned char control[CMSG_SPACE(sizeof(timespec)) + 64];
     msghdr msg{};
-    msg.msg_name = &d.from;
-    msg.msg_namelen = sizeof(d.from);
+    Endpoint from;
+    msg.msg_name = &from.storage;
+    msg.msg_namelen = from.length;
     msg.msg_iov = &iov;
     msg.msg_iovlen = 1;
     msg.msg_control = control;
@@ -178,6 +259,8 @@ Datagram receive(int fd, std::uint8_t* buffer, std::size_t capacity, bool allow_
             d.stamp = ts;
         }
     }
+    from.length = msg.msg_namelen;
+    d.from = endpoint_address(from, d.port);
     d.status = Datagram::Status::Data;
     d.length = std::min(static_cast<std::size_t>(n), capacity);  // n is the full size under MSG_TRUNC
     return d;
@@ -226,8 +309,9 @@ constexpr std::size_t kBufferSize = 4096;
 }  // namespace
 
 TraceOutcome run_trace(const TraceRequest& request, const RowSink& sink, const std::atomic<bool>& cancelled) {
-    // Temporary: the sockets, filter and probe builder below are IPv4 only.
-    if (!request.target.is_v4()) throw std::runtime_error("only IPv4 targets are supported");
+    if (request.target.empty()) throw std::runtime_error("traceroute needs a target address");
+    const bool v6 = request.target.is_v6();
+    const int domain = socket_domain(request.target);
 
     TraceOutcome outcome;
     const TimePoint started = Clock::now();
@@ -247,9 +331,11 @@ TraceOutcome run_trace(const TraceRequest& request, const RowSink& sink, const s
     cfg.source = route_source(request.target, request.dport != 0U ? request.dport : 33434U);
 
     // Receive sockets first, so no reply can arrive before we listen.
-    Fd send_fd = open_socket(AF_INET, SOCK_RAW | SOCK_NONBLOCK, IPPROTO_RAW, "cannot open the probe socket");
-    Fd icmp_fd = open_socket(AF_INET, SOCK_RAW | SOCK_NONBLOCK, IPPROTO_ICMP, "cannot open the ICMP socket");
-    set_icmp_filter(icmp_fd.get(), request.protocol);
+    Fd send_fd = open_socket(domain, SOCK_RAW | SOCK_NONBLOCK, IPPROTO_RAW, "cannot open the probe socket");
+    Fd icmp_fd = open_socket(domain, SOCK_RAW | SOCK_NONBLOCK, v6 ? int{IPPROTO_ICMPV6} : int{IPPROTO_ICMP},
+                             "cannot open the ICMP socket");
+    if (v6) set_icmp6_filter(icmp_fd.get(), request.protocol);
+    else set_icmp_filter(icmp_fd.get(), request.protocol);
     enable_timestamps(icmp_fd.get());
     enlarge_receive_buffer(icmp_fd.get());
 
@@ -260,8 +346,9 @@ TraceOutcome run_trace(const TraceRequest& request, const RowSink& sink, const s
         enable_timestamps(port_fd.get());
     } else if (request.protocol == kProtoTcp) {
         port_fd = reserve_port(SOCK_STREAM, cfg.source, cfg.sport);
-        tcp_fd = open_socket(AF_INET, SOCK_RAW | SOCK_NONBLOCK, IPPROTO_TCP, "cannot open the TCP socket");
-        attach_tcp_filter(tcp_fd.get(), request.target, request.dport, cfg.sport);
+        tcp_fd = open_socket(domain, SOCK_RAW | SOCK_NONBLOCK, IPPROTO_TCP, "cannot open the TCP socket");
+        if (v6) attach_tcp6_filter(tcp_fd.get(), request.dport, cfg.sport);
+        else attach_tcp_filter(tcp_fd.get(), request.target, request.dport, cfg.sport);
         enable_timestamps(tcp_fd.get());
         enlarge_receive_buffer(tcp_fd.get());
     }
@@ -276,13 +363,14 @@ TraceOutcome run_trace(const TraceRequest& request, const RowSink& sink, const s
     cfg.key_base = static_cast<std::uint16_t>(draw(1U, static_cast<std::uint32_t>(0xFFFEU - kMaxProbeRecords)));
     cfg.tcp_base = draw(0U, 0xFFFFFFFFU);
     cfg.icmp_checksum = static_cast<std::uint16_t>(draw(1U, 0xFFFEU));
+    cfg.flow_label = draw(1U, kMaxFlowLabel);
     cfg.seed = (static_cast<std::uint64_t>(draw(0U, 0xFFFFFFFFU)) << 32U) | draw(0U, 0xFFFFFFFFU);
 
     TraceCore core(cfg);
     Enricher enricher(request.enrich);
     outcome.enrich_error = enricher.init_error();
 
-    const sockaddr_in destination = endpoint(request.target, 0);
+    const Endpoint destination = endpoint(request.target, 0);
     std::deque<HopRow> waiting;  // final rows waiting for their enrichment
     std::vector<pollfd> fds;
     std::uint8_t buffer[kBufferSize];
@@ -311,7 +399,7 @@ TraceOutcome run_trace(const TraceRequest& request, const RowSink& sink, const s
             ssize_t sent = 0;
             do {
                 sent = ::sendto(send_fd.get(), probe->packet.bytes.data(), probe->packet.length, 0,
-                                reinterpret_cast<const sockaddr*>(&destination), sizeof(destination));
+                                destination.get(), destination.length);
             } while (sent < 0 && errno == EINTR);
             if (sent == static_cast<ssize_t>(probe->packet.length)) {
                 core.on_sent(probe->index, tx, have_real ? std::optional<timespec>(tx_real) : std::nullopt);
@@ -369,11 +457,13 @@ TraceOutcome run_trace(const TraceRequest& request, const RowSink& sink, const s
                 const TimePoint rx = Clock::now();
                 const std::size_t length = d.length;  // 0 only on the UDP socket: still a reply
                 if (p.fd == icmp_fd.get()) {
-                    core.on_icmp(buffer, length, rx, d.stamp);
+                    if (v6) core.on_icmp6(buffer, length, d.from, rx, d.stamp);
+                    else core.on_icmp(buffer, length, rx, d.stamp);
                 } else if (p.fd == tcp_fd.get()) {
-                    core.on_tcp(buffer, length, rx, d.stamp);
+                    if (v6) core.on_tcp6(buffer, length, d.from, rx, d.stamp);
+                    else core.on_tcp(buffer, length, rx, d.stamp);
                 } else {
-                    core.on_udp_reply(Address::v4(ntohl(d.from.sin_addr.s_addr)), ntohs(d.from.sin_port), rx, d.stamp);
+                    core.on_udp_reply(d.from, d.port, rx, d.stamp);
                 }
             }
         }

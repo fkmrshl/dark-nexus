@@ -17,7 +17,7 @@ namespace trace {
 
 struct TraceRequest {
     std::uint8_t protocol = kProtoIcmp;
-    Address target;  // IPv4 only for now
+    Address target;  // IPv4 or IPv6, without a zone
     std::uint16_t dport = 33434;
     int max_hops = 40;
     int probes = 3;
@@ -56,7 +56,7 @@ struct TraceOutcome {
 using RowSink = std::function<void(const RowReport&)>;
 
 // Throws std::runtime_error when the sockets cannot be set up (no raw socket
-// permission, no route) or the target is not IPv4. Errors during the run end it with StopReason::Error.
+// permission, no route) or without a target. Errors during the run end it with StopReason::Error.
 TraceOutcome run_trace(const TraceRequest& request, const RowSink& sink, const std::atomic<bool>& cancelled);
 
 }  // namespace trace

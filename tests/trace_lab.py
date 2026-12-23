@@ -5,6 +5,8 @@ network namespaces, without root and without touching the host network.
     h (192.0.2.1) - r1 - r2 - r3 - t (203.0.113.10)        RFC 5737 only
                       \\- r2b -/                            (ECMP scenarios)
 
+The v6-* scenarios add 2001:db8::/32 (RFC 3849) addresses to the same links.
+
 The script re-executes itself inside `unshare -U -n -m -p --keep-caps` (a new
 user, network, mount and PID namespace, mapped to the caller's own uid; every
 process of a scenario dies with it), so CAP_NET_RAW and
@@ -30,6 +32,9 @@ SKIP = 77
 TARGET = "203.0.113.10"
 HOST = "192.0.2.1"
 R1, R2, R3 = "192.0.2.2", "192.0.2.6", "192.0.2.10"
+TARGET6 = "2001:db8:ffff::10"
+V6_R1, V6_R2, V6_R3 = "2001:db8:0:1::2", "2001:db8:0:2::2", "2001:db8:0:3::2"
+V6_R2B = "2001:db8:0:5::2"
 FAST = ["--no-rdns", "--no-asn", "--timeout", "1000"]
 
 
@@ -122,6 +127,50 @@ def build_topology(ecmp=False, delay_ms=2):
         sh("tc", "-n", "r1", "qdisc", "add", "dev", "c0", "root", "netem", "delay", "40ms")
 
 
+def build_topology6(ecmp=False, delay_ms=2):
+    """build_topology() plus IPv6 on every link: 2001:db8:0:N::1 - ::2."""
+    build_topology(ecmp=ecmp, delay_ms=delay_ms)
+    routers = ("r1", "r2", "r3") + (("r2b",) if ecmp else ())
+    for ns in (None, "t") + routers:
+        for key in ("all", "default"):
+            # The host may disable IPv6 for new namespaces.
+            sh("sysctl", "-qw", "net.ipv6.conf.%s.disable_ipv6=0" % key, netns=ns)
+        if ns in routers:
+            sh("sysctl", "-qw", "net.ipv6.conf.all.forwarding=1", netns=ns)
+
+    def ip6(ns, *args):
+        sh("ip", "-6", *(["-n", ns] if ns else []), *args)
+
+    links = [(1, None, "h0", "r1", "a0"), (2, "r1", "b0", "r2", "a0"), (3, "r2", "b0", "r3", "a0"),
+             (4, "r3", "b0", "t", "a0")]
+    if ecmp:
+        links += [(5, "r1", "c0", "r2b", "a0"), (6, "r2b", "b0", "r3", "c0")]
+    for net, a_ns, a_if, b_ns, b_if in links:
+        ip6(a_ns, "addr", "add", "2001:db8:0:%d::1/64" % net, "dev", a_if, "nodad")
+        ip6(b_ns, "addr", "add", "2001:db8:0:%d::2/64" % net, "dev", b_if, "nodad")
+    ip6("t", "addr", "add", TARGET6 + "/128", "dev", "lo", "nodad")
+    ip6(None, "route", "add", "default", "via", V6_R1)
+    ip6("t", "route", "add", "default", "via", "2001:db8:0:4::1")
+    ip6("r2", "route", "add", "2001:db8:ffff::/48", "via", V6_R3)
+    ip6("r3", "route", "add", "2001:db8:ffff::/48", "via", "2001:db8:0:4::2")
+    ip6("r2", "route", "add", "2001:db8:0:1::/64", "via", "2001:db8:0:2::1")
+    ip6("r3", "route", "add", "2001:db8:0:1::/64", "via", "2001:db8:0:3::1")
+    if ecmp:
+        ip6("r2b", "route", "add", "2001:db8:ffff::/48", "via", "2001:db8:0:6::2")
+        ip6("r2b", "route", "add", "2001:db8:0:1::/64", "via", "2001:db8:0:5::1")
+        ip6("r1", "route", "add", "2001:db8:ffff::/48", "nexthop", "via", V6_R2, "nexthop", "via", V6_R2B)
+    else:
+        ip6("r1", "route", "add", "2001:db8:ffff::/48", "via", V6_R2)
+    # Until duplicate address detection confirms its link-local address, a router
+    # sends no neighbor solicitations and holds forwarded packets for seconds.
+    deadline = time.monotonic() + 10.0
+    while any(sh("ip", "-6", *(["-n", ns] if ns else []), "addr", "show", "tentative").stdout.strip()
+              for ns in (None, "t") + routers):
+        if time.monotonic() > deadline:
+            raise LabError("IPv6 addresses stay tentative")
+        time.sleep(0.1)
+
+
 def install_resolver(text):
     """Points the system resolver at `text`, in this mount namespace only."""
     target = os.path.realpath("/etc/resolv.conf")
@@ -168,10 +217,10 @@ class Lab:
         self.workdir = workdir
         self.count = 0
 
-    def trace(self, *args, timeout=60, expect_code=0):
+    def trace(self, *args, timeout=60, expect_code=0, target=TARGET):
         self.count += 1
         out = os.path.join(self.workdir, "run%d.json" % self.count)
-        cmd = [self.binary, "--no-color", "--traceroute", TARGET] + list(args) + ["--output", out]
+        cmd = [self.binary, "--no-color", "--traceroute", target] + list(args) + ["--output", out]
         start = time.monotonic()
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         elapsed = time.monotonic() - start
@@ -613,6 +662,178 @@ def sc_path_loss(lab):
     expect("Analysis: " in run.stdout and "! hop 3:" in run.stdout, run, "warning line on the terminal")
 
 
+# ---- IPv6
+
+def trace6(lab, *args):
+    run = lab.trace(*FAST, *args, target=TARGET6)
+    expect(run.info.get("address") == TARGET6, run, "IPv6 target in the report")
+    return run
+
+
+def expect_clean6(run):
+    expect_clean(run, addrs=(V6_R1, V6_R2, V6_R3, TARGET6))
+
+
+def sc_v6_base(lab, protocol):
+    """Three runs back to back: also covers the ICMPv6 rate limits."""
+    build_topology6()
+    for _ in range(3):
+        run = trace6(lab, "--max-hops", "10", *proto_args(protocol))
+        expect_clean6(run)
+        kind = {"icmp": "echo-reply", "udp": "port-unreachable", "tcp": "tcp-rst"}[protocol]
+        expect(run.hops[-1]["responders"][0].get("reply") == kind, run, "reply kind " + kind)
+        first = run.hops[0]["responders"][0]
+        expect((first.get("icmp_type"), first.get("icmp_code")) == (3, 0), run, "ICMPv6 time exceeded")
+        expect_verdict(run, "clean", "Destination reached at hop 4")
+
+
+def sc_v6_reject(lab):
+    build_topology6()
+    nft("r2", "forward", "ip6 daddr %s reject with icmpv6 type admin-prohibited" % TARGET6)
+    for protocol in ("icmp", "udp", "tcp"):
+        run = trace6(lab, "--max-hops", "12", *proto_args(protocol))
+        expect(run.info.get("stop_reason") == "unreachable", run, protocol + ": expected unreachable")
+        expect(len(run.hops) == 3 and run.hops[2].get("annotation") == "!X", run, protocol + ": !X at hop 3")
+        expect(run.hops[2].get("addr") == V6_R2 and run.hops[2].get("reached") is False, run, "reject from r2")
+        expect_verdict(run, "filtered", "administratively prohibited (!X)")
+
+
+def sc_v6_firewall_port_unreachable(lab):
+    """nft's default reject: ICMPv6 code 4, a filter in ICMP and TCP mode."""
+    build_topology6()
+    nft("r2", "forward", "ip6 daddr %s reject" % TARGET6)
+    for protocol in ("icmp", "tcp"):
+        run = trace6(lab, "--max-hops", "12", *proto_args(protocol))
+        expect(run.info.get("stop_reason") == "unreachable", run, protocol + ": expected unreachable")
+        expect(run.hops[-1].get("annotation") == "!4" and run.hops[-1].get("reached") is False, run,
+               protocol + ": !4 at the filter")
+        expect_verdict(run, "filtered", "port unreachable (!4)")
+
+
+def sc_v6_no_route(lab):
+    build_topology6()
+    sh("ip", "-6", "-n", "r3", "route", "del", "2001:db8:ffff::/48")
+    for protocol in ("icmp", "udp"):
+        run = trace6(lab, "--max-hops", "12", *proto_args(protocol))
+        expect(run.info.get("stop_reason") == "unreachable", run, "expected unreachable")
+        expect(len(run.hops) == 3 and run.hops[2].get("annotation") == "!N", run, "!N at hop 3")
+        expect_verdict(run, "unreachable", "(!N)")
+    # An IPv4-mapped target is an error, not a silent IPv4 trace.
+    proc = subprocess.run([lab.binary, "--no-color", "--traceroute", "::ffff:" + TARGET, *FAST],
+                          capture_output=True, text=True, timeout=30)
+    if proc.returncode == 0 or "no route to the traceroute target" not in proc.stdout + proc.stderr:
+        raise Failure("IPv4-mapped target: exit %d: %s" % (proc.returncode, (proc.stdout + proc.stderr)[-400:]))
+
+
+def sc_v6_silent_target(lab):
+    build_topology6()
+    nft("t", "input", "ip6 daddr %s drop" % TARGET6)
+    run = trace6(lab, "--protocol", "udp")
+    expect(run.info.get("stop_reason") == "gap_limit" and len(run.hops) == 8, run, "3 routers + 5 silent rows")
+    expect(all(h.get("received") == 0 and h.get("sent") == 3 for h in run.hops[3:]), run,
+           "silent rows get all probes")
+    expect_verdict(run, "filtered", "Probes pass hop 3, then nothing answers for 5 hops")
+
+
+def sc_v6_ecmp(lab, policy):
+    """Policy 0 hashes addresses and the flow label, 1 the 5-tuple."""
+    build_topology6(ecmp=True)
+    sh("sysctl", "-qw", "net.ipv6.fib_multipath_hash_policy=%d" % policy, netns="r1")
+    paths = set()
+    for protocol in ("udp", "tcp", "icmp") * 3:
+        run = trace6(lab, "--max-hops", "10", "--probe-interval", "200", *proto_args(protocol))
+        expect(run.info.get("stop_reason") == "destination" and len(run.hops) == 4, run, "reaches the target")
+        hop2 = run.hops[1]
+        expect(len(hop2.get("responders", [])) == 1, run, "one flow, one path at the balancer")
+        expect(hop2.get("addr") in (V6_R2, V6_R2B), run, "hop 2 is r2 or r2b")
+        via_b = hop2.get("addr") == V6_R2B
+        paths.add(via_b)
+        for hop in run.hops[1:]:
+            slow = [rtt >= 40.0 for r in hop.get("responders", []) for rtt in r.get("rtts_ms", [])]
+            expect(slow and all(s == via_b for s in slow), run, "hop %d RTTs match the path" % hop["ttl"])
+    # Nine runs with random flows: all on one side has probability 1/256.
+    if len(paths) != 2:
+        print("note v6-ecmp policy %d: every run took the same path" % policy)
+
+
+def sc_v6_open_ports(lab):
+    """UDP data replies (serial mode) and a SYN-ACK."""
+    build_topology6(delay_ms=30)
+    server = subprocess.Popen(
+        ["ip", "netns", "exec", "t", sys.executable, "-I", "-c",
+         "import socket\n"
+         "l=socket.socket(socket.AF_INET6)\n"
+         "l.bind(('%s',8080))\n"
+         "l.listen(64)\n"
+         "s=socket.socket(socket.AF_INET6,socket.SOCK_DGRAM)\n"
+         "s.bind(('%s',33434))\n"
+         "while True:\n"
+         "    d,a=s.recvfrom(2048)\n"
+         "    s.sendto(b'pong',a)\n" % (TARGET6, TARGET6)],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(0.3)
+        for args, kind in ((("--protocol", "udp"), "udp-reply"),
+                           (("--protocol", "tcp", "--destination-port", "8080"), "tcp-syn-ack")):
+            run = trace6(lab, "--max-hops", "10", *args)
+            expect(run.info.get("stop_reason") == "destination" and len(run.hops) == 4, run, "reached at 4")
+            expect(run.hops[3]["responders"][0].get("reply") == kind, run, kind)
+            expect(all(h.get("loss_pct") == 0 and h.get("sent") == 3 for h in run.hops), run, "exact, no loss")
+    finally:
+        server.kill()
+        server.wait()
+
+
+def sc_v6_rfc5837(lab):
+    """The kernel's own extension over ICMPv6: length in 64-bit words."""
+    mask = "/proc/sys/net/ipv6/icmp/errors_extension_mask"
+    if not os.path.exists(mask):
+        raise ScenarioSkip("kernel without %s" % mask)
+    build_topology6()
+    sh("ip", "-n", "r2", "link", "set", "a0", "mtu", "1400")
+    for n in ("r1", "r2"):
+        sh("sysctl", "-qw", "net.ipv6.icmp.errors_extension_mask=1", netns=n)
+    for protocol in ("icmp", "udp", "tcp"):
+        run = trace6(lab, "--max-hops", "10", *proto_args(protocol))
+        expect_clean6(run)
+        for hop, ns, mtu in ((run.hops[0], "r1", 1500), (run.hops[1], "r2", 1400)):
+            link = json.loads(sh("ip", "-n", ns, "-j", "addr", "show", "a0").stdout)[0]
+            own = [a["local"] for a in link["addr_info"] if a["family"] == "inet6"]
+            got = hop["responders"][0].get("interfaces") or [{}]
+            expect(len(got) == 1 and got[0].get("role") == "incoming" and got[0].get("name") == "a0" and
+                   got[0].get("ifindex") == link["ifindex"] and got[0].get("mtu") == mtu and
+                   got[0].get("addr") in own, run, "hop %d interfaces %r" % (hop["ttl"], got))
+        expect(not run.hops[2]["responders"][0].get("interfaces"), run, "r3 sends no interface object")
+
+
+def sc_v6_both_families(lab):
+    """IPv4 and IPv6 traces at once never take each other's replies."""
+    build_topology6()
+    procs = []
+    try:
+        for i, (target, protocol) in enumerate(((TARGET6, "icmp"), (TARGET, "icmp"), (TARGET6, "udp"))):
+            out = os.path.join(lab.workdir, "both%d.json" % i)
+            cmd = [lab.binary, "--no-color", "--traceroute", target, *FAST, "--max-hops", "10",
+                   *proto_args(protocol), "--output", out]
+            procs.append((target, out, subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                                        text=True)))
+        for target, out, proc in procs:
+            stdout, _ = proc.communicate(timeout=60)
+            if proc.returncode != 0:
+                raise Failure("run to %s exit %d: %s" % (target, proc.returncode, stdout[-800:]))
+            with open(out, encoding="utf-8") as fh:
+                run = Run([], subprocess.CompletedProcess([], 0, "", ""), 0.0, json.load(fh))
+            expect(run.info.get("stop_reason") == "destination" and len(run.hops) == 4, run, "reached " + target)
+            own = (V6_R1, V6_R2, V6_R3, TARGET6) if target == TARGET6 else (R1, R2, R3, TARGET)
+            for hop, addr in zip(run.hops, own):
+                expect(hop.get("addr") in (addr, ""), run, "no foreign replies")
+    finally:
+        for _, _, proc in procs:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+
 SCENARIOS = {
     "base-icmp": lambda lab: sc_base(lab, "icmp"),
     "base-udp": lambda lab: sc_base(lab, "udp"),
@@ -644,6 +865,18 @@ SCENARIOS = {
     "rfc5837-icmp": lambda lab: sc_rfc5837(lab, "icmp"),
     "rate-limited-router": sc_rate_limited_router,
     "path-loss": sc_path_loss,
+    "v6-base-icmp": lambda lab: sc_v6_base(lab, "icmp"),
+    "v6-base-udp": lambda lab: sc_v6_base(lab, "udp"),
+    "v6-base-tcp": lambda lab: sc_v6_base(lab, "tcp"),
+    "v6-reject": sc_v6_reject,
+    "v6-firewall-port-unreachable": sc_v6_firewall_port_unreachable,
+    "v6-no-route": sc_v6_no_route,
+    "v6-silent-target": sc_v6_silent_target,
+    "v6-ecmp-flow-label": lambda lab: sc_v6_ecmp(lab, 0),
+    "v6-ecmp-ports": lambda lab: sc_v6_ecmp(lab, 1),
+    "v6-open-ports": sc_v6_open_ports,
+    "v6-rfc5837": sc_v6_rfc5837,
+    "v6-both-families": sc_v6_both_families,
 }
 
 

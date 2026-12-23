@@ -232,7 +232,7 @@ void run_module(const cli::Options& options) {
     // spurious "cannot resolve target" error.
     if (interrupted != 0) return;
     if (ip.empty()) throw std::runtime_error("cannot resolve target in the requested address family: " + target);
-    if (module != "portscan" && module != "ip-intel" && !InputGuard::is_valid_ipv4(ip))
+    if (module != "portscan" && module != "ip-intel" && module != "traceroute" && !InputGuard::is_valid_ipv4(ip))
         throw std::runtime_error(module + " currently requires an IPv4 target");
 
     if (module == "portscan") {
