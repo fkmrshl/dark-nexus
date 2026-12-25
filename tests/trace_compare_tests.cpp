@@ -107,6 +107,19 @@ void filter_map() {
     unprobed.hops[2].sent = 0;
     m = build_filter_map({unprobed});
     CHECK(m.runs[0].outcome == "not_reached" && m.runs[0].hops.size() == 2U);
+
+    // UDP gave up on the silent-hop limit (hops 3-4) before hop 6, which ICMP
+    // reached through silent hops 3-5: no proof of a filter (load balancing).
+    m = build_filter_map({run({A, B, "", "", "", D, "", ""}), run({A, B, "", ""}, "udp", 33434)});
+    CHECK(m.runs[1].outcome == "silent" && m.runs[1].ttl == 2);
+    CHECK(m.findings.size() == 2U && !contains(m.findings[1], "a filter there drops it"));
+    CHECK(contains(m.findings[1], "UDP 33434: nothing answers after hop 2 (192.0.2.6); it stopped after hop 4 on the silent-hop limit") &&
+          contains(m.findings[1], "others get answers up to hop 6") && contains(m.findings[1], "--gap-limit"));
+    // Any other stop keeps the plain wording.
+    TraceRun capped = run({A, B, "", ""}, "udp", 33434);
+    capped.info.stop_reason = "max_hops";
+    m = build_filter_map({run({A, B, "", "", "", D, "", ""}), capped});
+    CHECK(m.findings.size() == 2U && contains(m.findings[1], "a filter there drops it"));
 }
 
 const TraceChange* find(const TraceDiff& d, const std::string& kind) {

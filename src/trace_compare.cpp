@@ -70,6 +70,8 @@ std::string trace_run_label(const std::string& protocol, int port) {
 TraceFilterMap build_filter_map(const std::vector<TraceRun>& runs) {
     TraceFilterMap map;
     int farthest = 0;  // hop that answered any run
+    // Last hop each run probed and whether it gave up on silent hops.
+    std::vector<std::pair<int, bool>> probed;
     for (const TraceRun& run : runs) {
         TraceFilterRun out;
         out.protocol = run.info.protocol;
@@ -106,6 +108,7 @@ TraceFilterMap build_filter_map(const std::vector<TraceRun>& runs) {
                 if (end == stop && !end->addr.empty() && h.addr == end->addr) out.ttl = std::min(out.ttl, h.ttl);
             farthest = std::max(farthest, out.ttl);
         }
+        probed.emplace_back(rows.empty() ? 0 : rows.back().ttl, run.info.stop_reason == "gap_limit");
         map.runs.push_back(std::move(out));
     }
 
@@ -118,7 +121,8 @@ TraceFilterMap build_filter_map(const std::vector<TraceRun>& runs) {
         (run.outcome == "reached" ? passing : blocked).push_back(label);
         if (run.outcome == "reached") target_ttl = target_ttl == 0 ? run.ttl : std::min(target_ttl, run.ttl);
     }
-    for (const TraceFilterRun& run : map.runs) {
+    for (std::size_t r = 0; r < map.runs.size(); ++r) {
+        const TraceFilterRun& run = map.runs[r];
         const std::string label = trace_run_label(run.protocol, run.port);
         const std::string where = "hop " + std::to_string(run.ttl) + " (" + ip_text(run.addr) + ")";
         if (run.outcome == "rejected") {
@@ -130,6 +134,11 @@ TraceFilterMap build_filter_map(const std::vector<TraceRun>& runs) {
         } else if (run.outcome == "silent") {
             std::string text = label + ": nothing answers after " + where;
             if (target_ttl > 0 && run.ttl == target_ttl - 1) text += ": the target, or a filter right before it, drops it.";
+            // Gave up on silent hops before the hop others reach: under load
+            // balancing that run may simply have taken a quieter path.
+            else if (farthest > run.ttl && probed[r].second && probed[r].first < farthest)
+                text += "; it stopped after hop " + std::to_string(probed[r].first) + " on the silent-hop limit, while others get answers up to hop " +
+                        std::to_string(farthest) + ": a filter, or silent routers on another path. A larger --gap-limit tells them apart.";
             else if (farthest > run.ttl) text += ", while others get answers up to hop " + std::to_string(farthest) + ": a filter there drops it.";
             else text += ".";
             map.findings.push_back(std::move(text));

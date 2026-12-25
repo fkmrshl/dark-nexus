@@ -21,6 +21,9 @@ std::vector<std::string> trace_paths_lines(const TracePaths& paths);
 // Filter map: a table (one row per hop, one column per protocol), the summary
 // and the findings. Safe for a terminal.
 std::vector<std::string> trace_filter_lines(const TraceFilterMap& map);
+// Findings as shown to people: two or more rate-limited hops become one
+// whole-trace line (the report keeps one finding per hop).
+std::vector<TraceFinding> trace_display_findings(const std::vector<TraceFinding>& findings);
 
 // Continuous mode: how long it ran and which hops changed; empty without it.
 std::vector<std::string> trace_monitor_lines(const TraceMonitorReport& monitor);

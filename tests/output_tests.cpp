@@ -418,6 +418,10 @@ bool test_trace_reports() {
         check(lines.size() == 3U && lines[0] == "Paths: 2 routes seen with 11 flows (incomplete)" &&
                   lines[1] == "  hop 2  192.0.2.6   6/11 flows  -> 192.0.2.10" &&
                   lines[2] == "         192.0.2.18  5/11 flows  target  xy  AS64496", "paths table");
+        p.routes = 0;
+        check(trace_paths_lines(p).front() == "Paths: several routers at 1 hop with 11 flows; silent hops leave whole routes uncounted (incomplete)",
+              "no zero route count when silent hops hide whole routes");
+        p.routes = 2;
         const auto back = json(p).get<TracePaths>();
         check(json(back) == json(p) && back.hops[1].nodes[1].mpls.size() == 2U, "paths round trip");
         p.hops = {{1, 6, 0, false, {}}, {2, 6, 0, false, {}}}; p.routes = 0;
@@ -573,6 +577,25 @@ bool test_trace_reports() {
         std::ostringstream none_out;
         check(OutputWriter::write_stream(none, none_out, "txt") &&
                   none_out.str().find("Analysis") == std::string::npos, "no analysis block when empty");
+
+        // Several rate-limited hops: one line where the first was, the JSON keeps all.
+        ScanResult limited = result;
+        limited.trace_info->analysis.findings = {{3, "rate_limited", "info", "hop 3 leaves 67%."},
+                                                 {4, "rtt_jump", "info", "RTT grows."},
+                                                 {5, "rate_limited", "info", "hop 5 leaves 33%."},
+                                                 {7, "rate_limited", "info", "hop 7 leaves 67%."}};
+        const auto shown = trace_display_findings(limited.trace_info->analysis.findings);
+        check(shown.size() == 2U && shown[0].ttl == 0 && shown[0].kind == "rate_limited" && shown[1].kind == "rtt_jump" &&
+                  shown[0].text.rfind("Hops 3, 5 and 7 leave more probes unanswered than later hops", 0) == 0,
+              "rate-limited hops merged for display");
+        std::ostringstream limited_out;
+        check(OutputWriter::write_stream(limited, limited_out, "txt") &&
+                  limited_out.str().find("  Hops 3, 5 and 7 leave") != std::string::npos &&
+                  limited_out.str().find("hop 5 leaves 33%") == std::string::npos, "text report shows the merged line");
+        check(json(limited)["trace_info"]["analysis"]["findings"].size() == 4U, "JSON keeps one finding per hop");
+        const std::vector<TraceFinding> single = {{3, "rate_limited", "info", "hop 3 leaves 67%."}};
+        check(trace_display_findings(single).size() == 1U && trace_display_findings(single)[0].ttl == 3,
+              "one rate-limited hop keeps its own line");
     }
 
     ScanResult unreachable = result;

@@ -508,7 +508,7 @@ void store_run(const TraceRun& run, std::optional<TraceFilterMap> filter, std::o
 void print_analysis(const TraceAnalysis& analysis) {
     if (analysis.verdict.empty()) return;
     std::cout << "\n  Analysis: " << sanitize(analysis.summary) << '\n';
-    for (const auto& finding : analysis.findings) {
+    for (const auto& finding : trace_display_findings(analysis.findings)) {
         std::cout << (finding.severity == "warning" ? "    ! " : "    - ");
         if (finding.ttl > 0) std::cout << "hop " << finding.ttl << ": ";
         std::cout << sanitize(finding.text) << '\n';
@@ -601,6 +601,9 @@ void traceroute(const std::string& target, const TraceConfig& config) {
             throw std::runtime_error("traceroute requires raw socket access (CAP_NET_RAW): " +
                                      std::string(std::strerror(errno)));
     }
+
+    // No route (e.g. --ipv6 without an IPv6 uplink): fail before the table.
+    trace::check_route(address, cfg.protocol == TraceConfig::ICMP ? std::uint16_t{33434} : static_cast<std::uint16_t>(cfg.dst_port));
 
     if (cfg.filter_map) {
         trace_filter_map(target, target_ip, address, cfg);

@@ -445,6 +445,8 @@ constexpr std::size_t kBufferSize = 65536;  // the largest datagram: answers to 
 
 }  // namespace
 
+void check_route(const Address& target, std::uint16_t port) { static_cast<void>(route_source(target, port)); }
+
 TraceOutcome run_trace(const TraceRequest& request, const RowSink& sink, const std::atomic<bool>& cancelled,
                        const MonitorSink& monitor_sink) {
     if (request.target.empty()) throw std::runtime_error("traceroute needs a target address");

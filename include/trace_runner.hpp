@@ -83,6 +83,10 @@ struct TraceOutcome {
 using RowSink = std::function<void(const RowReport&)>;
 using MonitorSink = std::function<void(const MonitorReport&)>;
 
+// Throws std::runtime_error when the kernel has no route to the target (no
+// packet is sent), so callers can fail before printing anything.
+void check_route(const Address& target, std::uint16_t port);
+
 // Throws std::runtime_error when the sockets cannot be set up (no raw socket
 // permission, no route) or without a target. Errors during the run end it with StopReason::Error.
 // The monitor sink gets the state of the continuous mode about twice a second.

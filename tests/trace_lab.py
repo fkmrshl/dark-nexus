@@ -1026,6 +1026,19 @@ def sc_v6_base(lab, protocol):
         expect_path_mtu(run, "ok", 1500)
 
 
+def sc_no_route_v6(lab):
+    """No IPv6 route (like --ipv6 without an IPv6 uplink): one error, no table."""
+    build_topology()
+    for extra in ([], ["--filtermap"]):
+        cmd = [lab.binary, "--no-color", "--traceroute", TARGET6, *FAST, "--max-hops", "5", *extra]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        what = "%s: exit %d, stdout %r, stderr %r" % (" ".join(extra) or "trace", proc.returncode,
+                                                         proc.stdout[-300:], proc.stderr[-300:])
+        expect(proc.returncode == 1 and "no route to the traceroute target" in proc.stderr, what, "route error")
+        expect("HOP" not in proc.stdout and "Traceroute" not in proc.stdout and "Filter map" not in proc.stdout,
+               what, "nothing printed before the error")
+
+
 def sc_v6_reject(lab):
     build_topology6()
     nft("r2", "forward", "ip6 daddr %s reject with icmpv6 type admin-prohibited" % TARGET6)
@@ -1226,6 +1239,7 @@ SCENARIOS = {
     "rdns": sc_rdns,
     "rdns-slow": sc_rdns_slow,
     "max-hops": sc_max_hops,
+    "no-route-v6": sc_no_route_v6,
     "rfc5837-udp": lambda lab: sc_rfc5837(lab, "udp"),
     "rfc5837-icmp": lambda lab: sc_rfc5837(lab, "icmp"),
     "rate-limited-router": sc_rate_limited_router,

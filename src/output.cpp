@@ -44,6 +44,29 @@ std::string trace_path_mtu_text(const TraceReport& info) {
     return text;
 }
 
+std::vector<TraceFinding> trace_display_findings(const std::vector<TraceFinding>& findings) {
+    std::vector<int> hops;
+    for (const auto& f : findings)
+        if (f.kind == "rate_limited" && f.ttl > 0) hops.push_back(f.ttl);
+    if (hops.size() < 2U) return findings;
+    std::string list;
+    for (std::size_t i = 0; i < hops.size(); ++i)
+        list += (i == 0U ? "" : i + 1U == hops.size() ? " and " : ", ") + std::to_string(hops[i]);
+    std::vector<TraceFinding> out;
+    bool merged = false;
+    for (const auto& f : findings) {
+        if (f.kind != "rate_limited" || f.ttl <= 0) {
+            out.push_back(f);
+        } else if (!merged) {
+            merged = true;
+            out.push_back(TraceFinding{0, "rate_limited", "info",
+                                       "Hops " + list + " leave more probes unanswered than later hops: these routers limit or "
+                                       "deprioritize their own ICMP replies; the excess is not packet loss."});
+        }
+    }
+    return out;
+}
+
 std::vector<std::string> trace_paths_lines(const TracePaths& p) {
     if (p.status.empty() || p.status == "skipped") return {};
     if (p.status == "failed") return {"Paths: search failed: " + sanitize_display(p.error)};
@@ -52,7 +75,13 @@ std::vector<std::string> trace_paths_lines(const TracePaths& p) {
     std::vector<std::string> lines;
     std::string first;
     const bool several = std::any_of(p.hops.begin(), p.hops.end(), [](const TracePathHop& h) { return h.nodes.size() > 1U; });
-    if (several) first = "Paths: " + std::to_string(p.routes) + " routes seen with " + std::to_string(p.flows) + " flows";
+    if (several && p.routes > 0) first = "Paths: " + std::to_string(p.routes) + " routes seen with " + std::to_string(p.flows) + " flows";
+    else if (several) {
+        // A route is only counted when its flow got an answer at every hop.
+        const auto split = std::count_if(p.hops.begin(), p.hops.end(), [](const TracePathHop& h) { return h.nodes.size() > 1U; });
+        first = "Paths: several routers at " + std::to_string(split) + (split == 1 ? " hop" : " hops") + " with " + std::to_string(p.flows) +
+                " flows; silent hops leave whole routes uncounted";
+    }
     else first = "Paths: one route for all " + std::to_string(p.flows) + " flows, no load balancing seen";
     if (p.status != "complete") first += " (incomplete)";
     lines.push_back(std::move(first));
@@ -453,7 +482,7 @@ void write_trace_text(const ScanResult& r, std::ostream& out) {
     if (r.trace_info && !r.trace_info->analysis.verdict.empty()) {
         const TraceAnalysis& analysis = r.trace_info->analysis;
         out << "Analysis (" << sanitize_display(analysis.verdict) << "): " << sanitize_display(analysis.summary) << '\n';
-        for (const auto& finding : analysis.findings) {
+        for (const auto& finding : trace_display_findings(analysis.findings)) {
             // "  hop 3 [warning]: text", "  hop 2: text"; whole-trace findings: "  text".
             std::string label = finding.ttl > 0 ? "hop " + std::to_string(finding.ttl) : std::string();
             if (finding.severity == "warning") label += label.empty() ? "[warning]" : " [warning]";
