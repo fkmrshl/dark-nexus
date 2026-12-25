@@ -35,6 +35,9 @@ struct TraceRequest {
     bool find_paths = false;  // then look for parallel paths with more flows
     bool continuous = false;  // then keep probing every hop once per probe_interval
     std::uint64_t cycles = 0;  // of the continuous mode; 0: until cancelled
+    // No CAP_NET_RAW: ICMP through a ping socket, UDP through the port socket,
+    // router errors from their error queues (trace_unpriv.hpp). ICMP and UDP only.
+    bool unprivileged = false;
     EnrichOptions enrich;
 };
 
@@ -76,16 +79,24 @@ struct TraceOutcome {
     PathMtuResult path_mtu;  // its limits are also in the rows of their routers
     PathsResult paths;
     std::string paths_error;  // why the search could not start
+    std::uint64_t unprivileged_unmatched = 0;  // errors whose quote named no probe of ours
     std::vector<std::vector<ResponderInfo>> path_info;  // per hop and node of `paths`
     std::optional<MonitorReport> monitor;  // continuous mode, when any hop answered the trace
 };
 
 using RowSink = std::function<void(const RowReport&)>;
-using MonitorSink = std::function<void(const MonitorReport&)>;
+// What the continuous mode's viewer asks for after a refresh.
+enum class MonitorAction : std::uint8_t { Continue, Stop, Reset };
+using MonitorSink = std::function<MonitorAction(const MonitorReport&)>;
 
 // Throws std::runtime_error when the kernel has no route to the target (no
 // packet is sent), so callers can fail before printing anything.
 void check_route(const Address& target, std::uint16_t port);
+
+// Whether this process may open a raw socket / an ICMP ping socket of the
+// target's family (no packet is sent).
+bool raw_sockets_allowed(const Address& target);
+bool ping_sockets_allowed(const Address& target);
 
 // Throws std::runtime_error when the sockets cannot be set up (no raw socket
 // permission, no route) or without a target. Errors during the run end it with StopReason::Error.

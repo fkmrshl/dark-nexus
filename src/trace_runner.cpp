@@ -1,14 +1,17 @@
 #include "../include/trace_runner.hpp"
+#include "../include/trace_unpriv.hpp"
 
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <net/if.h>  // before linux/icmp.h, which brings in linux/if.h
 #include <linux/filter.h>
+#include <linux/errqueue.h>
 #include <linux/icmp.h>
 #include <netinet/icmp6.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -296,6 +299,196 @@ std::string send_error_text(int err) {
     }
 }
 
+// Unprivileged sockets: router errors come on the error queue, with receive
+// times; the Don't Fragment rule follows the probes (path MTU needs it).
+void enable_error_queue(int fd, bool v6, bool dont_fragment) {
+    const int on = 1;
+    if (v6) {
+        if (::setsockopt(fd, IPPROTO_IPV6, IPV6_RECVERR, &on, sizeof(on)) != 0) throw_errno("cannot enable the error queue", errno);
+        const int mode = dont_fragment ? IPV6_PMTUDISC_PROBE : IPV6_PMTUDISC_DONT;
+        (void)::setsockopt(fd, IPPROTO_IPV6, IPV6_MTU_DISCOVER, &mode, sizeof(mode));
+        const int dont = dont_fragment ? 1 : 0;
+        (void)::setsockopt(fd, IPPROTO_IPV6, IPV6_DONTFRAG, &dont, sizeof(dont));
+    } else {
+        if (::setsockopt(fd, IPPROTO_IP, IP_RECVERR, &on, sizeof(on)) != 0) throw_errno("cannot enable the error queue", errno);
+        const int mode = dont_fragment ? IP_PMTUDISC_PROBE : IP_PMTUDISC_DONT;
+        (void)::setsockopt(fd, IPPROTO_IP, IP_MTU_DISCOVER, &mode, sizeof(mode));
+    }
+    enable_timestamps(fd);
+    enlarge_receive_buffer(fd);
+}
+
+// An ICMP ping socket bound to the source and to `ident`, which the kernel
+// puts in every echo request; another identifier is drawn while one is taken.
+template <typename Draw>
+Fd open_ping_socket(const Address& source, std::uint16_t& ident, Draw draw) {
+    const bool v6 = source.is_v6();
+    Fd fd(::socket(socket_domain(source), SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, v6 ? int{IPPROTO_ICMPV6} : int{IPPROTO_ICMP}));
+    if (fd.get() < 0) {
+        const int err = errno;
+        if (err == EACCES || err == EPERM)
+            throw_errno("ICMP without CAP_NET_RAW needs ping sockets (net.ipv4.ping_group_range must include your group); "
+                        "--protocol udp needs neither",
+                        err);
+        throw_errno("cannot open the ICMP ping socket", err);
+    }
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        const Endpoint local = endpoint(source, ident);
+        if (::bind(fd.get(), local.get(), local.length) == 0) return fd;
+        if (errno != EADDRINUSE) throw_errno("cannot bind the ICMP ping socket", errno);
+        ident = static_cast<std::uint16_t>(draw(1U, 0xFFFEU));
+    }
+    throw_errno("cannot bind the ICMP ping socket", EADDRINUSE);
+}
+
+// One probe through an unprivileged socket: only the part after the headers
+// the kernel writes, with the probe's TTL / hop limit.
+int send_unprivileged(int fd, const Endpoint& to, bool v6, std::uint8_t ttl, const std::uint8_t* data, std::size_t size) {
+    iovec iov{};
+    iov.iov_base = const_cast<std::uint8_t*>(data);
+    iov.iov_len = size;
+    alignas(cmsghdr) unsigned char control[CMSG_SPACE(sizeof(int))] = {};
+    msghdr msg{};
+    msg.msg_name = const_cast<sockaddr*>(to.get());
+    msg.msg_namelen = to.length;
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control;
+    msg.msg_controllen = sizeof(control);
+    cmsghdr* c = CMSG_FIRSTHDR(&msg);
+    c->cmsg_level = v6 ? IPPROTO_IPV6 : IPPROTO_IP;
+    c->cmsg_type = v6 ? IPV6_HOPLIMIT : IP_TTL;
+    c->cmsg_len = CMSG_LEN(sizeof(int));
+    const int hops = ttl;
+    std::memcpy(CMSG_DATA(c), &hops, sizeof(hops));
+    // An ICMP error that is not read yet stays pending on the socket and
+    // fails the next send once (and is cleared by that): the error queue keeps
+    // the report itself, so send again; a real failure fails every time.
+    clear_socket_error(fd);
+    int err = 0;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        ssize_t sent = 0;
+        do {
+            sent = ::sendmsg(fd, &msg, 0);
+        } while (sent < 0 && errno == EINTR);
+        if (sent == static_cast<ssize_t>(size)) return 0;
+        err = sent < 0 ? errno : EIO;
+        if (err == EAGAIN || err == EWOULDBLOCK || err == ENOBUFS) break;
+    }
+    return err;
+}
+
+// Unprivileged UDP: every probe has a socket (and so a source port) of its
+// own. Most routers quote only the UDP header, which the error queue does not
+// hand out, so the socket is the only thing that names the probe.
+struct ProbeSocket {
+    Fd fd;
+    std::vector<std::uint8_t> bytes;  // the probe as the phase built it
+    TimePoint sent{};
+};
+
+// 0 and the socket, or the error.
+int open_probe_socket(const Address& source, bool dont_fragment, Fd& out) {
+    Fd fd(::socket(socket_domain(source), SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
+    if (fd.get() < 0) return errno;
+    const int on = 1;
+    if (source.is_v6() && ::setsockopt(fd.get(), IPPROTO_IPV6, IPV6_V6ONLY, &on, sizeof(on)) != 0) return errno;
+    const Endpoint local = endpoint(source, 0);
+    if (::bind(fd.get(), local.get(), local.length) != 0) return errno;
+    try {
+        enable_error_queue(fd.get(), source.is_v6(), dont_fragment);
+    } catch (const std::runtime_error&) {
+        return EINVAL;
+    }
+    out = std::move(fd);
+    return 0;
+}
+
+// One message from a socket's error queue.
+struct QueuedError {
+    Datagram::Status status = Datagram::Status::Empty;
+    bool icmp = false;          // reported by an ICMP / ICMPv6 message (not a local error)
+    std::uint8_t type = 0;
+    std::uint8_t code = 0;
+    std::uint32_t info = 0;     // MTU of "fragmentation needed" / Packet Too Big
+    Address offender;           // the sender of that message
+    Address original;           // the destination of the datagram it reports
+    std::uint16_t original_port = 0;
+    std::size_t length = 0;     // quoted bytes in the buffer
+    std::optional<timespec> stamp;
+};
+
+QueuedError receive_error(int fd, std::uint8_t* buffer, std::size_t capacity) {
+    QueuedError e;
+    iovec iov{};
+    iov.iov_base = buffer;
+    iov.iov_len = capacity;
+    alignas(cmsghdr) unsigned char control[CMSG_SPACE(sizeof(sock_extended_err) + sizeof(sockaddr_in6)) +
+                                           CMSG_SPACE(sizeof(timespec)) + 64];
+    sockaddr_storage original{};  // the probe's destination
+    msghdr msg{};
+    msg.msg_name = &original;
+    msg.msg_namelen = sizeof(original);
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control;
+    msg.msg_controllen = sizeof(control);
+    ssize_t n = 0;
+    do {
+        n = ::recvmsg(fd, &msg, MSG_ERRQUEUE | MSG_DONTWAIT);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) {
+        e.status = (errno == EAGAIN || errno == EWOULDBLOCK) ? Datagram::Status::Empty : Datagram::Status::Skip;
+        return e;
+    }
+    // A cut control buffer may have lost the offender: not worth guessing.
+    if ((msg.msg_flags & MSG_CTRUNC) != 0) {
+        e.status = Datagram::Status::Skip;
+        return e;
+    }
+    e.status = Datagram::Status::Data;
+    e.length = std::min(static_cast<std::size_t>(n), capacity);
+    Endpoint destination;
+    destination.length = std::min(msg.msg_namelen, static_cast<socklen_t>(sizeof(destination.storage)));
+    std::memcpy(&destination.storage, &original, destination.length);
+    e.original = endpoint_address(destination, e.original_port);  // only the start of the quote matters
+    for (cmsghdr* c = CMSG_FIRSTHDR(&msg); c != nullptr; c = CMSG_NXTHDR(&msg, c)) {
+        if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_TIMESTAMPNS && c->cmsg_len >= CMSG_LEN(sizeof(timespec))) {
+            timespec ts{};
+            std::memcpy(&ts, CMSG_DATA(c), sizeof(ts));
+            e.stamp = ts;
+            continue;
+        }
+        const bool v4_err = c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_RECVERR;
+        const bool v6_err = c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_RECVERR;
+        if ((!v4_err && !v6_err) || c->cmsg_len < CMSG_LEN(sizeof(sock_extended_err))) continue;
+        sock_extended_err ee{};
+        std::memcpy(&ee, CMSG_DATA(c), sizeof(ee));
+        e.icmp = ee.ee_origin == SO_EE_ORIGIN_ICMP || ee.ee_origin == SO_EE_ORIGIN_ICMP6;
+        e.type = ee.ee_type;
+        e.code = ee.ee_code;
+        e.info = ee.ee_info;
+        // SO_EE_OFFENDER: the address right after the structure.
+        const std::size_t room = c->cmsg_len - CMSG_LEN(sizeof(sock_extended_err));
+        Endpoint offender;
+        offender.length = static_cast<socklen_t>(std::min(room, sizeof(offender.storage)));
+        std::memcpy(&offender.storage, CMSG_DATA(c) + sizeof(sock_extended_err), offender.length);
+        std::uint16_t ignored = 0;
+        e.offender = endpoint_address(offender, ignored);
+    }
+    return e;
+}
+
+// Does an error on a UDP probe socket report this probe? Its destination port,
+// and the payload as far as the router quoted it (most quote none), must match.
+bool quotes_probe(const QueuedError& e, const std::uint8_t* quoted, const std::vector<std::uint8_t>& probe) {
+    ProbeView view;
+    if (!view_probe(probe.data(), probe.size(), view) || e.original_port != view.dport) return false;
+    const std::size_t payload = probe.size() - view.payload;
+    const std::size_t compared = std::min(e.length, payload);
+    return std::equal(quoted, quoted + compared, probe.begin() + static_cast<std::ptrdiff_t>(view.payload));
+}
+
 RowReport decorate(const HopRow& row, const Enricher& enricher) {
     RowReport report;
     report.row = row;
@@ -440,6 +633,14 @@ MonitorReport monitor_report(const TraceMonitor& monitor, const Enricher& enrich
 }
 
 constexpr Millis kMonitorRefresh{500};
+// Unprivileged UDP: probe sockets open at once, within the descriptor limit
+// (64 left for the rest). The oldest gives up its late answers beyond it.
+std::size_t probe_socket_cap() {
+    rlimit limit{};
+    if (::getrlimit(RLIMIT_NOFILE, &limit) != 0 || limit.rlim_cur == RLIM_INFINITY) return 1024;
+    const rlim_t usable = limit.rlim_cur > 128U ? limit.rlim_cur - 64U : 64U;
+    return static_cast<std::size_t>(std::min<rlim_t>(usable, 4096U));
+}
 constexpr std::size_t kDrainLimit = 256;
 constexpr std::size_t kBufferSize = 65536;  // the largest datagram: answers to full-size probes
 
@@ -447,9 +648,24 @@ constexpr std::size_t kBufferSize = 65536;  // the largest datagram: answers to 
 
 void check_route(const Address& target, std::uint16_t port) { static_cast<void>(route_source(target, port)); }
 
+// Only a refusal means no permission; another error (no descriptors left, no
+// IPv6) is reported by the run itself.
+bool raw_sockets_allowed(const Address& target) {
+    const Fd fd(::socket(socket_domain(target), SOCK_RAW | SOCK_CLOEXEC, IPPROTO_RAW));
+    return fd.get() >= 0 || (errno != EPERM && errno != EACCES);
+}
+
+bool ping_sockets_allowed(const Address& target) {
+    const Fd fd(::socket(socket_domain(target), SOCK_DGRAM | SOCK_CLOEXEC, target.is_v6() ? int{IPPROTO_ICMPV6} : int{IPPROTO_ICMP}));
+    return fd.get() >= 0 || (errno != EPERM && errno != EACCES);
+}
+
 TraceOutcome run_trace(const TraceRequest& request, const RowSink& sink, const std::atomic<bool>& cancelled,
                        const MonitorSink& monitor_sink) {
     if (request.target.empty()) throw std::runtime_error("traceroute needs a target address");
+    const bool unprivileged = request.unprivileged;
+    if (unprivileged && request.protocol == kProtoTcp)
+        throw std::runtime_error("TCP traceroute needs raw sockets (CAP_NET_RAW); without them use --protocol icmp or udp");
     const bool v6 = request.target.is_v6();
     const int domain = socket_domain(request.target);
 
@@ -468,21 +684,29 @@ TraceOutcome run_trace(const TraceRequest& request, const RowSink& sink, const s
     cfg.timeout = request.timeout;
     cfg.gap_limit = request.gap_limit;
     cfg.dont_fragment = request.dont_fragment;
+    cfg.real_quotes = !unprivileged;
     cfg.source = route_source(request.target, request.dport != 0U ? request.dport : 33434U);
 
     // Receive sockets first, so no reply can arrive before we listen.
-    Fd send_fd = open_socket(domain, SOCK_RAW | SOCK_NONBLOCK, IPPROTO_RAW, "cannot open the probe socket");
-    Fd icmp_fd = open_socket(domain, SOCK_RAW | SOCK_NONBLOCK, v6 ? int{IPPROTO_ICMPV6} : int{IPPROTO_ICMP},
-                             "cannot open the ICMP socket");
-    if (v6) set_icmp6_filter(icmp_fd.get(), request.protocol);
-    else set_icmp_filter(icmp_fd.get(), request.protocol);
-    enable_timestamps(icmp_fd.get());
-    enlarge_receive_buffer(icmp_fd.get());
-    if (request.path_mtu) ignore_cached_path_mtu(send_fd.get(), v6);
+    // Unprivileged: the ping socket needs the echo identifier, drawn below.
+    Fd send_fd;
+    Fd icmp_fd;
+    if (!unprivileged) {
+        send_fd = open_socket(domain, SOCK_RAW | SOCK_NONBLOCK, IPPROTO_RAW, "cannot open the probe socket");
+        icmp_fd = open_socket(domain, SOCK_RAW | SOCK_NONBLOCK, v6 ? int{IPPROTO_ICMPV6} : int{IPPROTO_ICMP},
+                              "cannot open the ICMP socket");
+        if (v6) set_icmp6_filter(icmp_fd.get(), request.protocol);
+        else set_icmp_filter(icmp_fd.get(), request.protocol);
+        enable_timestamps(icmp_fd.get());
+        enlarge_receive_buffer(icmp_fd.get());
+        if (request.path_mtu) ignore_cached_path_mtu(send_fd.get(), v6);
+    }
 
     Fd port_fd;
     Fd tcp_fd;
     if (request.protocol == kProtoUdp) {
+        // Unprivileged, the probes have sockets of their own; this one only
+        // gives the run its flow's source port.
         port_fd = reserve_port(SOCK_DGRAM, cfg.source, cfg.sport);
         enable_timestamps(port_fd.get());
     } else if (request.protocol == kProtoTcp) {
@@ -507,6 +731,15 @@ TraceOutcome run_trace(const TraceRequest& request, const RowSink& sink, const s
     cfg.icmp_checksum = static_cast<std::uint16_t>(draw(1U, 0xFFFEU));
     cfg.flow_label = draw(1U, kMaxFlowLabel);
     cfg.seed = (static_cast<std::uint64_t>(draw(0U, 0xFFFFFFFFU)) << 32U) | draw(0U, 0xFFFFFFFFU);
+    if (unprivileged && request.protocol == kProtoIcmp) {
+        icmp_fd = open_ping_socket(cfg.source, cfg.ident, draw);
+        enable_error_queue(icmp_fd.get(), v6, request.dont_fragment);
+    }
+    const std::size_t max_probe_sockets = probe_socket_cap();
+    SentProbes sent_probes;  // unprivileged ICMP: what the error queue quotes
+    std::deque<ProbeSocket> probe_sockets;  // unprivileged UDP, oldest first
+    // Kept for late answers as long as the core still counts them.
+    const Millis probe_socket_life = request.timeout + Millis(1000);
 
     TraceCore core(cfg);
     Enricher enricher(request.enrich);
@@ -540,6 +773,9 @@ TraceOutcome run_trace(const TraceRequest& request, const RowSink& sink, const s
         if (udp_answered) config.start += config.wait;
         config.udp_data = udp_answered;
         if (config.last_ttl == 0) return;  // nothing answered the trace
+        // Probe sockets change the source port with every probe: no flows to vary.
+        if (unprivileged && request.protocol == kProtoUdp)
+            throw std::runtime_error("the path search with UDP needs raw sockets (CAP_NET_RAW); --protocol icmp works without");
         std::vector<FlowPort> ports;
         if (request.protocol != kProtoIcmp) {
             while (ports.size() + 1U < PathFinder::kMaxFlows) {
@@ -555,6 +791,31 @@ TraceOutcome run_trace(const TraceRequest& request, const RowSink& sink, const s
 
     // 0 when the whole datagram was sent, otherwise the error.
     auto transmit = [&](const std::uint8_t* data, std::size_t size) {
+        if (unprivileged) {
+            ProbeView view;
+            if (!view_probe(data, size, view) || view.dst != request.target) return EINVAL;
+            const int fd = view.protocol == kProtoIcmp ? icmp_fd.get() : -1;
+            if (view.protocol == kProtoUdp) {
+                ProbeSocket probe;
+                int err = open_probe_socket(cfg.source, request.dont_fragment, probe.fd);
+                if ((err == EMFILE || err == ENFILE) && !probe_sockets.empty()) {
+                    probe_sockets.pop_front();  // its late answers are given up
+                    err = open_probe_socket(cfg.source, request.dont_fragment, probe.fd);
+                }
+                if (err != 0) return err;
+                err = send_unprivileged(probe.fd.get(), endpoint(request.target, view.dport), v6, view.ttl, data + view.payload,
+                                        size - view.payload);
+                if (err != 0) return err;
+                probe.bytes.assign(data, data + size);
+                probe.sent = Clock::now();
+                probe_sockets.push_back(std::move(probe));
+                while (probe_sockets.size() > max_probe_sockets) probe_sockets.pop_front();
+                return 0;
+            }
+            if (fd < 0) return EINVAL;
+            (void)sent_probes.record(data, size);
+            return send_unprivileged(fd, endpoint(request.target, 0), v6, view.ttl, data + view.payload, size - view.payload);
+        }
         ssize_t sent = 0;
         do {
             sent = ::sendto(send_fd.get(), data, size, 0, destination.get(), destination.length);
@@ -563,6 +824,47 @@ TraceOutcome run_trace(const TraceRequest& request, const RowSink& sink, const s
         return sent < 0 ? errno : EIO;
     };
     auto transient = [](int err) { return err == EAGAIN || err == EWOULDBLOCK || err == ENOBUFS; };
+
+    // An ICMP message as a raw socket reads it (IPv4: the whole datagram;
+    // IPv6: the message, `from` its sender). Answers to the later phases go to them.
+    auto handle_icmp = [&](const std::uint8_t* data, std::size_t length, const Address& from, TimePoint rx,
+                           const std::optional<timespec>& stamp) {
+        IcmpMessage message;
+        // Without either phase the core parses alone.
+        const bool parsed = (path_mtu || finder || monitor) && (v6 ? parse_icmp6_message(data, length, from, message)
+                                                                   : parse_icmp_datagram(data, length, message));
+        if (parsed && path_mtu && path_mtu->on_icmp(message, rx)) return;
+        if (parsed && finder && finder->on_icmp(message, rx)) return;
+        if (parsed && monitor && monitor->on_icmp(message, rx)) return;
+        if (v6) core.on_icmp6(data, length, from, rx, stamp);
+        else core.on_icmp(data, length, rx, stamp);
+    };
+    std::vector<std::uint8_t> rebuilt;
+    // Unprivileged: the router errors a socket's error queue holds. `probe`:
+    // the probe of a UDP probe socket; the ping socket's are found by their quote.
+    auto drain_error_queue = [&](int fd, const std::vector<std::uint8_t>* probe) {
+        for (std::size_t n = 0; n < kDrainLimit; ++n) {
+            const QueuedError e = receive_error(fd, buffer.data(), buffer.size());
+            if (e.status == Datagram::Status::Empty) break;
+            if (e.status == Datagram::Status::Skip || !e.icmp || e.offender.family() != request.target.family()) continue;
+            // An error for some other datagram of this socket or port: not a probe's.
+            if (e.original != request.target || (probe != nullptr && !quotes_probe(e, buffer.data(), *probe))) {
+                ++outcome.unprivileged_unmatched;
+                continue;
+            }
+            const TimePoint rx = Clock::now();
+            const auto* original =
+                probe != nullptr ? probe : sent_probes.find(request.target.family(), kProtoIcmp, 0, buffer.data(), e.length);
+            const bool ok = original != nullptr &&
+                            (v6 ? rebuild_icmp6_error(e.type, e.code, e.info, *original, rebuilt)
+                                : rebuild_icmp_error(e.offender, cfg.source, e.type, e.code, e.info, *original, rebuilt));
+            if (!ok) {
+                ++outcome.unprivileged_unmatched;
+                continue;
+            }
+            handle_icmp(rebuilt.data(), rebuilt.size(), e.offender, rx, e.stamp);
+        }
+    };
 
     auto deliver_ready = [&](TimePoint now, bool force) {
         while (!waiting.empty() && (force || enrichment_ready(waiting.front(), enricher, now))) {
@@ -580,6 +882,7 @@ TraceOutcome run_trace(const TraceRequest& request, const RowSink& sink, const s
             break;
         }
         core.on_timer(now);
+        while (!probe_sockets.empty() && now - probe_sockets.front().sent > probe_socket_life) probe_sockets.pop_front();
 
         while (auto probe = core.next_probe(now)) {
             timespec tx_real{};
@@ -662,7 +965,9 @@ TraceOutcome run_trace(const TraceRequest& request, const RowSink& sink, const s
                     path_addresses.push_back(addr);
                 }
                 if (monitor_sink && now >= next_refresh) {
-                    monitor_sink(monitor_report(*monitor, enricher, monitor_started, now));
+                    const MonitorAction action = monitor_sink(monitor_report(*monitor, enricher, monitor_started, now));
+                    if (action == MonitorAction::Stop) monitor->stop();
+                    if (action == MonitorAction::Reset) monitor->reset_stats();
                     next_refresh = now + kMonitorRefresh;
                 }
             }
@@ -684,9 +989,11 @@ TraceOutcome run_trace(const TraceRequest& request, const RowSink& sink, const s
         }
 
         fds.clear();
-        fds.push_back(pollfd{icmp_fd.get(), POLLIN, 0});
+        if (icmp_fd.get() >= 0) fds.push_back(pollfd{icmp_fd.get(), POLLIN, 0});
         if (tcp_fd.get() >= 0) fds.push_back(pollfd{tcp_fd.get(), POLLIN, 0});
-        if (port_fd.get() >= 0 && request.protocol == kProtoUdp) fds.push_back(pollfd{port_fd.get(), POLLIN, 0});
+        if (port_fd.get() >= 0 && request.protocol == kProtoUdp && !unprivileged) fds.push_back(pollfd{port_fd.get(), POLLIN, 0});
+        const std::size_t probe_fds = fds.size();  // unprivileged UDP probe sockets from here
+        for (const ProbeSocket& probe : probe_sockets) fds.push_back(pollfd{probe.fd.get(), POLLIN, 0});
         const std::size_t trace_fds = fds.size();
         if (finder && !finder->finished() && request.protocol == kProtoUdp)
             for (const FlowPort& flow : flow_ports) fds.push_back(pollfd{flow.fd.get(), POLLIN, 0});
@@ -702,11 +1009,14 @@ TraceOutcome run_trace(const TraceRequest& request, const RowSink& sink, const s
 
         for (std::size_t i = 0; i < own; ++i) {
             const pollfd& p = fds[i];
+            const bool probe_socket = i >= probe_fds && i < trace_fds;
+            if (unprivileged && (p.revents & POLLERR) != 0 && (probe_socket || p.fd == icmp_fd.get()))
+                drain_error_queue(p.fd, probe_socket ? &probe_sockets[i - probe_fds].bytes : nullptr);
             if ((p.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) clear_socket_error(p.fd);
             if ((p.revents & POLLIN) == 0) continue;
             for (std::size_t n = 0; n < kDrainLimit; ++n) {
                 const bool flow_socket = i >= trace_fds;
-                const bool udp_socket = flow_socket || (p.fd == port_fd.get() && request.protocol == kProtoUdp);
+                const bool udp_socket = flow_socket || probe_socket || (p.fd == port_fd.get() && request.protocol == kProtoUdp);
                 const Datagram d = receive(p.fd, buffer.data(), buffer.size(), udp_socket);
                 if (d.status == Datagram::Status::Empty) break;
                 if (d.status == Datagram::Status::Skip) continue;
@@ -715,15 +1025,13 @@ TraceOutcome run_trace(const TraceRequest& request, const RowSink& sink, const s
                 const std::uint8_t* data = buffer.data();
                 // Answers to the path MTU probes are not the trace's.
                 if (p.fd == icmp_fd.get()) {
-                    IcmpMessage message;
-                    // Without either phase the core parses alone.
-                    const bool parsed = (path_mtu || finder || monitor) && (v6 ? parse_icmp6_message(data, length, d.from, message)
-                                                                               : parse_icmp_datagram(data, length, message));
-                    if (parsed && path_mtu && path_mtu->on_icmp(message, rx)) continue;
-                    if (parsed && finder && finder->on_icmp(message, rx)) continue;
-                    if (parsed && monitor && monitor->on_icmp(message, rx)) continue;
-                    if (v6) core.on_icmp6(data, length, d.from, rx, d.stamp);
-                    else core.on_icmp(data, length, rx, d.stamp);
+                    // A ping socket reads an IPv4 Echo Reply without its IP header.
+                    if (unprivileged && !v6) {
+                        if (!rebuild_echo_reply(d.from, cfg.source, data, length, rebuilt)) continue;
+                        handle_icmp(rebuilt.data(), rebuilt.size(), d.from, rx, d.stamp);
+                    } else {
+                        handle_icmp(data, length, d.from, rx, d.stamp);
+                    }
                 } else if (p.fd == tcp_fd.get()) {
                     TcpSegment segment;
                     const bool parsed = (path_mtu || finder || monitor) && (v6 ? parse_tcp6_segment(data, length, d.from, segment)

@@ -27,6 +27,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 
 SKIP = 77
@@ -69,10 +70,16 @@ def sh(*args, check=True, timeout=20, netns=None, **kw):
 
 # ---------------------------------------------------------------- topology
 
+def allow_ping():
+    sh("sysctl", "-qw", "net.ipv4.ping_group_range=%d %d" % (os.getgid(), os.getgid()))
+
+
 def build_topology(ecmp=False, delay_ms=2):
     """Fresh namespaces r1, r2, r3, t (and r2b) with veth links and routes."""
     names = ["r1", "r2", "r3", "t"] + (["r2b"] if ecmp else [])
     sh("ip", "link", "set", "lo", "up")
+    # Ping sockets for the unprivileged mode: our group is the only one mapped here.
+    allow_ping()
     for key in ("all", "default"):
         sh("sysctl", "-qw", "net.ipv4.conf.%s.rp_filter=0" % key)
     for n in names:
@@ -218,13 +225,13 @@ class Lab:
         self.workdir = workdir
         self.count = 0
 
-    def trace(self, *args, timeout=60, expect_code=0, target=TARGET, files=None):
+    def trace(self, *args, timeout=60, expect_code=0, target=TARGET, files=None, wrap=()):
         self.count += 1
         out = os.path.join(self.workdir, "run%d.json" % self.count)
         cmd = [self.binary, "--no-color", "--traceroute", target] + list(args) + ["--output", out]
         start = time.monotonic()
         limit = ["prlimit", "--nofile=%d" % files] if files else []
-        proc = subprocess.run(limit + cmd, capture_output=True, text=True, timeout=timeout)
+        proc = subprocess.run(list(wrap) + limit + cmd, capture_output=True, text=True, timeout=timeout)
         elapsed = time.monotonic() - start
         report = None
         if os.path.exists(out):
@@ -271,8 +278,13 @@ def expect_path_mtu(run, status, mtu):
     expect(p.get("status") == status and p.get("mtu") == mtu, run, "path MTU %s, expected %s %d" % (p, status, mtu))
 
 
-def expect_clean(run, protocol_rows=4, addrs=(R1, R2, R3, TARGET)):
+def expect_clean(run, protocol_rows=4, addrs=(R1, R2, R3, TARGET), quotes_intact=True):
     expect(run.info.get("stop_reason") == "destination", run, "expected destination")
+    if quotes_intact:
+        changed = [(h["ttl"], r.get("quote_changes")) for h in run.hops for r in h.get("responders", [])
+                   if r.get("quote_changes") or r.get("quoted_ttl", -1) > 1]
+        expect(not changed, run, "quotes changed on a clean path: %s" % changed)
+        expect(not findings(run, "middlebox") and not findings(run, "tunnel"), run, "no middlebox findings")
     expect(len(run.hops) == protocol_rows, run, "expected %d rows" % protocol_rows)
     for hop, addr in zip(run.hops, addrs):
         expect(hop.get("addr") == addr, run, "hop %d address" % hop.get("ttl", 0))
@@ -1039,6 +1051,269 @@ def sc_no_route_v6(lab):
                what, "nothing printed before the error")
 
 
+# Unprivileged mode: ping / UDP sockets and their error queues.
+UNPRIV = ["--unprivileged"]
+# As a user without CAP_NET_RAW: root in the lab namespace keeps only what the bounding set allows.
+NO_RAW = ("setpriv", "--bounding-set=-net_raw", "--inh-caps=-net_raw", "--ambient-caps=-net_raw", "--")
+
+
+def expect_unprivileged(run, protocol):
+    expect(run.info.get("unprivileged") is True, run, "unprivileged in the report")
+    expect("unprivileged mode (no CAP_NET_RAW)" in run.stdout, run, "unprivileged note on the terminal")
+    expect(("a source port per probe" in run.stdout) == (protocol == "udp"), run, "UDP flow note")
+    expect(all(r.get("quotes") == 0 and r.get("quoted_ttl") == -1 for h in run.hops for r in h.get("responders", [])),
+           run, "rebuilt quotes are no evidence")
+
+
+def sc_unpriv_base(lab, protocol):
+    """The same lab path as with raw sockets, both families, back to back."""
+    build_topology6()
+    for target, addrs in ((TARGET, (R1, R2, R3, TARGET)), (TARGET6, (V6_R1, V6_R2, V6_R3, TARGET6))):
+        for _ in range(2):
+            run = lab.trace(*FAST, *UNPRIV, "--max-hops", "10", *proto_args(protocol), target=target)
+            expect_clean(run, addrs=addrs)
+            expect_unprivileged(run, protocol)
+            kind = {"icmp": "echo-reply", "udp": "port-unreachable"}[protocol]
+            expect(run.hops[-1]["responders"][0].get("reply") == kind, run, "reply kind " + kind)
+            expect(all(len(h.get("responders", [])) == 1 for h in run.hops), run, "one router per hop")
+            expect(run.info.get("unmatched") == 0, run, "every error found its probe")
+            expect_verdict(run, "clean", "Destination reached at hop 4")
+            expect_path_mtu(run, "ok", 1500)
+
+
+def sc_unpriv_auto(lab):
+    """No CAP_NET_RAW and no flag: ICMP and UDP switch to the unprivileged
+    mode on their own; TCP says what it needs; without ping sockets ICMP says so."""
+    build_topology()
+    for protocol in ("icmp", "udp"):
+        run = lab.trace(*FAST, "--max-hops", "10", *proto_args(protocol), wrap=NO_RAW)
+        expect_clean(run)
+        expect_unprivileged(run, protocol)
+    cmd = [lab.binary, "--no-color", "--traceroute", TARGET, *FAST, "--max-hops", "5"]
+    proc = subprocess.run(list(NO_RAW) + cmd + ["--protocol", "tcp"], capture_output=True, text=True, timeout=30)
+    expect(proc.returncode == 1 and "TCP traceroute requires raw socket access (CAP_NET_RAW)" in proc.stderr,
+           "exit %d: %r" % (proc.returncode, proc.stderr[-300:]), "TCP error")
+    # A fresh network namespace keeps the kernel default: no ping sockets.
+    fresh = ["unshare", "-n", "sh", "-c", 'ip link set lo up && exec "$@"', "sh", *NO_RAW, lab.binary, "--no-color",
+             "--traceroute", "127.0.0.1", *FAST, "--max-hops", "3"]
+    proc = subprocess.run(fresh, capture_output=True, text=True, timeout=30)
+    expect(proc.returncode == 1 and "needs ping sockets" in proc.stderr and "HOP" not in proc.stdout,
+           "exit %d: %r" % (proc.returncode, proc.stderr[-300:]), "ICMP without ping sockets")
+    proc = subprocess.run(fresh + ["--protocol", "udp"], capture_output=True, text=True, timeout=30)
+    expect(proc.returncode == 0 and "destination reached" in proc.stdout,
+           "exit %d: %r" % (proc.returncode, (proc.stdout + proc.stderr)[-300:]), "UDP needs no ping sockets")
+    # --paths with UDP has no flows to vary without raw sockets.
+    proc = subprocess.run(cmd + ["--unprivileged", "--protocol", "udp", "--paths"], capture_output=True, text=True, timeout=30)
+    expect(proc.returncode == 1 and "--paths with UDP needs raw socket access" in proc.stderr,
+           "exit %d: %r" % (proc.returncode, proc.stderr[-300:]), "paths error")
+
+
+def sc_unpriv_reject(lab, protocol):
+    """Errors from a router's filter come through the error queue with their code.
+    One protocol per topology: r2's per-host ICMP rate limit (burst 6) would
+    otherwise drop the second run's errors."""
+    build_topology()
+    nft("r2", "forward", "ip daddr %s reject with icmp type admin-prohibited" % TARGET)
+    run = lab.trace(*FAST, *UNPRIV, "--max-hops", "12", *proto_args(protocol))
+    expect(run.info.get("stop_reason") == "unreachable", run, protocol + ": expected unreachable")
+    expect(len(run.hops) == 3 and run.hops[2].get("annotation") == "!X" and run.hops[2].get("addr") == R2, run,
+           protocol + ": !X from r2 at hop 3")
+    expect_verdict(run, "filtered", "administratively prohibited (!X)")
+
+
+def sc_unpriv_pmtu(lab, v6):
+    """Fragmentation needed / Packet Too Big through the error queue."""
+    (build_topology6 if v6 else build_topology)()
+    link_mtu(1400, "r2", "b0", "r3", "a0")
+    link_mtu(1300, "r3", "b0", "t", "a0")
+    target, routers = (TARGET6, (V6_R2, V6_R3)) if v6 else (TARGET, (R2, R3))
+    for protocol in ("icmp", "udp"):
+        run = lab.trace(*FAST, *UNPRIV, "--max-hops", "10", *proto_args(protocol), target=target)
+        expect_clean(run, addrs=(V6_R1, V6_R2, V6_R3, TARGET6) if v6 else (R1, R2, R3, TARGET))
+        expect_path_mtu(run, "ok", 1300)
+        expect([(x["addr"], x["ttl"], x["mtu"]) for x in path_mtu(run)["limits"]] ==
+               [(routers[0], 2, 1400), (routers[1], 3, 1300)], run, protocol + ": both limits")
+
+
+def sc_unpriv_continuous(lab):
+    build_topology()
+    for protocol in ("icmp", "udp"):
+        run = lab.trace(*FAST, *UNPRIV, "--max-hops", "10", "--continuous", "--cycles", "5", *proto_args(protocol))
+        expect_clean(run)
+        expect([h.get("sent") for h in run.hops] == [5] * 4, run, "totals: %s" % [h.get("sent") for h in run.hops])
+        m = monitor(run)
+        expect(m.get("cycles") == 5 and m.get("change_count") == 0, run, "monitor %s" % m)
+
+
+def sc_unpriv_udp_open(lab):
+    """An open UDP port answers each probe's own socket."""
+    build_topology(delay_ms=30)
+    responder = subprocess.Popen(
+        ["ip", "netns", "exec", "t", sys.executable, "-I", "-c",
+         "import socket\n"
+         "s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\n"
+         "s.bind(('203.0.113.10',33434))\n"
+         "while True:\n"
+         "    d,a=s.recvfrom(2048)\n"
+         "    s.sendto(b'pong',a)\n"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(0.3)
+        run = lab.trace(*FAST, *UNPRIV, "--max-hops", "10", "--protocol", "udp", "--destination-port", "33434")
+        expect(run.info.get("stop_reason") == "destination" and len(run.hops) == 4, run, "open port reached at 4")
+        expect(run.hops[3]["responders"][0].get("reply") == "udp-reply", run, "UDP data reply")
+        expect(all(h.get("loss_pct") == 0 for h in run.hops), run, "no loss")
+    finally:
+        responder.kill()
+        responder.wait()
+
+
+def sc_unpriv_filter_map(lab):
+    """Without raw sockets the map tests ICMP and UDP and says TCP was left out."""
+    build_topology()
+    run = lab.trace(*FAST, "--max-hops", "10", "--filtermap", wrap=NO_RAW)
+    runs = (run.report.get("trace_filter") or {}).get("runs", [])
+    expect([r["protocol"] for r in runs] == ["icmp", "udp"], run, "runs %s" % [r.get("protocol") for r in runs])
+    expect(all(r["outcome"] == "reached" for r in runs), run, "both reach the target")
+    expect("unprivileged mode (no CAP_NET_RAW): TCP is not tested" in run.stdout, run, "note on the terminal")
+
+
+# Hop 3 answers TTL-1 probes itself, with an edited quote: a router whose
+# quote shows what a device before it changed. The kernel's own answer is
+# dropped (payload mangling needs modules a user namespace cannot load).
+FAKE_ROUTER = r"""
+import socket, struct, sys
+src, target, tos, qttl = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+rx = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(0x0800))
+rx.bind(("a0", 0))
+tx = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
+tx.bind((src, 0))
+def checksum(b):
+    if len(b) % 2:
+        b += b"\0"
+    s = sum(struct.unpack("!%dH" % (len(b) // 2), b))
+    while s >> 16:
+        s = (s & 0xFFFF) + (s >> 16)
+    return ~s & 0xFFFF
+while True:
+    p = rx.recv(65535)
+    if len(p) < 28 or p[0] >> 4 != 4 or p[8] != 1 or socket.inet_ntoa(p[16:20]) != target:
+        continue
+    q = bytearray(p[:(p[0] & 15) * 4 + 8])
+    q[1], q[8] = tos, qttl
+    body = bytearray(struct.pack("!BBHI", 11, 0, 0, 0) + bytes(q))
+    body[2:4] = struct.pack("!H", checksum(bytes(body)))
+    tx.sendto(bytes(body), (socket.inet_ntoa(p[12:16]), 0))
+"""
+
+
+def fake_router(tos, qttl):
+    return subprocess.Popen(["ip", "netns", "exec", "r3", sys.executable, "-I", "-c", FAKE_ROUTER, R3, TARGET,
+                             str(tos), str(qttl)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def sc_middlebox(lab):
+    """A rewritten DSCP byte in hop 3's quotes, and a quoted TTL of 3."""
+    build_topology()
+    nft("r3", "prerouting", "ip daddr %s ip ttl 1 drop" % TARGET)
+    responder = fake_router(0x20, 1)
+    try:
+        time.sleep(0.3)
+        for protocol in ("icmp", "udp", "tcp"):
+            run = lab.trace(*FAST, "--max-hops", "10", *proto_args(protocol))
+            expect_clean(run, quotes_intact=False)
+            changes = [[r.get("quote_changes") for r in h["responders"]] for h in run.hops]
+            expect(changes == [[[]], [[]], [["tos"]], [[]]], run, protocol + ": changes %s" % changes)
+            m = findings(run, "middlebox")
+            # Only UDP's destination quotes the probe too, and intact.
+            where = "alters its own quotes" if protocol == "udp" else "between hop 2 and hop 3"
+            expect(len(m) == 1 and m[0]["ttl"] == 3 and "DSCP/ECN byte" in m[0]["text"] and where in m[0]["text"],
+                   run, protocol + ": one finding at hop 3")
+            expect("DSCP/ECN byte changed" in run.stdout, run, "finding on the terminal")
+            expect(not findings(run, "tunnel"), run, "no tunnel")
+    finally:
+        responder.kill()
+        responder.wait()
+    responder = fake_router(0, 3)
+    try:
+        time.sleep(0.3)
+        run = lab.trace(*FAST, "--max-hops", "10")
+        expect_clean(run, quotes_intact=False)
+        expect(run.hops[2]["responders"][0].get("quoted_ttl") == 3, run, "quoted TTL 3")
+        t = findings(run, "tunnel")
+        expect(len(t) == 1 and "Hop 3 quotes the probe with TTL 3 instead of 1" in t[0]["text"], run, "tunnel finding")
+        expect(not findings(run, "middlebox"), run, "no middlebox")
+    finally:
+        responder.kill()
+        responder.wait()
+
+
+def sc_live_keys(lab):
+    """The continuous mode on a terminal: p pauses the table, r starts the
+    statistics over, q ends it normally; the terminal gets its settings back."""
+    build_topology()
+    master, slave = os.openpty()
+    out = os.path.join(lab.workdir, "keys.json")
+    cmd = [lab.binary, "--traceroute", TARGET, *FAST, "--max-hops", "10", "--continuous", "--probe-interval", "100",
+           "--output", out]
+
+    def own_terminal():
+        os.setsid()
+        import fcntl
+        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+    before = termios.tcgetattr(slave)
+    proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, preexec_fn=own_terminal,
+                            env=dict(os.environ, TERM="xterm"), close_fds=True)
+    screen = bytearray()
+
+    def read(seconds, until=None):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end and proc.poll() is None:
+            if until is not None and until in screen:
+                return
+            ready, _, _ = select.select([master], [], [], 0.1)
+            if ready:
+                try:
+                    screen.extend(os.read(master, 65536))
+                except OSError:
+                    return
+
+    try:
+        read(20, b"keys: q quit")
+        text = screen.decode(errors="replace")
+        expect("keys: q quit" in text and "q or Ctrl-C ends it" in text, text[-600:], "key help on the terminal")
+        during = termios.tcgetattr(slave)
+        expect(during[3] & termios.ECHO == 0 and during[3] & termios.ICANON == 0, "lflag %#x" % during[3], "raw input")
+        os.write(master, b"\x1bOQ")  # F2: its Q is not the quit key
+        read(1.5)
+        expect(proc.poll() is None, screen[-400:].decode(errors="replace"), "an escape sequence does not quit")
+        os.write(master, b"p")
+        read(1.0, b"paused: p resumes")
+        expect(b"paused: p resumes" in screen, screen[-600:].decode(errors="replace"), "paused")
+        os.write(master, b"pr")
+        read(1.5)
+        os.write(master, b"q")
+        read(10)
+        proc.wait(timeout=10)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        after = termios.tcgetattr(slave)
+        os.close(master)
+        os.close(slave)
+    expect(proc.returncode == 0, "exit %s: %s" % (proc.returncode, screen[-600:].decode(errors="replace")), "q ends with 0")
+    expect(after == before, "%r != %r" % (after, before), "terminal settings restored")
+    with open(out, encoding="utf-8") as fh:
+        report = json.load(fh)
+    m = report["trace_info"]["monitor"]
+    sent = [h["sent"] for h in report["trace"]]
+    expect(report.get("status") != "cancelled" and m["cycles"] >= 20, "%s %s" % (report.get("status"), m), "normal end")
+    expect(len(sent) == 4 and all(0 < x <= m["cycles"] - 10 for x in sent), "sent %s cycles %s" % (sent, m["cycles"]),
+           "totals since the reset")
+
+
 def sc_v6_reject(lab):
     build_topology6()
     nft("r2", "forward", "ip6 daddr %s reject with icmpv6 type admin-prohibited" % TARGET6)
@@ -1240,6 +1515,18 @@ SCENARIOS = {
     "rdns-slow": sc_rdns_slow,
     "max-hops": sc_max_hops,
     "no-route-v6": sc_no_route_v6,
+    "middlebox": sc_middlebox,
+    "live-keys": sc_live_keys,
+    "unpriv-icmp": lambda lab: sc_unpriv_base(lab, "icmp"),
+    "unpriv-udp": lambda lab: sc_unpriv_base(lab, "udp"),
+    "unpriv-auto": sc_unpriv_auto,
+    "unpriv-reject-icmp": lambda lab: sc_unpriv_reject(lab, "icmp"),
+    "unpriv-reject-udp": lambda lab: sc_unpriv_reject(lab, "udp"),
+    "unpriv-pmtu": lambda lab: sc_unpriv_pmtu(lab, False),
+    "unpriv-pmtu-v6": lambda lab: sc_unpriv_pmtu(lab, True),
+    "unpriv-continuous": sc_unpriv_continuous,
+    "unpriv-udp-open": sc_unpriv_udp_open,
+    "unpriv-filtermap": sc_unpriv_filter_map,
     "rfc5837-udp": lambda lab: sc_rfc5837(lab, "udp"),
     "rfc5837-icmp": lambda lab: sc_rfc5837(lab, "icmp"),
     "rate-limited-router": sc_rate_limited_router,

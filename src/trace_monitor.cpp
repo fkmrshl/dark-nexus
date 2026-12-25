@@ -301,10 +301,23 @@ TimePoint TraceMonitor::next_wakeup(TimePoint now) const {
     return wake == TimePoint::max() ? now : std::max(now, wake);
 }
 
+void TraceMonitor::reset_stats() {
+    for (MonitorHop& hop : hops_) {
+        if (hop.sent > 0U) reset_ttl_ = std::max(reset_ttl_, hop.ttl);
+        hop.sent = 0;
+        hop.received = 0;
+        hop.rtt = RttStats{};
+        for (MonitorAddress& address : hop.addresses) {
+            address.replies = 0;
+            address.rtt = RttStats{};
+        }
+    }
+}
+
 std::vector<MonitorHop> TraceMonitor::hops() const {
     std::vector<MonitorHop> out;
     for (const MonitorHop& hop : hops_) {
-        if (hop.sent == 0U) continue;
+        if (hop.ttl == 0 || (hop.sent == 0U && hop.ttl > reset_ttl_)) continue;
         MonitorHop s = hop;
         s.active = s.ttl <= last_ttl_;
         std::stable_sort(s.addresses.begin(), s.addresses.end(),

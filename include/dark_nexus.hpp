@@ -182,6 +182,10 @@ struct TraceResponder {
     int icmp_code = -1;
     std::vector<TraceMplsLabel> mpls;
     std::vector<TraceInterfaceInfo> interfaces;
+    int quotes = 0;                          // replies that quoted the probe (ICMP errors)
+    std::vector<std::string> quote_changes;  // probe fields a quote showed rewritten: tos, ip_id, df, length,
+                                             // flow_label, checksum, tcp_seq, source
+    int quoted_ttl = -1;                     // TTL in the latest Time Exceeded quote; -1 without one
 };
 
 struct TraceHop {
@@ -208,7 +212,7 @@ struct TraceHop {
 // One conclusion of the trace analyzer (src/trace_analyze.cpp).
 struct TraceFinding {
     int ttl = 0;                  // first hop it is about; 0 = the whole trace
-    std::string kind;             // loss, rate_limited, late, silent_hop, rtt_spike, rtt_jump, several_addresses, mtu_black_hole
+    std::string kind;             // loss, rate_limited, late, silent_hop, rtt_spike, rtt_jump, several_addresses, mtu_black_hole, middlebox, tunnel
     std::string severity;         // info, warning
     std::string text;             // one sentence
 };
@@ -299,6 +303,7 @@ struct TraceReport {
     uint64_t probes_sent = 0, send_retries = 0, replies = 0, unmatched = 0, duplicates = 0, late = 0,
              udp_unattributed = 0;
     bool serial_mode = false;     // open UDP port: probes above the last router sent one at a time
+    bool unprivileged = false;    // no raw sockets: no MPLS / RFC 5837 data, router quotes not seen
     std::string enrichment_error;
     TracePathMtu path_mtu;
     TracePaths paths;

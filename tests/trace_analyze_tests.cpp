@@ -289,8 +289,72 @@ void several_addresses() {
 
 }  // namespace
 
+// Quote evidence: a hop whose responders quoted the probe with these changes.
+TraceHop quoting(TraceHop h, std::vector<std::string> changes, int quoted_ttl = 1) {
+    for (auto& r : h.responders) {
+        r.quotes = r.replies;
+        r.quote_changes = changes;
+        r.quoted_ttl = r.reply == "time-exceeded" ? quoted_ttl : -1;
+    }
+    return h;
+}
+
+void middleboxes() {
+    // Remarking between hop 2 and 3, seen to the destination; old reports without quotes say nothing.
+    auto a = analyze_trace(report("udp", "destination", 33434),
+                           {quoting(hop(1, 3, 3, 1), {}), quoting(hop(2, 3, 3, 2), {}),
+                            quoting(hop(3, 3, 3, 3), {"tos"}), hop(4, 3, 0, 0),
+                            quoting(hop(5, 3, 3, 5), {"tos", "ip_id"}),
+                            quoting(dest(6, 3, 3, 6, "port-unreachable"), {"tos", "ip_id"})});
+    auto m = of_kind(a, "middlebox");
+    CHECK(m.size() == 2U && m[0]->ttl == 3 && m[1]->ttl == 5 && m[0]->severity == "info");
+    CHECK(contains(m[0]->text, "DSCP/ECN byte changed (3 of 3 quoting hops)") &&
+          contains(m[0]->text, "between hop 2 and hop 3"));
+    CHECK(contains(m[1]->text, "IP identification") && contains(m[1]->text, "between hop 3 and hop 5"));
+    CHECK(a.verdict == "clean" && of_kind(a, "tunnel").empty());
+    // From the first hop on: the device is before it.
+    a = analyze_trace(report("icmp", "destination"),
+                      {quoting(hop(1, 3, 3, 1), {"source"}), quoting(hop(2, 3, 3, 2), {"source"}),
+                       dest(3, 3, 3, 3, "echo-reply")});
+    m = of_kind(a, "middlebox");
+    CHECK(m.size() == 1U && contains(m[0]->text, "between this host and hop 1") && contains(m[0]->text, "a NAT"));
+    // One router alone: its own quotes, not the path.
+    a = analyze_trace(report("icmp", "destination"),
+                      {quoting(hop(1, 3, 3, 1), {}), quoting(hop(2, 3, 3, 2), {"length"}), quoting(hop(3, 3, 3, 3), {}),
+                       dest(4, 3, 3, 4, "echo-reply")});
+    m = of_kind(a, "middlebox");
+    CHECK(m.size() == 1U && m[0]->ttl == 2 && contains(m[0]->text, "alters its own quotes"));
+    // A router that alters its own quotes does not hide a device further on.
+    a = analyze_trace(report("icmp", "destination"),
+                      {quoting(hop(1, 3, 3, 1), {}), quoting(hop(2, 3, 3, 2), {"tos"}), quoting(hop(3, 3, 3, 3), {}),
+                       quoting(hop(4, 3, 3, 4), {"tos"}), quoting(hop(5, 3, 3, 5), {"tos"}), dest(6, 3, 3, 6, "echo-reply")});
+    m = of_kind(a, "middlebox");
+    CHECK(m.size() == 2U && m[0]->ttl == 2 && contains(m[0]->text, "alters its own quotes"));
+    CHECK(m[1]->ttl == 4 && contains(m[1]->text, "(2 of 2 quoting hops)") && contains(m[1]->text, "between hop 3 and hop 4"));
+    // Echo replies quote nothing; a change named there is ignored.
+    TraceHop odd = dest(2, 3, 3, 2, "echo-reply");
+    odd.responders[0].quote_changes = {"tos"};
+    a = analyze_trace(report("icmp", "destination"), {quoting(hop(1, 3, 3, 1), {}), odd});
+    CHECK(of_kind(a, "middlebox").empty());
+}
+
+void tunnels() {
+    const auto a = analyze_trace(report("icmp", "destination"),
+                                 {quoting(hop(1, 3, 3, 1), {}), quoting(hop(2, 3, 3, 2), {}, 0),
+                                  quoting(hop(3, 3, 3, 3), {}, 2), quoting(hop(4, 3, 3, 4), {}, 3),
+                                  quoting(hop(5, 3, 3, 5), {}), quoting(hop(6, 3, 3, 6), {}, 2),
+                                  dest(7, 3, 3, 7, "echo-reply")});
+    const auto t = of_kind(a, "tunnel");
+    CHECK(t.size() == 2U && t[0]->ttl == 3 && t[1]->ttl == 6);
+    CHECK(contains(t[0]->text, "Hops 3-4 quote the probe with TTLs 2-3 instead of 1") && contains(t[0]->text, "MPLS"));
+    CHECK(contains(t[1]->text, "Hop 6 quotes the probe with TTL 2 instead of 1"));
+    CHECK(of_kind(a, "middlebox").empty());
+}
+
 int main() {
     several_addresses();
+    middleboxes();
+    tunnels();
     clean_path();
     rate_limited_routers();
     persistent_loss();

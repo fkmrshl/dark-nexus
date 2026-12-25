@@ -656,6 +656,22 @@ void send_errors_and_config() {
 
 }  // namespace
 
+// The reset key: statistics start over, the path and its rows stay listed.
+void reset() {
+    Net net;
+    const auto cfg = config(net, trace::kProtoUdp, 10);
+    TraceMonitor monitor(cfg);
+    verify(monitor, drive(monitor, net, cfg));
+    monitor.reset_stats();
+    const auto hops = monitor.hops();
+    CHECK(hops.size() == 4U && monitor.last_ttl() == 4 && monitor.reached() && monitor.cycle() == 10U);
+    for (const auto& h : hops) {
+        CHECK(h.sent == 0U && h.received == 0U && h.rtt.count() == 0U && h.loss_pct() == 0.0 && h.active);
+        CHECK(h.addresses.size() == 1U && h.addresses[0].replies == 0U && h.addresses[0].rtt.count() == 0U);
+    }
+    CHECK(hops[3].reached && hops[3].current == kTarget4);
+}
+
 int main() {
     steady();
     path_changes();
@@ -672,6 +688,7 @@ int main() {
     reused_slot();
     shifted_checksums();
     send_errors_and_config();
+    reset();
     std::puts("trace_monitor_tests: ok");
     return 0;
 }

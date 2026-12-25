@@ -95,6 +95,51 @@ bool key_of_run(const CoreConfig& c, std::uint16_t key) {
     return static_cast<std::uint16_t>(key - c.key_base) < kRunKeys;
 }
 
+std::vector<std::string> quote_change_names(std::uint16_t changes) {
+    static const char* const names[kQuoteChangeBits] = {"tos",      "ip_id",   "df",      "length",
+                                                        "flow_label", "checksum", "tcp_seq", "source"};
+    std::vector<std::string> out;
+    for (std::uint16_t bit = 0; bit < kQuoteChangeBits; ++bit)
+        if ((changes & (1U << bit)) != 0U) out.emplace_back(names[bit]);
+    return out;
+}
+
+namespace {
+
+// What a router's quote shows changed against the probe this run sent with
+// `key`: every field the probe builder sets that the quote holds.
+std::uint16_t changes_in_quote(const CoreConfig& c, const QuotedProbe& q, std::uint16_t key) {
+    std::uint16_t changes = 0;
+    const std::size_t length = probe_length(c.target.family(), c.protocol);
+    if (c.target.is_v6()) {
+        if (q.ip6.traffic_class != 0U) changes |= kChangedTos;
+        if (q.ip6.flow_label != c.flow_label) changes |= kChangedFlowLabel;
+        if (length < kIpv6HeaderLength || std::size_t{q.ip6.payload_length} != length - kIpv6HeaderLength)
+            changes |= kChangedLength;
+        if (q.ip6.src != c.source) changes |= kChangedSource;
+    } else {
+        if (q.ip.tos != 0U) changes |= kChangedTos;
+        if (q.ip.id != key) changes |= kChangedIpId;
+        if (((q.ip.flags_fragment & 0x4000U) != 0U) != c.dont_fragment) changes |= kChangedDf;
+        if (std::size_t{q.ip.total_length} != length) changes |= kChangedLength;
+        if (Address::v4(q.ip.src) != c.source) changes |= kChangedSource;
+    }
+    switch (c.protocol) {
+        case kProtoIcmp:
+            if (q.icmp_checksum != c.icmp_checksum) changes |= kChangedChecksum;
+            break;
+        case kProtoUdp:
+            if (q.udp_checksum != key) changes |= kChangedChecksum;
+            break;
+        default:  // TCP
+            if (q.tcp_seq != c.tcp_base + key) changes |= kChangedTcpSeq;
+            break;
+    }
+    return changes;
+}
+
+}  // namespace
+
 bool quote_of_flow(const CoreConfig& c, const QuotedProbe& q) {
     if (q.protocol != c.protocol || q.dst != c.target) return false;
     if (c.protocol != kProtoIcmp) return q.sport == c.sport && q.dport == c.dport;
@@ -417,6 +462,11 @@ void TraceCore::handle_icmp(const IcmpMessage& m, TimePoint rx, std::optional<ti
         }
         reply.mpls = m.extensions.mpls;
         reply.interfaces = m.extensions.interfaces;
+        if (index && cfg_.real_quotes) {
+            reply.quoted = true;
+            reply.quote_changes = changes_in_quote(cfg_, q, probes_[*index].key);
+            if (m.meaning == IcmpClass::TimeExceeded) reply.quoted_ttl = cfg_.target.is_v6() ? q.ip6.hop_limit : q.ip.ttl;
+        }
     } else {
         ++counters_.unmatched;
         return;
@@ -854,6 +904,11 @@ HopRow TraceCore::build_row(int ttl) const {
         it->icmp_code = r.icmp_code;
         if (!r.mpls.empty()) it->mpls = r.mpls;
         if (!r.interfaces.empty()) it->interfaces = r.interfaces;
+        if (r.quoted) {
+            ++it->quotes;
+            it->quote_changes = static_cast<std::uint16_t>(it->quote_changes | r.quote_changes);
+        }
+        if (r.quoted_ttl >= 0) it->quoted_ttl = r.quoted_ttl;
     }
     for (auto& responder : row.responders) {
         const auto& v = responder.rtts;

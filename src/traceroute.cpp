@@ -14,6 +14,8 @@
 #include <limits>
 #include <stdexcept>
 #include <sys/ioctl.h>
+#include <poll.h>
+#include <termios.h>
 #include <unistd.h>
 
 namespace {
@@ -144,6 +146,9 @@ TraceHop to_trace_hop(const trace::RowReport& report, bool detect_mtu) {
         responder.icmp_code = source.icmp_code;
         responder.mpls = report_labels(source.mpls);
         for (const auto& entry : source.interfaces) responder.interfaces.push_back(report_interface(entry));
+        responder.quotes = source.quotes;
+        responder.quote_changes = trace::quote_change_names(source.quote_changes);
+        responder.quoted_ttl = source.quoted_ttl;
         hop.responders.push_back(std::move(responder));
     }
     set_primary(hop);
@@ -286,7 +291,7 @@ std::vector<std::string> monitor_table(const TraceConfig& cfg, const trace::Moni
             line += column(i == 0U ? trace::loss_label(hop.loss_pct()) : std::string(), 10);
             line += column(i == 0U ? std::to_string(hop.sent) : std::string(), 10);
             for (const double value : {from.rtt.last_ms(), from.rtt.mean_ms(), from.rtt.min_ms(), from.rtt.max_ms(), from.rtt.stddev_ms()})
-                line += column(ms(value), 10);
+                line += column(from.rtt.count() > 0U ? ms(value) : std::string(), 10);  // none since a reset
             if (cfg.as_lookup && named) line += sanitize(report.info[h][i].asn);
             lines.push_back(std::move(line));
         }
@@ -302,6 +307,56 @@ std::vector<std::string> monitor_table(const TraceConfig& cfg, const trace::Moni
     }
     return lines;
 }
+
+// Keys for the live table: the terminal stops echoing and waiting for Enter
+// while it runs, and gets its settings back on every way out (RAII). Only for
+// a terminal this process owns in the foreground: a background job would be
+// stopped by the change.
+class KeyInput {
+public:
+    KeyInput() {
+        if (::isatty(STDIN_FILENO) == 0 || !foreground()) return;
+        if (::tcgetattr(STDIN_FILENO, &saved_) != 0) return;
+        raw_ = saved_;
+        raw_.c_lflag &= ~static_cast<tcflag_t>(ICANON | ECHO);  // ISIG stays: Ctrl-C works as before
+        raw_.c_cc[VMIN] = 0;
+        raw_.c_cc[VTIME] = 0;
+        active_ = ::tcsetattr(STDIN_FILENO, TCSANOW, &raw_) == 0;
+    }
+    ~KeyInput() {
+        // In the background (Ctrl-Z, bg) the shell owns the terminal's settings.
+        if (active_ && foreground()) (void)::tcsetattr(STDIN_FILENO, TCSANOW, &saved_);
+    }
+    KeyInput(const KeyInput&) = delete;
+    KeyInput& operator=(const KeyInput&) = delete;
+    bool active() const { return active_; }
+    // The keys typed since the last call; never waits.
+    std::string take() {
+        std::string keys;
+        // A background job must not read the terminal (SIGTTIN would stop it).
+        if (!active_ || !foreground()) return keys;
+        // Back in the foreground after Ctrl-Z: the shell has reset the settings.
+        termios now{};
+        if (::tcgetattr(STDIN_FILENO, &now) == 0 &&
+            ((now.c_lflag & static_cast<tcflag_t>(ICANON | ECHO)) != 0U || now.c_cc[VMIN] != 0 || now.c_cc[VTIME] != 0))
+            (void)::tcsetattr(STDIN_FILENO, TCSANOW, &raw_);
+        char chunk[32];
+        for (int i = 0; i < 8; ++i) {
+            pollfd input{STDIN_FILENO, POLLIN, 0};
+            if (::poll(&input, 1, 0) <= 0 || (input.revents & POLLIN) == 0) break;  // never wait for a key
+            const ssize_t got = ::read(STDIN_FILENO, chunk, sizeof(chunk));
+            if (got <= 0) break;  // 0: nothing typed (VMIN 0); EINTR or EAGAIN: try at the next refresh
+            keys.append(chunk, static_cast<std::size_t>(got));
+        }
+        return keys;
+    }
+
+private:
+    static bool foreground() { return ::tcgetpgrp(STDIN_FILENO) == ::getpgrp(); }
+    termios saved_{};
+    termios raw_{};
+    bool active_ = false;
+};
 
 // Redraws a block of lines in place.
 class LiveBlock {
@@ -324,6 +379,7 @@ public:
         std::cout << out << std::flush;
         drawn_ = lines.size();
     }
+    bool drawn() const { return drawn_ > 0U; }
     void clear() {
         if (drawn_ > 0U) std::cout << "\033[" << drawn_ << "A\r\033[J" << std::flush;
         drawn_ = 0;
@@ -374,6 +430,7 @@ trace::TraceRequest make_request(const TraceConfig& cfg, const trace::Address& a
     request.find_paths = cfg.find_paths;
     request.continuous = cfg.continuous;
     request.cycles = cfg.cycles;
+    request.unprivileged = cfg.unprivileged;
     request.enrich.rdns = cfg.resolve_dns;
     request.enrich.asn = cfg.as_lookup;
     request.enrich.lookup_timeout = trace::Millis(cfg.dns_timeout_ms);
@@ -429,6 +486,9 @@ std::vector<TraceHop> to_monitor_hops(const trace::MonitorReport& report, const 
                     if (known.addr != responder.addr) continue;
                     responder.mpls = known.mpls;
                     responder.interfaces = known.interfaces;
+                    responder.quotes = known.quotes;
+                    responder.quote_changes = known.quote_changes;
+                    responder.quoted_ttl = known.quoted_ttl;
                     if (i == 0U) hop.mtu = before->mtu;
                 }
             }
@@ -465,7 +525,8 @@ TraceRun to_run(const TraceConfig& cfg, const std::string& target_ip, const trac
     info.probes_sent = outcome.counters.sent;
     info.send_retries = outcome.counters.send_retries;
     info.replies = outcome.counters.replies;
-    info.unmatched = outcome.counters.unmatched;
+    info.unmatched = outcome.counters.unmatched + outcome.unprivileged_unmatched;
+    info.unprivileged = cfg.unprivileged;
     info.duplicates = outcome.counters.duplicates;
     info.late = outcome.counters.late;
     info.udp_unattributed = outcome.counters.udp_unattributed;
@@ -523,16 +584,23 @@ void trace_filter_map(const std::string& target, const std::string& target_ip, c
         TraceConfig::Protocol protocol;
         int port;
     };
-    std::vector<Probe> probes = {{TraceConfig::ICMP, 0}};
+    // Without raw sockets: no TCP, and ICMP only through ping sockets.
+    const bool tcp = !config.unprivileged;
+    const bool icmp = !config.unprivileged || trace::ping_sockets_allowed(address);
+    std::vector<Probe> probes;
+    if (icmp) probes.push_back({TraceConfig::ICMP, 0});
     probes.push_back({TraceConfig::UDP, config.protocol == TraceConfig::UDP ? config.dst_port : 33434});
-    if (config.protocol == TraceConfig::TCP_SYN && config.dst_port != 80 && config.dst_port != 443)
+    if (tcp && config.protocol == TraceConfig::TCP_SYN && config.dst_port != 80 && config.dst_port != 443)
         probes.push_back({TraceConfig::TCP_SYN, config.dst_port});
-    probes.push_back({TraceConfig::TCP_SYN, 80});
-    probes.push_back({TraceConfig::TCP_SYN, 443});
+    if (tcp) probes.push_back({TraceConfig::TCP_SYN, 80});
+    if (tcp) probes.push_back({TraceConfig::TCP_SYN, 443});
 
     print_header("Filter map · " + sanitize(target));
     std::cout << "  " << target_ip << "  " << config.max_hops << " hops  " << config.queries_per_hop << " probes/hop  "
-              << config.timeout_ms << " ms timeout  " << config.rate << " probes/s\n\n";
+              << config.timeout_ms << " ms timeout  " << config.rate << " probes/s\n";
+    if (config.unprivileged)
+        std::cout << "  unprivileged mode (no CAP_NET_RAW): TCP " << (icmp ? "is" : "and ICMP are") << " not tested\n";
+    std::cout << '\n';
     std::vector<TraceRun> runs;
     std::string error;
     for (const Probe& probe : probes) {
@@ -592,14 +660,21 @@ void traceroute(const std::string& target, const TraceConfig& config) {
     if (address.empty())
         throw std::runtime_error("could not resolve traceroute target: " + sanitize(target));
 
-    // Every protocol needs raw ICMP reception for intermediate hops. Fail once
-    // with a useful error instead of returning an entire table of false timeouts.
-    {
-        FdGuard permission_check(socket(address.is_v6() ? AF_INET6 : AF_INET, SOCK_RAW | SOCK_CLOEXEC,
-                                        address.is_v6() ? int{IPPROTO_ICMPV6} : int{IPPROTO_ICMP}));
-        if (permission_check.get() < 0)
-            throw std::runtime_error("traceroute requires raw socket access (CAP_NET_RAW): " +
-                                     std::string(std::strerror(errno)));
+    // Raw sockets when allowed; otherwise ICMP through ping sockets and UDP
+    // through a plain socket, reading router errors from the error queue.
+    // TCP has no such way: fail once with a useful error instead of a table
+    // of false timeouts.
+    if (!cfg.unprivileged && !trace::raw_sockets_allowed(address)) cfg.unprivileged = true;
+    if (cfg.unprivileged && !cfg.filter_map) {
+        if (cfg.protocol == TraceConfig::TCP_SYN)
+            throw std::runtime_error("TCP traceroute requires raw socket access (CAP_NET_RAW); "
+                                     "--protocol icmp or udp works without it");
+        if (cfg.protocol == TraceConfig::UDP && cfg.find_paths)
+            throw std::runtime_error("--paths with UDP needs raw socket access (CAP_NET_RAW): without it every UDP probe "
+                                     "has a source port of its own; --protocol icmp works");
+        if (cfg.protocol == TraceConfig::ICMP && !trace::ping_sockets_allowed(address))
+            throw std::runtime_error("ICMP traceroute without CAP_NET_RAW needs ping sockets "
+                                     "(net.ipv4.ping_group_range must include your group); --protocol udp needs neither");
     }
 
     // No route (e.g. --ipv6 without an IPv6 uplink): fail before the table.
@@ -614,7 +689,12 @@ void traceroute(const std::string& target, const TraceConfig& config) {
     std::cout << "  " << target_ip << "  " << proto_label(cfg.protocol);
     if (cfg.protocol != TraceConfig::ICMP) std::cout << "  port " << cfg.dst_port;
     std::cout << "  " << cfg.max_hops << " hops  " << cfg.queries_per_hop << " probes/hop  " << cfg.timeout_ms
-              << " ms timeout  " << cfg.probe_interval_ms << " ms interval  " << cfg.rate << " probes/s\n\n";
+              << " ms timeout  " << cfg.probe_interval_ms << " ms interval  " << cfg.rate << " probes/s\n";
+    if (cfg.unprivileged)
+        std::cout << "  unprivileged mode (no CAP_NET_RAW): no MPLS labels, interface data or middlebox checks"
+                  << (cfg.protocol == TraceConfig::UDP ? "; a source port per probe, load balancers may mix paths" : "")
+                  << '\n';
+    std::cout << '\n';
     const int address_width = address.is_v6() ? kAddressWidthV6 : kAddressWidthV4;
     print_columns(cfg, address_width);
 
@@ -627,22 +707,62 @@ void traceroute(const std::string& target, const TraceConfig& config) {
         if (hop.responders.empty() && hop.sent > 0) ++timeouts;
     };
     LiveBlock live;
+    std::optional<KeyInput> keys;  // the continuous mode's, while it runs
+    bool paused = false;
+    bool redraw = false;
+    bool names = cfg.resolve_dns;
     bool monitor_header = false;
+    bool monitor_done = false;
     const auto start_monitor = [&] {
         if (monitor_header) return;
         monitor_header = true;
+        if (!monitor_done && terminal::interactive()) keys.emplace();
+        const bool typed = keys && keys->active();
         std::cout << "\n  Continuous mode, one round per " << cfg.probe_interval_ms << " ms"
-                  << (cfg.cycles == 0U ? std::string(", Ctrl-C ends it") : ", " + std::to_string(cfg.cycles) + " rounds") << "\n\n"
+                  << (cfg.cycles == 0U ? std::string(typed ? ", q or Ctrl-C ends it" : ", Ctrl-C ends it")
+                                       : ", " + std::to_string(cfg.cycles) + " rounds")
+                  << "\n\n"
                   << std::flush;
     };
     const trace::MonitorSink monitor_sink = [&](const trace::MonitorReport& report) {
         start_monitor();
-        if (!terminal::interactive()) return;
+        if (!terminal::interactive()) return trace::MonitorAction::Continue;
+        trace::MonitorAction action = trace::MonitorAction::Continue;
+        bool changed = redraw;  // the view changed: draw once even while paused
+        redraw = false;
+        for (const char key : keys ? keys->take() : std::string()) {
+            if (key == '\033') break;  // an escape sequence (arrows, F keys): its letters are not keys
+            switch (key) {
+                case 'q': case 'Q': action = trace::MonitorAction::Stop; break;
+                case 'r': case 'R': if (action != trace::MonitorAction::Stop) action = trace::MonitorAction::Reset; break;
+                case 'p': case 'P': paused = !paused; changed = true; break;
+                case 'n': case 'N': names = cfg.resolve_dns && !names; changed = true; break;
+                default: break;
+            }
+        }
+        if (action == trace::MonitorAction::Stop) return action;
+        // The reset happens after this refresh: show its result on the next one.
+        if (action == trace::MonitorAction::Reset) redraw = true;
+        // A reset shows on the next refresh; a paused table stays as it is.
+        if (paused && !changed && action == trace::MonitorAction::Continue && live.drawn()) return action;
+        TraceConfig shown = cfg;
+        shown.resolve_dns = names;
         const auto columns = static_cast<std::size_t>(std::max(term_width(), 1));
-        live.draw(monitor_table(cfg, report, address_width, columns), columns);
+        auto lines = monitor_table(shown, report, address_width, columns);
+        if (keys && keys->active()) {
+            std::string help = paused ? "  paused: p resumes, r resets, q quits" : "  keys: q quit  p pause  r reset statistics";
+            if (cfg.resolve_dns && !paused) help += "  n names";
+            help.resize(std::min(help.size(), columns - 1U));
+            lines.push_back("");
+            lines.push_back(std::move(help));
+        }
+        live.draw(std::move(lines), columns);
+        return action;
     };
     const trace::TraceOutcome outcome =
         trace::run_trace(make_request(cfg, address), sink, g_cancel_token.cancelled, monitor_sink);
+    monitor_done = true;
+    keys.reset();  // the terminal's own settings again
     if (outcome.monitor) {
         start_monitor();
         live.clear();

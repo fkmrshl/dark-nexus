@@ -138,6 +138,8 @@ struct Node {
     int slow_reply = 0;       // this reply (1-based) gets slow_ms extra delay
     double slow_ms = 0.0;
     int replies = 0;
+    std::uint8_t quoted_ttl = 1;  // TTL in its Time Exceeded quotes (more: after an MPLS tunnel)
+    bool remark = false;          // its quotes show the DSCP byte rewritten on the way
 };
 
 struct Delivery {
@@ -169,6 +171,8 @@ struct SimConfig {
     std::uint32_t seed = 1;
     int firewall_hop = 0;      // this router rejects everything beyond itself
     int firewall_code = 13;    // with this Destination Unreachable code
+    // Edits every quote (bytes from the IP header on; `at` = transport header).
+    std::function<void(Bytes& quote, std::size_t at)> edit_quote;
 };
 
 class SimNet {
@@ -309,7 +313,11 @@ private:
         // IPv4: the RFC 792 minimum. IPv6: as much as fits (RFC 4443), or 8 transport bytes.
         Bytes quote(probe.begin(), cfg_.v6 && !cfg_.short_quote ? probe.end()
                                                                 : probe.begin() + static_cast<std::ptrdiff_t>(at + 8U));
-        quote[cfg_.v6 ? 7 : 8] = 1;  // TTL as seen by the router
+        quote[cfg_.v6 ? 7 : 8] = type == 11 ? node.quoted_ttl : std::uint8_t{1};  // TTL as seen by the router
+        if (node.remark) {
+            if (cfg_.v6) quote[0] = static_cast<std::uint8_t>(quote[0] | 0x02U);  // traffic class 0x20
+            else quote[1] = 0x20;  // DSCP CS1
+        }
         // The second probe key: IP ID, or the payload key of an IPv6 ICMP / UDP probe.
         const std::size_t second = cfg_.v6 ? at + 10U : 4U;
         const bool tcp6 = cfg_.v6 && cfg_.protocol == trace::kProtoTcp;
@@ -319,6 +327,7 @@ private:
         }
         if (cfg_.nat_checksum_shift != 0 && cfg_.protocol == trace::kProtoUdp)
             set16(quote, at + 6U, static_cast<std::uint16_t>(get16(quote, at + 6U) + cfg_.nat_checksum_shift));
+        if (cfg_.edit_quote) cfg_.edit_quote(quote, at);
         std::uint8_t length_words = 0;
         if ((node.mpls || node.iface) && type == 11) {
             quote.resize(128, 0);
@@ -1171,6 +1180,105 @@ void mpls_and_max_hops() {
     CHECK(trace::TraceCore::choose_rtt_ms(rx, std::nullopt, tx, std::nullopt) == 0.0);
 }
 
+// Probe fields a router's quote shows changed, and the TTL it quotes.
+void quote_changes() {
+    CHECK((trace::quote_change_names(trace::kChangedTos | trace::kChangedSource) ==
+           std::vector<std::string>{"tos", "source"}));
+    CHECK(trace::quote_change_names(0).empty());
+    // A clean path: every quote matches the probe, in every mode.
+    for (const bool v6 : {false, true}) {
+        for (const std::uint8_t protocol : {trace::kProtoIcmp, trace::kProtoUdp, trace::kProtoTcp}) {
+            SimConfig s = path(protocol, 3);
+            s.v6 = v6;
+            SimNet net(s);
+            const auto r = trace_once(protocol, net, core_config(protocol, v6));
+            CHECK(r.rows.size() == 4U);
+            for (std::size_t i = 0; i < r.rows.size(); ++i) {
+                const auto& x = r.rows[i].responders.at(0);
+                CHECK(x.quote_changes == 0U);
+                CHECK(x.quoted_ttl == (i < 3U ? 1 : -1));
+                // Errors quote the probe; echo replies and TCP answers do not.
+                const bool quoting = i < 3U || protocol == trace::kProtoUdp;
+                CHECK(x.quotes == (quoting ? 3 : 0));
+            }
+        }
+    }
+    // DSCP remarking after hop 2, a tunnel before hops 3 and 4.
+    for (const bool v6 : {false, true}) {
+        SimConfig s = path(trace::kProtoUdp, 5);
+        s.v6 = v6;
+        for (std::size_t i = 2; i < 5; ++i) s.routers[i].remark = true;
+        s.target.remark = true;
+        s.routers[2].quoted_ttl = 2;
+        s.routers[3].quoted_ttl = 3;
+        SimNet net(s);
+        const auto r = trace_once(trace::kProtoUdp, net, core_config(trace::kProtoUdp, v6));
+        CHECK(r.rows.size() == 6U);
+        for (std::size_t i = 0; i < r.rows.size(); ++i) {
+            const auto& x = r.rows[i].responders.at(0);
+            CHECK(x.quote_changes == (i < 2U ? 0U : trace::kChangedTos));
+            CHECK(x.quoted_ttl == (i == 2U ? 2 : i == 3U ? 3 : i == 5U ? -1 : 1));
+        }
+    }
+    // A scrubbed IP ID and a NAT's checksum change are named, and still matched.
+    {
+        SimConfig s = path(trace::kProtoUdp, 3);
+        s.scrub_ip_id = true;
+        SimNet net(s);
+        const auto r = trace_once(trace::kProtoUdp, net, core_config(trace::kProtoUdp));
+        expect_clean_path(r, 4, 3);
+        for (const auto& row : r.rows) CHECK((row.responders.at(0).quote_changes & trace::kChangedIpId) != 0U);
+    }
+    {
+        SimConfig s = path(trace::kProtoUdp, 3);
+        s.nat_checksum_shift = 4;
+        SimNet net(s);
+        const auto r = trace_once(trace::kProtoUdp, net, core_config(trace::kProtoUdp));
+        expect_clean_path(r, 4, 3);
+        for (const auto& row : r.rows) CHECK(row.responders.at(0).quote_changes == trace::kChangedChecksum);
+    }
+    // Every other field, alone; the probe is still found by its keys.
+    struct Edit {
+        std::uint8_t protocol;
+        bool v6;
+        std::uint16_t bit;
+        std::function<void(Bytes&, std::size_t)> edit;
+    };
+    const Edit edits[] = {
+        {trace::kProtoIcmp, false, trace::kChangedDf, [](Bytes& q, std::size_t) { q[6] = static_cast<std::uint8_t>(q[6] & 0xBFU); }},
+        {trace::kProtoIcmp, false, trace::kChangedLength, [](Bytes& q, std::size_t) { set16(q, 2, static_cast<std::uint16_t>(get16(q, 2) + 4U)); }},
+        {trace::kProtoIcmp, false, trace::kChangedSource, [](Bytes& q, std::size_t) { q[15] = static_cast<std::uint8_t>(q[15] ^ 1U); }},
+        {trace::kProtoIcmp, false, trace::kChangedChecksum, [](Bytes& q, std::size_t at) { set16(q, at + 2U, 0x1234); }},
+        {trace::kProtoTcp, false, trace::kChangedTcpSeq, [](Bytes& q, std::size_t at) { set16(q, at + 4U, static_cast<std::uint16_t>(get16(q, at + 4U) ^ 0x8000U)); }},
+        {trace::kProtoUdp, true, trace::kChangedFlowLabel, [](Bytes& q, std::size_t) { q[3] = static_cast<std::uint8_t>(q[3] ^ 1U); }},
+        {trace::kProtoUdp, true, trace::kChangedLength, [](Bytes& q, std::size_t) { set16(q, 4, static_cast<std::uint16_t>(get16(q, 4) + 8U)); }},
+        {trace::kProtoUdp, true, trace::kChangedSource, [](Bytes& q, std::size_t) { q[23] = static_cast<std::uint8_t>(q[23] ^ 1U); }},
+    };
+    for (const Edit& e : edits) {
+        SimConfig s = path(e.protocol, 3);
+        s.v6 = e.v6;
+        s.edit_quote = e.edit;
+        SimNet net(s);
+        const auto r = trace_once(e.protocol, net, core_config(e.protocol, e.v6));
+        CHECK(r.rows.size() == 4U);
+        for (std::size_t i = 0; i < 3U; ++i) CHECK(r.rows[i].responders.at(0).quote_changes == e.bit);
+    }
+    // Rebuilt quotes (the unprivileged mode) are no evidence.
+    {
+        SimConfig s = path(trace::kProtoUdp, 3);
+        s.routers[1].remark = true;
+        SimNet net(s);
+        auto cfg = core_config(trace::kProtoUdp);
+        cfg.real_quotes = false;
+        const auto r = trace_once(trace::kProtoUdp, net, cfg);
+        expect_clean_path(r, 4, 3);
+        for (const auto& row : r.rows) {
+            const auto& x = row.responders.at(0);
+            CHECK(x.quotes == 0 && x.quote_changes == 0U && x.quoted_ttl == -1);
+        }
+    }
+}
+
 // Random paths, losses, rate limits, delays and reordering: the trace always
 // terminates, rows are ordered and consistent, and a clean reachable path is
 // always reported exactly.
@@ -1440,6 +1548,7 @@ int main() {
     open_udp_port_serial_mode();
     cancel_and_errors();
     mpls_and_max_hops();
+    quote_changes();
     randomized_invariants();
     ipv6_matches_ipv4();
     ipv6_specifics();

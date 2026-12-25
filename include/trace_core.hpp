@@ -37,6 +37,21 @@ enum class ReplyKind : std::uint8_t {
     UdpReply,
 };
 const char* reply_kind_name(ReplyKind kind);
+
+// Fields of a probe that a router's quote shows changed: a device between this
+// host and the router rewrote them (a middlebox). Bits of Responder::quote_changes.
+constexpr std::uint16_t kChangedTos = 1U << 0U;        // DSCP / ECN byte (probes send 0)
+constexpr std::uint16_t kChangedIpId = 1U << 1U;       // IPv4 identification
+constexpr std::uint16_t kChangedDf = 1U << 2U;         // IPv4 Don't Fragment bit
+constexpr std::uint16_t kChangedLength = 1U << 3U;     // IPv4 total / IPv6 payload length
+constexpr std::uint16_t kChangedFlowLabel = 1U << 4U;  // IPv6 flow label
+constexpr std::uint16_t kChangedChecksum = 1U << 5U;   // ICMP or UDP checksum
+constexpr std::uint16_t kChangedTcpSeq = 1U << 6U;     // TCP sequence number
+constexpr std::uint16_t kChangedSource = 1U << 7U;     // source address
+constexpr std::uint16_t kQuoteChangeBits = 8U;
+// "tos", "ip_id", "df", "length", "flow_label", "checksum", "tcp_seq",
+// "source" for each bit set, in bit order.
+std::vector<std::string> quote_change_names(std::uint16_t changes);
 // Linux traceroute style annotation for a Destination Unreachable code of the
 // given family: "!N", "!H", "!X", "!P", "!F", "!S", "!V", "!C" or "!<code>".
 // Port unreachable is "!3" in IPv4 and "!4" in IPv6.
@@ -64,6 +79,9 @@ struct CoreConfig {
     Millis timeout{2000};              // wait before a probe counts as lost, > 0
     int gap_limit = 5;                 // consecutive silent TTLs, >= 1
     bool dont_fragment = true;
+    // The ICMP errors carry the routers' own quotes. Not in the unprivileged
+    // mode, which rebuilds them from the probe: no quote evidence then.
+    bool real_quotes = true;
     // Seeds the interval jitter. Without it, a router whose ICMP bucket is
     // empty refills exactly once per interval and always hands its one token
     // to the same TTL, starving the hops below (phase locking).
@@ -111,6 +129,9 @@ struct Responder {
     int icmp_code = -1;
     std::vector<MplsEntry> mpls;  // from the most recent reply carrying labels
     std::vector<InterfaceInfo> interfaces;  // RFC 5837, from the most recent reply carrying them
+    int quotes = 0;                // replies that quoted the probe (ICMP errors)
+    std::uint16_t quote_changes = 0;  // kChanged* bits, any of its quotes
+    int quoted_ttl = -1;           // TTL in the most recent Time Exceeded quote
 };
 
 struct HopRow {
@@ -230,6 +251,9 @@ private:
         std::vector<MplsEntry> mpls;
         std::vector<InterfaceInfo> interfaces;
         double rtt_ms = 0;
+        bool quoted = false;
+        std::uint16_t quote_changes = 0;
+        int quoted_ttl = -1;  // Time Exceeded only
     };
 
     struct Probe {

@@ -7,6 +7,7 @@
 #include <limits>
 #include <sstream>
 #include <string>
+#include <utility>
 
 namespace {
 
@@ -207,6 +208,91 @@ TraceAnalysis analyze_trace(const TraceReport& info, const std::vector<TraceHop>
             hop_name(h.ttl) + " answered from " + std::to_string(h.responders.size()) +
                 " addresses although all probes belong to one flow: per-packet load balancing, or the route changed "
                 "meanwhile.");
+    }
+
+    // Middleboxes: probe fields that the routers' quotes show rewritten. The
+    // change happened after the last hop that quoted the field intact.
+    struct Change {
+        const char* name;
+        const char* field;
+        const char* cause;
+    };
+    static const Change kChanges[] = {
+        {"tos", "DSCP/ECN byte", "QoS remarking"},
+        {"ip_id", "IP identification", "a NAT or a scrubbing firewall"},
+        {"df", "Don't Fragment bit", "large packets are fragmented or dropped differently after it"},
+        {"length", "IP length", "the device adds or removes data"},
+        {"flow_label", "IPv6 flow label", "load balancers after it may hash the flow differently"},
+        {"checksum", "transport checksum", "a NAT, or a device that edits the packet"},
+        {"tcp_seq", "TCP sequence number", "a firewall that randomizes sequence numbers"},
+        {"source", "source address", "a NAT"},
+    };
+    const auto quoting = [](const TraceHop& h) {
+        return std::any_of(h.responders.begin(), h.responders.end(), [](const TraceResponder& r) { return r.quotes > 0; });
+    };
+    const auto shows = [](const TraceHop& h, const char* name) {
+        return std::any_of(h.responders.begin(), h.responders.end(), [&](const TraceResponder& r) {
+            return r.quotes > 0 && std::find(r.quote_changes.begin(), r.quote_changes.end(), name) != r.quote_changes.end();
+        });
+    };
+    for (const Change& change : kChanges) {
+        // Quoting rows: whether each shows the change.
+        std::vector<std::pair<std::size_t, bool>> quoted;
+        for (std::size_t i = 0; i < end; ++i)
+            if (quoting(*rows[i])) quoted.emplace_back(i, shows(*rows[i], change.name));
+        for (std::size_t q = 0; q < quoted.size(); ++q) {
+            if (!quoted[q].second) continue;
+            const int ttl = rows[quoted[q].first]->ttl;
+            // Alone, with an intact quote after it: the router's own quotes.
+            if (q + 1U < quoted.size() && !quoted[q + 1U].second) {
+                add(a, ttl, "middlebox", "info",
+                    hop_name(ttl) + " quotes the probes with the " + change.field +
+                        " changed, the hop after it quotes it intact: that router alters its own quotes.");
+                continue;
+            }
+            int showing = 0;
+            for (std::size_t k = q; k < quoted.size(); ++k)
+                if (quoted[k].second) ++showing;
+            const std::string after = q == 0U ? std::string("this host") : hop_name(rows[quoted[q - 1U].first]->ttl);
+            add(a, ttl, "middlebox", "info",
+                "Quotes from " + hop_name(ttl) + " on show the probes' " + change.field + " changed (" +
+                    std::to_string(showing) + " of " + std::to_string(quoted.size() - q) + " quoting hops): a device between " +
+                    after + " and " + hop_name(ttl) + " rewrites it; " + change.cause + ".");
+            break;  // one device per field
+        }
+    }
+
+    // A Time Exceeded quote holds the TTL the probe arrived with: 1 normally,
+    // more after routers that did not lower the IP TTL (an MPLS tunnel).
+    const auto quoted_ttl = [](const TraceHop& h) {
+        int best = -1;
+        for (const TraceResponder& r : h.responders)
+            if (r.reply == "time-exceeded") best = std::max(best, r.quoted_ttl);
+        return best;
+    };
+    for (std::size_t i = 0; i < end;) {
+        if (quoted_ttl(*rows[i]) <= 1) {
+            ++i;
+            continue;
+        }
+        std::size_t j = i;
+        int low = quoted_ttl(*rows[i]);
+        int high = low;
+        while (j < end && quoted_ttl(*rows[j]) > 1) {
+            low = std::min(low, quoted_ttl(*rows[j]));
+            high = std::max(high, quoted_ttl(*rows[j]));
+            ++j;
+        }
+        const int first = rows[i]->ttl;
+        const int last = rows[j - 1U]->ttl;
+        const std::string hops = first == last ? "Hop " + std::to_string(first) + " quotes"
+                                               : "Hops " + std::to_string(first) + "-" + std::to_string(last) + " quote";
+        const std::string ttls = low == high ? "TTL " + std::to_string(low)
+                                             : "TTLs " + std::to_string(low) + "-" + std::to_string(high);
+        add(a, first, "tunnel", "info",
+            hops + " the probe with " + ttls + " instead of 1: it crossed routers that did not lower the IP TTL, "
+                   "usually an MPLS tunnel (they count down the label TTL instead).");
+        i = j;
     }
 
     // RTT steps between consecutive responding hops.

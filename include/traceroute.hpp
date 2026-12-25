@@ -27,6 +27,9 @@ struct TraceConfig {
     bool show_jitter      = true;
     bool show_loss        = true;
     bool as_lookup        = true;
+    // Ping / UDP sockets and their error queues instead of raw sockets: set
+    // by --unprivileged, or by traceroute() itself without CAP_NET_RAW.
+    bool unprivileged     = false;
     enum Protocol { ICMP, UDP, TCP_SYN } protocol = ICMP;
 };
 

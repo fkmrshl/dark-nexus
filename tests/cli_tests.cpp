@@ -240,8 +240,8 @@ void valid_cases() {
                                   "--probes=10", "--parallel-hops=32", "--destination-port=65535",
                                   "--timeout=60000", "--no-rdns", "--no-asn", "--no-mtu", "--paths",
                                   "--probe-interval=60000", "--gap-limit=255", "--rate=1000",
-                                  "--dns-timeout=5000"});
-    check(trace.protocol == "udp" && trace.max_hops == 255 && trace.probes == 10 &&
+                                  "--dns-timeout=5000", "--unprivileged"});
+    check(trace.unprivileged && trace.protocol == "udp" && trace.max_hops == 255 && trace.probes == 10 &&
               trace.parallel_hops == 32 && trace.destination_port == 65535 &&
               trace.timeout_ms == 60000 && trace.no_rdns && trace.no_asn && trace.no_mtu && trace.paths &&
               trace.probe_interval_ms == 60000 && trace.gap_limit == 255 &&
@@ -251,7 +251,7 @@ void valid_cases() {
     check(trace_defaults.probes == 3 && trace_defaults.parallel_hops == 16 &&
               trace_defaults.probe_interval_ms == 1000 && trace_defaults.gap_limit == 5 &&
               trace_defaults.rate == 0 && trace_defaults.dns_timeout_ms == 2000 &&
-              trace_defaults.destination_port == 33434,
+              trace_defaults.destination_port == 33434 && !trace_defaults.unprivileged,
           "traceroute defaults");
     check(cli::parse({"--traceroute", "192.0.2.1", "--protocol", "tcp"}).destination_port == 80 &&
               cli::parse({"--traceroute", "192.0.2.1", "--protocol", "tcp",
@@ -311,6 +311,7 @@ void valid_cases() {
         {"traceroute", "--no-rdns", nullptr}, {"traceroute", "--no-asn", nullptr},
         {"traceroute", "--no-mtu", nullptr},
         {"traceroute", "--paths", nullptr}, {"traceroute", "--filtermap", nullptr},
+        {"traceroute", "--unprivileged", nullptr},
         {"traceroute", "--continuous", nullptr}, {"traceroute", "--compare", "a.json"},
         {"traceroute", "--ipv4", nullptr}, {"traceroute", "--ipv6", nullptr},
         {"traceroute", "--probe-interval", "0"}, {"traceroute", "--gap-limit", "1"},
@@ -522,7 +523,7 @@ void invalid_cases() {
             {"--protocol", "tcp"}, {"--max-hops", "2"}, {"--probes", "2"},
             {"--parallel-hops", "2"}, {"--destination-port", "80"},
             {"--no-rdns", ""}, {"--no-asn", ""}, {"--no-mtu", ""}, {"--paths", ""}, {"--filtermap", ""},
-            {"--continuous", ""}, {"--compare", "a.json"},
+            {"--continuous", ""}, {"--compare", "a.json"}, {"--unprivileged", ""},
             {"--probe-interval", "10"}, {"--gap-limit", "2"}}) {
         std::vector<std::string> args {"--whois", "x", item.first};
         if (!item.second.empty()) args.push_back(item.second);

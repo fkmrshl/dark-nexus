@@ -406,6 +406,9 @@ Options parse(const std::vector<std::string>& args) {
         } else if (flag == "--paths") {
             switch_option(options.paths, "paths");
             scope("traceroute");
+        } else if (flag == "--unprivileged") {
+            switch_option(options.unprivileged, "unprivileged");
+            scope("traceroute");
         } else if (flag == "--no-mtu") {
             switch_option(options.no_mtu, "no-mtu");
             scope("traceroute");
@@ -662,9 +665,12 @@ std::string help(const std::string& module) {
             << "                         where each protocol is filtered; conflicts with --paths,\n"
             << "                         --continuous and --compare\n"
             << "      --continuous         After the trace keep probing every hop, one round per\n"
-            << "                         --probe-interval, and show live statistics (Ctrl-C ends)\n"
+            << "                         --probe-interval, and show live statistics; keys: q quit,\n"
+            << "                         p pause, r reset, n names (Ctrl-C ends as well)\n"
             << "      --cycles N           Stop --continuous after N rounds\n"
             << "      --compare FILE       Compare with an earlier trace (JSON report)\n"
+            << "      --unprivileged       Use ping / UDP sockets instead of raw ones, as without\n"
+            << "                         CAP_NET_RAW (automatic then); ICMP and UDP only\n"
             << "\nExample: dark-nexus --traceroute 192.0.2.1 --protocol udp --max-hops 20\n";
     } else if (module.empty()) {
         out << "\nExamples\n"

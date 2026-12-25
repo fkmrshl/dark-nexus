@@ -97,6 +97,9 @@ public:
 
     void on_timer(TimePoint now);
     void stop() { finished_ = true; }
+    // Starts the statistics over (the live table's reset key); the path and
+    // its recorded changes stay. Probes still out count after the reset.
+    void reset_stats();
     bool finished() const { return finished_; }
     bool failed() const { return failed_; }
     TimePoint next_wakeup(TimePoint now) const;
@@ -158,6 +161,7 @@ private:
     bool sending_ = false;
     int send_retries_ = 0;
     bool measured_ = false;
+    int reset_ttl_ = 0;           // hops up to here stay listed after a reset
     bool finished_ = false;
     bool failed_ = false;
 };

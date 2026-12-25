@@ -277,6 +277,7 @@ void run_module(const cli::Options& options) {
         config.as_lookup = !options.no_asn;
         config.detect_mtu = !options.no_mtu;
         config.find_paths = options.paths;
+        config.unprivileged = options.unprivileged;
         config.filter_map = options.filter_map;
         config.continuous = options.continuous;
         config.cycles = static_cast<std::uint64_t>(options.cycles);
