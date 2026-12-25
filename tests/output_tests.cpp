@@ -415,13 +415,9 @@ bool test_trace_reports() {
         p.hops.push_back({2, 12, 11, true, {a, b}});
         p.flows = 11; p.routes = 2; p.status = "partial";
         const auto lines = trace_paths_lines(p);
-        check(lines.size() == 3U && lines[0] == "Paths: 2 routes seen with 11 flows (incomplete)" &&
+        check(lines.size() == 3U && lines[0] == "Paths: at least 2 routes seen with 11 flows (incomplete)" &&
                   lines[1] == "  hop 2  192.0.2.6   6/11 flows  -> 192.0.2.10" &&
                   lines[2] == "         192.0.2.18  5/11 flows  target  xy  AS64496", "paths table");
-        p.routes = 0;
-        check(trace_paths_lines(p).front() == "Paths: several routers at 1 hop with 11 flows; silent hops leave whole routes uncounted (incomplete)",
-              "no zero route count when silent hops hide whole routes");
-        p.routes = 2;
         const auto back = json(p).get<TracePaths>();
         check(json(back) == json(p) && back.hops[1].nodes[1].mpls.size() == 2U, "paths round trip");
         p.hops = {{1, 6, 0, false, {}}, {2, 6, 0, false, {}}}; p.routes = 0;

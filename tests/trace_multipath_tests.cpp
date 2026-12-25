@@ -283,6 +283,8 @@ bool verify(const Net& net, const trace::PathsResult& r) {
         return sum;
     };
     CHECK(r.routes <= count_routes(0));
+    // One flow meets one address per hop.
+    for (const auto& hop : r.hops) CHECK(r.routes >= static_cast<int>(hop.nodes.size()));
     for (const auto& hop : r.hops) {
         const auto ttl = static_cast<std::size_t>(hop.ttl);
         CHECK(ttl < t.at.size());
@@ -441,12 +443,13 @@ void silent_and_unreached() {
 
     CHECK(r.result.routes <= 2);
 
-    // The same with different routers behind them: the route through the silent
-    // one is not counted, and its flows are not taken for flows of the other.
+    // The same with different routers behind them: the flows through the silent
+    // one are not taken for flows of the other, and the addresses behind it
+    // still show that there is a second route.
     net.routers = {to({1, 2}), to({3}), to({4}), to({kTargetNode}), to({kTargetNode})};
     net.routers[2].silent = true;
     r = run(net, trace::kProtoUdp, config(net, trace::kProtoUdp, 4), 3);
-    CHECK(r.result.hops[1].nodes.size() == 1U && r.result.hops[2].nodes.size() == 2U && r.result.routes == 1);
+    CHECK(r.result.hops[1].nodes.size() == 1U && r.result.hops[2].nodes.size() == 2U && r.result.routes == 2);
     net.routers = {to({1, 2}), to({3}), to({3}), to({kTargetNode})};
     net.routers[2].silent = false;
 

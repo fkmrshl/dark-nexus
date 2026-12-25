@@ -571,7 +571,11 @@ PathsResult PathFinder::result() const {
         }
         if (known && met) routes.insert(std::move(route));
     }
-    out.routes = static_cast<int>(routes.size());
+    // Flows that miss an answer at some hop are not counted above, but one flow
+    // meets one address per hop: there are at least as many routes as addresses.
+    std::size_t least = routes.size();
+    for (const PathHop& row : out.hops) least = std::max(least, row.nodes.size());
+    out.routes = static_cast<int>(least);
     return out;
 }
 

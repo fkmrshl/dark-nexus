@@ -75,13 +75,8 @@ std::vector<std::string> trace_paths_lines(const TracePaths& p) {
     std::vector<std::string> lines;
     std::string first;
     const bool several = std::any_of(p.hops.begin(), p.hops.end(), [](const TracePathHop& h) { return h.nodes.size() > 1U; });
-    if (several && p.routes > 0) first = "Paths: " + std::to_string(p.routes) + " routes seen with " + std::to_string(p.flows) + " flows";
-    else if (several) {
-        // A route is only counted when its flow got an answer at every hop.
-        const auto split = std::count_if(p.hops.begin(), p.hops.end(), [](const TracePathHop& h) { return h.nodes.size() > 1U; });
-        first = "Paths: several routers at " + std::to_string(split) + (split == 1 ? " hop" : " hops") + " with " + std::to_string(p.flows) +
-                " flows; silent hops leave whole routes uncounted";
-    }
+    // A lower bound: a flow without an answer at some hop may have taken one more route.
+    if (several) first = "Paths: at least " + std::to_string(p.routes) + " routes seen with " + std::to_string(p.flows) + " flows";
     else first = "Paths: one route for all " + std::to_string(p.flows) + " flows, no load balancing seen";
     if (p.status != "complete") first += " (incomplete)";
     lines.push_back(std::move(first));

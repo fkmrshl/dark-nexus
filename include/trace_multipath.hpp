@@ -45,7 +45,7 @@ struct PathsResult {
     bool complete = false;  // every hop complete or silent; not cut short
     int flows = 0;          // different flows used
     int probes = 0;
-    int routes = 0;         // different address sequences seen
+    int routes = 0;         // different routes seen, a lower bound
     std::vector<PathHop> hops;
 };
 

@@ -269,7 +269,7 @@ struct TracePaths {
     std::string error;
     int flows = 0;
     int probes = 0;
-    int routes = 0;               // different address sequences seen
+    int routes = 0;               // different routes seen, a lower bound
     std::vector<TracePathHop> hops;
 };
 

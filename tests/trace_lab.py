@@ -483,7 +483,7 @@ def sc_paths(lab, v6):
             p = paths(run)
             if len(path_nodes(run, 2)) != 1:
                 break
-            expect(set(path_nodes(run, 2)) < hop2 and p.get("routes") == 1, run, "a missed router is no other error")
+            expect(set(path_nodes(run, 2)) < hop2 and p.get("routes") == max(1, len(path_nodes(run, 3))), run, "a missed router is no other error")
         expect(p.get("status") == "complete" and [h["ttl"] for h in p["hops"]] == [1, 2, 3, 4], run, "complete search")
         expect(set(path_nodes(run, 2)) == hop2, run, "%s: hop 2 addresses %s" % (protocol, sorted(path_nodes(run, 2))))
         expect(len(path_nodes(run, 1)) == 1 and set(path_nodes(run, 1).popitem()[1]["next"]) == hop2, run, "links from r1")
@@ -493,7 +493,7 @@ def sc_paths(lab, v6):
             expect(p.get("routes") == 2 and set(path_nodes(run, 3)) == {R3, "192.0.2.22"}, run, "two routes")
             expect(path_nodes(run, 2)[R2]["next"] == [R3] and path_nodes(run, 2)["192.0.2.18"]["next"] == ["192.0.2.22"],
                    run, "links follow the paths")
-        expect("Paths: %d routes seen with" % p["routes"] in run.stdout, run, "paths on the terminal")
+        expect("Paths: at least %d routes seen with" % p["routes"] in run.stdout, run, "paths on the terminal")
 
 
 def sc_paths_single(lab):
