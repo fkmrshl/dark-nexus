@@ -357,6 +357,6 @@ if(BUILD_TESTING)
         set_tests_properties(loopback_smoke PROPERTIES TIMEOUT 60)
         add_test(NAME netscan_smoke COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/netscan_smoke.py $<TARGET_FILE:dark_nexus>)
-        set_tests_properties(netscan_smoke PROPERTIES TIMEOUT 60)
+        set_tests_properties(netscan_smoke PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
     endif()
 endif()

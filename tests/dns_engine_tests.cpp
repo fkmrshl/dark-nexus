@@ -1690,6 +1690,32 @@ int main() {
             check(nss_failures == 0, "C8-2 B1-B5: bounded and cancellable system NSS fallback");
         }
 
+        {
+            // netscan discovery: an accepted and a refused connection both prove a live host.
+            g_cancel_token.cancelled = false;
+            const auto loopback_port = [](int fd) {
+                sockaddr_in address{};
+                address.sin_family = AF_INET;
+                address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                socklen_t size = sizeof(address);
+                check(fd >= 0 && bind(fd, reinterpret_cast<sockaddr*>(&address), size) == 0 &&
+                          getsockname(fd, reinterpret_cast<sockaddr*>(&address), &size) == 0,
+                      "bind loopback TCP fixture for tcp_host_answers");
+                return static_cast<int>(ntohs(address.sin_port));
+            };
+            FdGuard open_fd(socket(AF_INET, SOCK_STREAM, 0)), closed_fd(socket(AF_INET, SOCK_STREAM, 0));
+            const int open_port = loopback_port(open_fd.get());
+            const int closed_port = loopback_port(closed_fd.get());  // reserved, never listening
+            check(listen(open_fd.get(), 4) == 0, "listen on loopback TCP fixture for tcp_host_answers");
+            check(tcp_probe("127.0.0.1", open_port, 500) && tcp_host_answers("127.0.0.1", open_port, 500),
+                  "an open port answers");
+            check(!tcp_probe("127.0.0.1", closed_port, 500) && tcp_host_answers("127.0.0.1", closed_port, 500),
+                  "a refused connection is not open, but the host answers");
+            g_cancel_token.cancelled = true;
+            check(!tcp_host_answers("127.0.0.1", closed_port, 500), "a cancelled probe proves nothing");
+            g_cancel_token.cancelled = false;
+        }
+
         std::filesystem::remove_all(root);
         std::cout << checks << " DNS engine checks passed (loopback fixtures only)\n";
         return 0;
