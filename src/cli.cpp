@@ -582,8 +582,9 @@ std::string help(const std::string& module) {
     if (module == "portscan") {
         out << "\nPort scan options\n"
             << "  -p, --ports SPEC         Ports/ranges, e.g. 22,80,443,8000-8010\n"
-            << "      --top-ports PRESET   Legacy 100/1000 presets (default: 1000)\n"
-            << "                         Contain 46/268 ports; conflicts with --ports\n"
+            << "      --top-ports PRESET   100 = 46 common ports, 1000 = 268 ports (default);\n"
+            << "                         the names are not port counts; conflicts with\n"
+            << "                         --ports. For every port use --ports 1-65535\n"
             << "      --exclude SPEC       Skip listed ports/ranges\n"
             << "      --udp                Use UDP probes (0 retries; skips TCP enrichment)\n"
             << "      --connect            Use TCP connect probes; conflicts with --udp\n"
@@ -599,8 +600,8 @@ std::string help(const std::string& module) {
             << "      --http / --no-http   Enable/disable HTTP enrichment (TCP only; default: on)\n"
             << "                         Sends active requests: /, /.git/HEAD, /admin, /.env,\n"
             << "                         /api/v1, /swagger-ui.html; --no-http disables them\n"
-            << "\nLegacy: --portscan TARGET [PORTS]; 0=preset1000, 0-1=preset100, suffix U/u=UDP\n"
-            << "(conflicts with --udp and --connect).\n"
+            << "\nLegacy: --portscan TARGET [PORTS]; 0=preset 1000, 0-1=preset 100; conflicts with\n"
+            << "--ports and --top-ports. Suffix U/u=UDP; conflicts with --udp and --connect.\n"
             << "Example: dark-nexus --portscan 127.0.0.1 -p 22,80,443 -T3 --output ports.json\n";
     } else if (module == "dns" || module == "whois") {
         out << "\nLookup options\n"
