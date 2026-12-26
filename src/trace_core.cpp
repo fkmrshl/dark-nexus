@@ -359,6 +359,7 @@ void TraceCore::on_sent(std::size_t index, TimePoint tx, std::optional<timespec>
     pending_.push_back(index);
     next_send_ = tx + pacing_;
     consecutive_failures_ = 0;
+    if (counters_.sent == 0U) first_tx_ = tx;
     ++counters_.sent;
 }
 
@@ -871,6 +872,11 @@ HopRow TraceCore::build_row(int ttl) const {
         // by Ctrl-C or an error contain one, and there it is not a loss yet.
         if (p.state == ProbeState::Expired && p.provisional) continue;
         ++row.sent;
+        ProbeSample sample;
+        // Probe 0 may have failed to send; its successor starts the clock then.
+        sample.at_ms = std::chrono::duration<double, std::milli>(p.tx - first_tx_).count();
+        if (p.state == ProbeState::Answered) sample.rtt_ms = p.reply.rtt_ms;
+        row.samples.push_back(sample);
         if (p.state != ProbeState::Answered) continue;
         ++row.received;
         const Reply& r = p.reply;

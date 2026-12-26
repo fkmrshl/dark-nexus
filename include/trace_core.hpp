@@ -134,6 +134,12 @@ struct Responder {
     int quoted_ttl = -1;           // TTL in the most recent Time Exceeded quote
 };
 
+// One probe of a row, in send order.
+struct ProbeSample {
+    double at_ms = 0;     // sent this long after the first probe of the trace
+    double rtt_ms = -1;   // < 0: lost
+};
+
 struct HopRow {
     int ttl = 0;
     int sent = 0;
@@ -145,6 +151,7 @@ struct HopRow {
     std::string annotation;
     int mtu = 0;
     std::vector<Responder> responders;  // primary (most replies) first
+    std::vector<ProbeSample> samples;   // the `sent` probes
 };
 
 struct OutgoingProbe {
@@ -333,6 +340,7 @@ private:
     bool serial_ = false;
     std::optional<std::size_t> sending_;
     TimePoint next_send_ = TimePoint::min();
+    TimePoint first_tx_{};
     std::chrono::nanoseconds pacing_{};
     int consecutive_failures_ = 0;
     bool stopped_ = false;              // cancel() or fail()

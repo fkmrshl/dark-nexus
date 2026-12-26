@@ -126,6 +126,7 @@ TraceHop to_trace_hop(const trace::RowReport& report, bool detect_mtu) {
     hop.reached = row.reached;
     hop.annotation = row.annotation;
     hop.mtu = detect_mtu ? row.mtu : 0;
+    for (const trace::ProbeSample& sample : row.samples) hop.probe_log.push_back({sample.at_ms, sample.rtt_ms});
     for (std::size_t i = 0; i < row.responders.size(); ++i) {
         const trace::Responder& source = row.responders[i];
         TraceResponder responder;

@@ -109,6 +109,74 @@ void persistent_loss() {
     CHECK(of_kind(a, "silent_hop").size() == 1U);
 }
 
+// Hops 1..6 with 5 probes each, one probe every 40 ms, a round per second;
+// `lost(round, ttl)` picks the lost ones.
+template <typename Lost>
+std::vector<TraceHop> timed(const Lost& lost, int hops = 6) {
+    std::vector<TraceHop> out;
+    for (int ttl = 1; ttl <= hops; ++ttl) {
+        std::vector<TraceProbe> log;
+        int received = 0;
+        for (int round = 0; round < 5; ++round) {
+            const bool gone = lost(round, ttl);
+            if (!gone) ++received;
+            log.push_back({1000.0 * round + 40.0 * (ttl - 1), gone ? -1.0 : static_cast<double>(ttl)});
+        }
+        out.push_back(ttl == hops ? dest(ttl, 5, received, ttl, "echo-reply") : hop(ttl, 5, received, ttl));
+        out.back().probe_log = log;
+    }
+    return out;
+}
+
+void loss_bursts() {
+    // The real-network case: every hop from 3 on loses exactly one probe, all in the second round.
+    const auto round = [](int r, int ttl) { return r == 1 && ttl >= 3; };
+    auto hops = timed(round);
+    auto a = analyze_trace(report("icmp", "destination"), hops);
+    auto loss = of_kind(a, "loss");
+    CHECK(a.verdict == "loss" && loss.size() == 1U && loss[0]->ttl == 3);
+    CHECK(contains(loss[0]->text, "4 of the 4 lost probes were sent between 1.1 s and 1.2 s of the trace"));
+    CHECK(contains(loss[0]->text, "not steady packet loss") && !contains(loss[0]->text, "starts there"));
+    CHECK(contains(loss[0]->text, "--protocol udp"));
+    CHECK(contains(a.summary, "lost from hop 3 on (destination 20%), most of them in one short interval."));
+    a = analyze_trace(report("udp", "destination", 33434), hops);
+    CHECK(contains(of_kind(a, "loss")[0]->text, "not steady") && !contains(of_kind(a, "loss")[0]->text, "--protocol udp"));
+
+    // One more loss elsewhere does not hide it.
+    a = analyze_trace(report("icmp", "destination"), timed([&](int r, int ttl) { return round(r, ttl) || (r == 3 && ttl == 4); }));
+    CHECK(contains(of_kind(a, "loss")[0]->text, "4 of the 5 lost probes"));
+
+    // The same number of losses spread over the rounds is steady loss.
+    const auto spread = [](int r, int ttl) { return ttl >= 3 && r == ttl - 2; };
+    a = analyze_trace(report("udp", "destination", 33434), timed(spread));
+    CHECK(contains(of_kind(a, "loss")[0]->text, "): packet loss on the path starts there."));
+    CHECK(contains(a.summary, "(destination 20%)."));
+    a = analyze_trace(report("icmp", "destination"), timed(spread));
+    CHECK(contains(of_kind(a, "loss")[0]->text, "or a device there limits ICMP probes. Compare with --protocol udp"));
+
+    // Two hops, or most of the trace lost: no claim about an interruption.
+    a = analyze_trace(report("udp", "destination", 33434), timed(round, 4));
+    CHECK(!contains(of_kind(a, "loss")[0]->text, "not steady"));
+    a = analyze_trace(report("udp", "destination", 33434), timed([](int r, int ttl) { return ttl >= 3 && r >= 1 && r <= 3; }));
+    CHECK(!contains(of_kind(a, "loss")[0]->text, "not steady"));
+
+    // Dense losses over more than half of the trace are not a short interval.
+    a = analyze_trace(report("udp", "destination", 33434),
+                      timed([](int r, int ttl) { return ttl >= 3 && r >= 1 && r <= 3 && (r == 1 || ttl != 4); }));
+    CHECK(!contains(of_kind(a, "loss")[0]->text, "not steady"));
+
+    // Loaded reports: no log, a log of another length, nonsense times.
+    for (int kind = 0; kind < 4; ++kind) {
+        auto broken = hops;
+        auto& log = broken[3].probe_log;
+        if (kind == 0) log.clear();
+        else if (kind == 1) log.push_back({1.0, 1.0});
+        else log[0].at_ms = kind == 2 ? std::numeric_limits<double>::quiet_NaN() : -1.0;
+        a = analyze_trace(report("udp", "destination", 33434), broken);
+        CHECK(contains(of_kind(a, "loss")[0]->text, "packet loss on the path starts there"));
+    }
+}
+
 void loss_only_at_destination() {
     auto a = analyze_trace(report("udp", "destination", 33434),
                            {hop(1, 3, 3, 1), hop(2, 3, 3, 2), dest(3, 3, 2, 3, "port-unreachable")});
@@ -358,6 +426,7 @@ int main() {
     clean_path();
     rate_limited_routers();
     persistent_loss();
+    loss_bursts();
     loss_only_at_destination();
     silent_and_late();
     rtt_steps();

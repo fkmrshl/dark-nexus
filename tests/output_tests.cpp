@@ -315,6 +315,7 @@ bool test_trace_reports() {
     h1.loss_pct = 0; h1.sent = 3; h1.received = 3; h1.responders.push_back(r1);
     TraceHop h2;
     h2.ttl = 2; h2.avg_rtt_ms = -1; h2.loss_pct = 100; h2.sent = 3; h2.received = 0;
+    h2.probe_log = {{40.5, -1.0}, {1040.5, -1.0}, {2040.5, -1.0}};
     TraceResponder d1, d2;
     d1.addr = "192.0.2.1"; d1.replies = 2;
     d2.addr = "198.51.100.7"; d2.replies = 1; d2.asn = "AS64497";
@@ -341,6 +342,8 @@ bool test_trace_reports() {
     check(encoded.contains("trace_info"), "trace_info key present");
     check(encoded["trace_info"]["analysis"]["findings"].size() == 3 &&
               encoded["trace_info"]["analysis"]["verdict"] == "loss", "analysis in json");
+    check(encoded["trace"][1]["probe_log"][1] == json({{"at_ms", 1040.5}, {"rtt_ms", -1.0}}) &&
+              encoded["trace"][0]["probe_log"].empty(), "probe log in json");
     const auto decoded = encoded.get<ScanResult>();
     check(json(decoded) == encoded, "round trip");
     check(decoded.trace_info.has_value() && decoded.trace_info->serial_mode &&

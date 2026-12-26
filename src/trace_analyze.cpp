@@ -69,6 +69,77 @@ std::string retry_hint(const std::string& protocol) {
     return " TCP probes to an open port (--protocol tcp --destination-port 443) often get through.";
 }
 
+// Most of the lost probes of rows [first, last] sent in one short stretch of
+// time, whatever their TTL: an interruption or a limiter, not steady loss.
+struct LossBurst {
+    int lost = 0;    // in the burst; 0 = no burst
+    int total = 0;   // lost in all of these rows
+    double from_ms = 0;
+    double to_ms = 0;
+};
+
+LossBurst find_burst(const std::vector<const TraceHop*>& rows, std::size_t first, std::size_t last) {
+    struct Sample {
+        double at;
+        int ttl;
+        bool lost;
+    };
+    std::vector<Sample> samples;
+    LossBurst out;
+    for (std::size_t i = first; i <= last; ++i) {
+        const TraceHop& h = *rows[i];
+        if (!responding(h)) continue;
+        if (h.probe_log.size() != static_cast<std::size_t>(h.sent)) return {};
+        for (const TraceProbe& p : h.probe_log) {
+            if (!std::isfinite(p.at_ms) || p.at_ms < 0.0) return {};
+            const bool gone = !(p.rtt_ms >= 0.0);
+            samples.push_back({p.at_ms, h.ttl, gone});
+            if (gone) ++out.total;
+        }
+    }
+    std::stable_sort(samples.begin(), samples.end(), [](const Sample& x, const Sample& y) { return x.at < y.at; });
+    // The stretch with the largest surplus of lost over answered probes.
+    std::size_t begin = 0;
+    std::size_t best_begin = 0;
+    std::size_t best_end = 0;
+    int sum = 0;
+    int best = 0;
+    for (std::size_t i = 0; i < samples.size(); ++i) {
+        if (sum <= 0) {
+            sum = 0;
+            begin = i;
+        }
+        sum += samples[i].lost ? 1 : -1;
+        if (sum > best) {
+            best = sum;
+            best_begin = begin;
+            best_end = i + 1U;
+        }
+    }
+    std::vector<int> ttls;
+    int inside = 0;
+    for (std::size_t i = best_begin; i < best_end; ++i) {
+        if (!samples[i].lost) continue;
+        ++inside;
+        ttls.push_back(samples[i].ttl);
+    }
+    std::sort(ttls.begin(), ttls.end());
+    const auto hops = std::unique(ttls.begin(), ttls.end()) - ttls.begin();
+    const auto width = static_cast<int>(best_end - best_begin);
+    const auto answered = static_cast<int>(samples.size()) - out.total;
+    // Probes to three hops are hardly lost together by chance. The rest of the
+    // trace has to be mostly answered.
+    if (hops < 3 || 4 * inside < 3 * out.total || 4 * inside < 3 * width || answered < out.total) return {};
+    out.from_ms = samples[best_begin].at;
+    out.to_ms = samples[best_end - 1U].at;
+    // "Short" is at most half of the time these hops were probed.
+    if (2.0 * (out.to_ms - out.from_ms) > samples.back().at - samples.front().at) return {};
+    out.lost = inside;
+    return out;
+}
+
+std::string seconds(double value_ms) { return ms(value_ms / 1000.0) + " s"; }
+
 void add(TraceAnalysis& a, int ttl, const char* kind, const char* severity, std::string text) {
     a.findings.push_back(TraceFinding{ttl, kind, severity, std::move(text)});
 }
@@ -100,6 +171,7 @@ TraceAnalysis analyze_trace(const TraceReport& info, const std::vector<TraceHop>
     // Persistent loss: walking back from the destination, every responding
     // hop loses probes. Silent routers in between neither start nor break it.
     std::size_t loss_origin = kNone;
+    LossBurst burst;
     if (dest != kNone && lost(*rows[dest]) > 0) {
         loss_origin = dest;
         for (std::size_t j = dest; j-- > 0;) {
@@ -122,8 +194,19 @@ TraceAnalysis analyze_trace(const TraceReport& info, const std::vector<TraceHop>
             text += ".";
         } else {
             text = "Probes are lost from " + hop_name(rows[loss_origin]->ttl) + " (" +
-                   pct(loss_of(*rows[loss_origin])) + ") on to the destination (" + pct(loss_of(d)) +
-                   "): packet loss on the path starts there.";
+                   pct(loss_of(*rows[loss_origin])) + ") on to the destination (" + pct(loss_of(d)) + "): ";
+            burst = find_burst(rows, loss_origin, dest);
+            if (burst.lost > 0)
+                text += std::to_string(burst.lost) + " of the " + std::to_string(burst.total) + " lost probes were sent between " +
+                        seconds(burst.from_ms) + " and " + seconds(burst.to_ms) +
+                        " of the trace, the others were mostly answered. That is a short interruption or a device that "
+                        "limits these probes, not steady packet loss.";
+            else if (info.protocol == "icmp")
+                text += "packet loss on the path starts there, or a device there limits ICMP probes.";
+            else
+                text += "packet loss on the path starts there.";
+            if (info.protocol == "icmp")
+                text += " Compare with --protocol udp or a lower --rate: if those lose nothing, only ICMP is limited.";
         }
         if (d.sent < kFirmProbes)
             text += " Only " + std::to_string(d.sent) + " probes per hop: rerun with --probes " +
@@ -361,7 +444,7 @@ TraceAnalysis analyze_trace(const TraceReport& info, const std::vector<TraceHop>
         if (loss_origin != kNone) {
             a.verdict = "loss";
             a.summary += "; probes are lost from " + hop_name(rows[loss_origin]->ttl) + " on (destination " +
-                         pct(loss_of(d)) + ").";
+                         pct(loss_of(d)) + (burst.lost > 0 ? "), most of them in one short interval." : ").");
         } else {
             a.verdict = "clean";
             a.summary += "; no packet loss on the path.";

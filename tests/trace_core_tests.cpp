@@ -523,6 +523,10 @@ void expect_clean_path(const RunResult& r, int dest, int probes) {
     CHECK_RUN(r, static_cast<int>(r.rows.size()) == dest);
     for (const auto& row : r.rows) {
         CHECK_RUN(r, row.sent == probes && row.received == probes && row.loss_pct == 0.0);
+        CHECK_RUN(r, row.samples.size() == static_cast<std::size_t>(probes));
+        CHECK_RUN(r, row.ttl != 1 || row.samples.front().at_ms == 0.0);
+        for (std::size_t i = 0; i < row.samples.size(); ++i)
+            CHECK_RUN(r, row.samples[i].rtt_ms >= 0 && (i == 0U || row.samples[i].at_ms > row.samples[i - 1U].at_ms));
         CHECK_RUN(r, row.responders.size() == 1U);
         CHECK_RUN(r, row.responders[0].addr == trace::Address::v4(row.ttl == dest ? kTarget : router_addr(row.ttl)));
         CHECK_RUN(r, row.reached == (row.ttl == dest));

@@ -1012,6 +1012,23 @@ def sc_path_loss(lab):
     expect("Analysis: " in run.stdout and "! hop 3:" in run.stdout, run, "warning line on the terminal")
 
 
+def sc_loss_burst(lab):
+    """r1 drops one whole round of the probes for hops 2..4: every hop loses
+    one probe, but at the same time."""
+    build_topology()
+    nft("r1", "forward", "ip daddr %s numgen inc mod 1000 3-5 drop" % TARGET)
+    run = lab.trace(*FAST, "--max-hops", "4", "--probes", "5", "--no-mtu")
+    expect([h.get("received") for h in run.hops] == [5, 4, 4, 4], run, "received per hop")
+    for h in run.hops:
+        log = h["probe_log"]
+        expect(len(log) == 5 and [p["at_ms"] for p in log] == sorted(p["at_ms"] for p in log), run, "probe log %s" % log)
+        expect([i for i, p in enumerate(log) if p["rtt_ms"] < 0] == ([] if h["ttl"] == 1 else [1]), run, "lost round %s" % log)
+    expect_verdict(run, "loss", "most of them in one short interval")
+    loss = findings(run, "loss")
+    expect(len(loss) == 1 and "3 of the 3 lost probes" in loss[0]["text"] and "not steady packet loss" in loss[0]["text"],
+           run, "burst finding %r" % loss)
+
+
 # ---- IPv6
 
 def trace6(lab, *args):
@@ -1531,6 +1548,7 @@ SCENARIOS = {
     "rfc5837-icmp": lambda lab: sc_rfc5837(lab, "icmp"),
     "rate-limited-router": sc_rate_limited_router,
     "path-loss": sc_path_loss,
+    "loss-burst": sc_loss_burst,
     "pmtu": lambda lab: sc_pmtu(lab, False),
     "pmtu-black-hole": lambda lab: sc_pmtu_black_hole(lab, False),
     "pmtu-off": sc_pmtu_off,

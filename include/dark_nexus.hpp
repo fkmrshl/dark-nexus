@@ -188,6 +188,12 @@ struct TraceResponder {
     int quoted_ttl = -1;                     // TTL in the latest Time Exceeded quote; -1 without one
 };
 
+// One probe of a hop, in send order.
+struct TraceProbe {
+    double at_ms = 0.0;           // sent this long after the first probe of the trace
+    double rtt_ms = -1.0;         // -1: no answer
+};
+
 struct TraceHop {
     int ttl = 0;
     std::string addr;             // primary responder (most replies); "" without replies
@@ -206,6 +212,7 @@ struct TraceHop {
     std::string annotation;       // "!H", "!N", "!X", ... (Destination Unreachable)
     int mtu = 0;                  // of the link after this router, when it limits the path; 0 otherwise
     std::vector<TraceResponder> responders;
+    std::vector<TraceProbe> probe_log;  // the `sent` probes; empty in the continuous mode and older reports
 };
 
 // How a traceroute ran and why it stopped.
