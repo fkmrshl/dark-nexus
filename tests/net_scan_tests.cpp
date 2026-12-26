@@ -315,6 +315,32 @@ void test_normal_multi_host_execution() {
           "test1: zero fallback network stub calls");
 }
 
+// A LAN or loopback connect finishes in under 1 ms, so the probe reports 0 ms.
+void test_sub_millisecond_open_port_is_reported() {
+    g_cancel_token.cancelled.store(false, std::memory_order_relaxed);
+
+    NetScanDeps deps;
+    deps.pool_threads = 2U;
+    deps.first_host = 1;
+    deps.last_host = 1;
+    deps.ping_probe = [](const std::string&) -> std::string {
+        return "1 packets transmitted, 1 received\n";
+    };
+    deps.tcp_port_probe_ms = [](const std::string&, int port, int) -> std::pair<bool, int> {
+        return {port == 8080, 0};
+    };
+    deps.banner_probe = [](const std::string&, int, int) -> std::string { return "fast-banner"; };
+
+    std::ostringstream captured;
+    {
+        ScopedCoutRedirect redirect(captured.rdbuf());
+        net_scan_run("192.0.2", deps);
+    }
+    const std::string out = captured.str();
+    check(out.find("fast-banner") != std::string::npos && out.find("open ports: 1") != std::string::npos,
+          "fast port: an open port answering in 0 ms is reported");
+}
+
 void test_phase1_partial_submit_fault(bool throw_bad_alloc) {
     g_cancel_token.cancelled.store(false, std::memory_order_relaxed);
 
@@ -754,6 +780,7 @@ int main() {
     terminal::configure(terminal::ColorMode::Never);
 
     test_normal_multi_host_execution();
+    test_sub_millisecond_open_port_is_reported();
     test_phase1_partial_submit_fault(true);
     test_phase1_partial_submit_fault(false);
     test_phase2_partial_submit_fault(true);

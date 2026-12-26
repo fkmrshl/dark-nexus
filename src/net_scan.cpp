@@ -127,8 +127,8 @@ void net_scan_run(const std::string& subnet, const NetScanDeps& deps) {
                 futs2.push_back(pool.submit([&deps, &alive_hosts, &hosts_mtx, i, p] {
                     if (g_cancel_token.cancelled.load(std::memory_order_relaxed)) return;
                     if (!deps.tcp_port_probe_ms) return;
-                    auto [open, latency] = deps.tcp_port_probe_ms(alive_hosts[i]->ip, p, 400);
-                    if (!open || latency <= 0) return;
+                    // 0 ms is a valid latency: LAN and loopback connects take microseconds.
+                    if (!deps.tcp_port_probe_ms(alive_hosts[i]->ip, p, 400).first) return;
                     std::string b = deps.banner_probe
                         ? deps.banner_probe(alive_hosts[i]->ip, p, 1000)
                         : std::string{};
