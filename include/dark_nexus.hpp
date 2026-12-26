@@ -516,6 +516,8 @@ std::string resolve(const std::string& host);
 enum class ScanAddrFamily { Auto, IPv4, IPv6 };
 std::string resolve_for_scan(const std::string& host, ScanAddrFamily family = ScanAddrFamily::Auto);
 bool        tcp_probe(const std::string& ip, int port, int ms = 500);
+// True when the host answers on this port: it accepts or refuses the connection.
+bool        tcp_host_answers(const std::string& ip, int port, int ms = 500);
 bool        udp_probe(const std::string& ip, int port, int ms = 500);
 std::string smb_os_probe(const std::string& ip, int ms);
 std::string analyze_http_headers(const std::string& ip, int port, int ms);

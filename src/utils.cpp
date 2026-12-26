@@ -124,11 +124,12 @@ std::string resolve_for_scan(const std::string& host, ScanAddrFamily family) {
     return resolve_for_scan_impl(host, family, true);
 }
 
-bool tcp_probe(const std::string& ip, int port, int ms) {
-    if (port_is_cancelled()) return false;
+// 0: connected; an errno value: refused, unreachable or a local failure; -1: no answer in time.
+static int tcp_connect_error(const std::string& ip, int port, int ms) {
+    if (port_is_cancelled()) return -1;
     int af = InputGuard::is_valid_ipv6(ip) ? AF_INET6 : AF_INET;
     FdGuard fd(socket(af, SOCK_STREAM, 0));
-    if (fd.get() < 0) { return false; }
+    if (fd.get() < 0) return errno;
     if (af == AF_INET6) utils_enable_v6_dualstack_client(fd.get());
 
     sockaddr_storage ss{};
@@ -137,29 +138,40 @@ bool tcp_probe(const std::string& ip, int port, int ms) {
         auto* sa = reinterpret_cast<sockaddr_in6*>(&ss);
         sa->sin6_family = AF_INET6;
         sa->sin6_port = htons(static_cast<uint16_t>(port));
-        if (inet_pton(AF_INET6, ip.c_str(), &sa->sin6_addr) != 1) return false;
+        if (inet_pton(AF_INET6, ip.c_str(), &sa->sin6_addr) != 1) return EINVAL;
         slen = sizeof(sockaddr_in6);
     } else {
         auto* sa = reinterpret_cast<sockaddr_in*>(&ss);
         sa->sin_family = AF_INET;
         sa->sin_port = htons(static_cast<uint16_t>(port));
-        if (inet_pton(AF_INET, ip.c_str(), &sa->sin_addr) != 1) return false;
+        if (inet_pton(AF_INET, ip.c_str(), &sa->sin_addr) != 1) return EINVAL;
         slen = sizeof(sockaddr_in);
     }
     const int flags = fcntl(fd.get(), F_GETFL, 0);
-    if (flags < 0 || fcntl(fd.get(), F_SETFL, flags | O_NONBLOCK) < 0) return false;
-    const int cr = connect(fd.get(), reinterpret_cast<sockaddr*>(&ss), slen);
-    if (cr != 0 && errno != EINPROGRESS && errno != EINTR) return false;
-    short revents = 0;
-    if (cr != 0 && (port_poll_for(fd.get(), POLLOUT, ms, &revents) != PortWaitStatus::Ready ||
-                    (revents & (POLLERR | POLLNVAL)) != 0 ||
-                    (revents & POLLOUT) == 0)) {
-        return false;
+    if (flags < 0 || fcntl(fd.get(), F_SETFL, flags | O_NONBLOCK) < 0) return errno;
+    if (connect(fd.get(), reinterpret_cast<sockaddr*>(&ss), slen) != 0) {
+        if (errno != EINPROGRESS && errno != EINTR) return errno;
+        // A refused connection is Ready with POLLERR; SO_ERROR below names the reason.
+        short revents = 0;
+        if (port_poll_for(fd.get(), POLLOUT, ms, &revents) != PortWaitStatus::Ready ||
+            (revents & POLLNVAL) != 0 || (revents & (POLLOUT | POLLERR)) == 0) {
+            return -1;
+        }
     }
     int error = -1;
     socklen_t error_size = sizeof(error);
-    return getsockopt(fd.get(), SOL_SOCKET, SO_ERROR, &error, &error_size) == 0 &&
-           error_size == sizeof(error) && error == 0;
+    if (getsockopt(fd.get(), SOL_SOCKET, SO_ERROR, &error, &error_size) != 0 || error_size != sizeof(error))
+        return -1;
+    return error;
+}
+
+bool tcp_probe(const std::string& ip, int port, int ms) {
+    return tcp_connect_error(ip, port, ms) == 0;
+}
+
+bool tcp_host_answers(const std::string& ip, int port, int ms) {
+    const int error = tcp_connect_error(ip, port, ms);
+    return error == 0 || error == ECONNREFUSED;
 }
 
 static FdGuard tcp_socket_for(const std::string& ip) {

@@ -26,7 +26,7 @@ Unknown options, missing values, repeated or conflicting flags, and options that
 | `--subdomain` | Domain | Subdomain enumeration and optional enrichment |
 | `--dns` | Domain or IP | DNS records, bounded inspection and reverse PTR for IPs |
 | `--whois` | Domain or IP | WHOIS registration/allocation fields |
-| `--netscan` | IPv4 address | Host discovery and fixed-port inspection of the containing /24 |
+| `--netscan` | IPv4 address | Host discovery and fixed-port inspection of the containing /24. A host counts as alive when it answers `ping`, or accepts or refuses a TCP connection on one of the ports. A warning tells when `ping` does not work |
 | `--os-detect` | Hostname or IPv4 | OS fingerprint estimate |
 | `--traceroute` | Hostname or IP | Network path probes |
 | `--ip-intel` | Hostname or IP | IP context and quick port checks |

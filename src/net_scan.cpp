@@ -4,6 +4,7 @@
 #include "../include/net_scan.hpp"
 #include "../include/security.hpp"
 #include "../include/os_fingerprint.hpp"
+#include "process.hpp"
 
 void net_scan_run(const std::string& subnet, const NetScanDeps& deps) {
     print_header("NETWORK SCAN // " + subnet + ".0/24");
@@ -38,6 +39,8 @@ void net_scan_run(const std::string& subnet, const NetScanDeps& deps) {
     std::atomic<int> alive_c{0};
     std::vector<HostInfo*> alive_hosts;
     std::mutex hosts_mtx;
+    std::size_t ping_failures = 0U;   // guarded by hosts_mtx, like ping_error
+    std::string ping_error;
     const std::size_t pool_size = deps.pool_threads > 0U ? deps.pool_threads : 1U;
     ThreadPool pool(pool_size);
 
@@ -59,14 +62,19 @@ void net_scan_run(const std::string& subnet, const NetScanDeps& deps) {
         for (int i = first_host; i <= last_host; ++i) {
             const std::size_t slot = static_cast<std::size_t>(i - first_host);
             if (deps.before_submit) deps.before_submit(1, slot);
-            futs.push_back(pool.submit([&subnet, &deps, &hosts, &alive_c, i, slot] {
+            futs.push_back(pool.submit([&subnet, &deps, &hosts, &alive_c, &hosts_mtx, &ping_failures, &ping_error, i, slot] {
                 if (g_cancel_token.cancelled.load(std::memory_order_relaxed)) return;
                 const std::string ip = subnet + "." + std::to_string(i);
                 HostInfo& h = hosts[slot];
                 h.ip = ip;
 
-                const std::string pout = deps.ping_probe ? deps.ping_probe(ip) : std::string{};
-                const bool by_ping = pout.find("1 received") != std::string::npos;
+                PingResult ping = deps.ping_probe ? deps.ping_probe(ip) : PingResult{};
+                const bool by_ping = ping.alive;
+                if (!by_ping && !ping.error.empty()) {
+                    std::lock_guard<std::mutex> lk(hosts_mtx);
+                    ++ping_failures;
+                    if (ping_error.empty()) ping_error = std::move(ping.error);
+                }
                 bool alive = by_ping;
                 if (!alive && deps.tcp_discover_probe) {
                     for (int p : PROBE_PORTS) {
@@ -112,6 +120,18 @@ void net_scan_run(const std::string& subnet, const NetScanDeps& deps) {
                 }
             }
         }
+    }
+
+    if (ping_failures > 0U) {
+        const std::string text = "ping did not work for " + std::to_string(ping_failures) + " of " +
+            std::to_string(host_slots) + " addresses (" + sanitize(ping_error) +
+            "); they were checked by TCP only, so hosts may be missing";
+        std::cout << YELLOW << "\n  [!] " << text << "\n" << RESET;
+        {
+            std::lock_guard<std::mutex> lk(g_result_mtx);
+            g_result.warnings.push_back(text);
+        }
+        LOG_WARN("net_scan", text);
     }
 
     const int alive_count = alive_c.load(std::memory_order_relaxed);
@@ -169,6 +189,9 @@ void net_scan_run(const std::string& subnet, const NetScanDeps& deps) {
         }
     }
 
+    if (g_cancel_token.cancelled.load(std::memory_order_relaxed)) {
+        std::cout << BLOOD_RED << "  [!] scan interrupted - partial results\n\n" << RESET;
+    }
     std::cout << BLOOD_RED << "  results:\n\n" << RESET;
     int total_open = 0;
     for (auto* h : alive_hosts) {
@@ -185,7 +208,8 @@ void net_scan_run(const std::string& subnet, const NetScanDeps& deps) {
         }
         std::cout << BLOOD_RED << "  os: " << WHITE << h->os_guess << RESET << "\n";
 
-        if (h->ports.empty()) {
+        const bool all_checked = h->ports_checked == static_cast<int>(PROBE_PORTS.size());
+        if (h->ports.empty() && all_checked) {
             std::cout << BLOOD_RED << "  │  " << WHITE << "no open ports\n" << RESET;
         }
         for (const auto& entry : h->ports) {
@@ -194,6 +218,10 @@ void net_scan_run(const std::string& subnet, const NetScanDeps& deps) {
             if (!entry.banner.empty()) std::cout << "  " << entry.banner;
             std::cout << RESET << "\n";
             ++total_open;
+        }
+        if (!all_checked) {
+            std::cout << BLOOD_RED << "  │  " << WHITE << "checked " << h->ports_checked << " of "
+                      << PROBE_PORTS.size() << " ports\n" << RESET;
         }
         std::cout << BLOOD_RED << "  └" << std::string(36, '-') << RESET << "\n";
     }
@@ -208,10 +236,17 @@ void net_scan_run(const std::string& subnet, const NetScanDeps& deps) {
 void net_scan(const std::string& subnet) {
     NetScanDeps deps;
     deps.ping_probe = [](const std::string& ip) {
-        return safe_exec({"ping", "-c1", "-W1", "-q", ip}, 2);
+        // Exit status of ping: 0 a reply, 1 no reply, anything else a failure of ping itself.
+        const ProcessResult run = run_process({"ping", "-c1", "-W1", "-q", ip}, 2000, &g_cancel_token.cancelled);
+        PingResult result;
+        result.alive = run.code == 0;
+        if (run.cancelled || run.code == 0 || run.code == 1) return result;
+        result.error = run.timed_out ? "no result within 2 s" : run.err.substr(0, run.err.find('\n'));
+        if (result.error.empty()) result.error = "exit status " + std::to_string(run.code);
+        return result;
     };
     deps.tcp_discover_probe = [](const std::string& ip, int port, int timeout_ms) {
-        return tcp_probe(ip, port, timeout_ms);
+        return tcp_host_answers(ip, port, timeout_ms);
     };
     deps.reverse_dns_lookup = [](const std::string& ip) -> std::string {
         char hbuf[NI_MAXHOST] = {};

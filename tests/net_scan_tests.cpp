@@ -1,6 +1,7 @@
 #include "dark_nexus.hpp"
 #include "net_scan.hpp"
 #include "os_fingerprint.hpp"
+#include "process.hpp"
 #include "security.hpp"
 #include "terminal.hpp"
 
@@ -212,9 +213,9 @@ void test_normal_multi_host_execution() {
     deps.pool_threads = 4U;
     deps.first_host = 1;
     deps.last_host = 6;
-    deps.ping_probe = [](const std::string& ip) -> std::string {
+    deps.ping_probe = [](const std::string& ip) -> PingResult {
         if (ip == "192.0.2.1" || ip == "192.0.2.3") {
-            return "1 packets transmitted, 1 received, 0% packet loss\n";
+            return {true, {}};
         }
         return {};
     };
@@ -341,8 +342,8 @@ void test_sub_millisecond_open_port_is_reported() {
     deps.pool_threads = 2U;
     deps.first_host = 1;
     deps.last_host = 1;
-    deps.ping_probe = [](const std::string&) -> std::string {
-        return "1 packets transmitted, 1 received\n";
+    deps.ping_probe = [](const std::string&) -> PingResult {
+        return {true, {}};
     };
     deps.tcp_port_probe_ms = [](const std::string&, int port, int) -> std::pair<bool, int> {
         return {port == 8080, 0};
@@ -359,6 +360,65 @@ void test_sub_millisecond_open_port_is_reported() {
           "fast port: an open port answering in 0 ms is reported");
 }
 
+// The warning names the reason once and says how many addresses it concerns.
+void test_ping_failure_is_reported() {
+    g_cancel_token.cancelled.store(false, std::memory_order_relaxed);
+    g_result = ScanResult{};
+
+    NetScanDeps deps;
+    deps.pool_threads = 2U;
+    deps.first_host = 1;
+    deps.last_host = 3;
+    deps.ping_probe = [](const std::string& ip) -> PingResult {
+        if (ip == "192.0.2.3") return {};
+        return {false, "Cannot execute ping: fixture"};
+    };
+    deps.tcp_discover_probe = [](const std::string& ip, int, int) { return ip == "192.0.2.1"; };
+
+    std::ostringstream captured;
+    {
+        ScopedCoutRedirect redirect(captured.rdbuf());
+        net_scan_run("192.0.2", deps);
+    }
+    const std::string expected = "ping did not work for 2 of 3 addresses (Cannot execute ping: fixture)";
+    check(captured.str().find(expected) != std::string::npos, "ping failure: shown on screen");
+    check(g_result.warnings.size() == 1U && g_result.warnings[0].find(expected) == 0U,
+          "ping failure: one warning in the report");
+}
+
+// Ctrl+C in phase 2: the port in flight is not a checked port, found ports stay.
+void test_cancel_during_port_scan_keeps_partial_results() {
+    g_cancel_token.cancelled.store(false, std::memory_order_relaxed);
+    g_result = ScanResult{};
+
+    NetScanDeps deps;
+    deps.pool_threads = 1U;
+    deps.first_host = 1;
+    deps.last_host = 1;
+    deps.ping_probe = [](const std::string&) -> PingResult { return {true, {}}; };
+    deps.tcp_port_probe_ms = [](const std::string&, int port, int) -> std::pair<bool, int> {
+        if (port == 22) return {true, 1};
+        if (port == 23) g_cancel_token.cancelled.store(true, std::memory_order_relaxed);
+        return {false, 0};
+    };
+
+    std::ostringstream captured;
+    {
+        ScopedCoutRedirect redirect(captured.rdbuf());
+        net_scan_run("192.0.2", deps);
+    }
+    g_cancel_token.cancelled.store(false, std::memory_order_relaxed);
+    const std::string out = captured.str();
+    check(out.find("scan interrupted - partial results") != std::string::npos &&
+              out.find("checked 2 of 10 ports") != std::string::npos &&
+              out.find("no open ports") == std::string::npos,
+          "cancel: the screen says that the results are partial");
+    check(g_result.network_scan && g_result.network_scan->hosts.size() == 1U &&
+              g_result.network_scan->hosts[0].ports_checked == 2 &&
+              g_result.network_scan->hosts[0].ports.size() == 1U,
+          "cancel: the report keeps the host, its port and the checked count");
+}
+
 void test_phase1_partial_submit_fault(bool throw_bad_alloc) {
     g_cancel_token.cancelled.store(false, std::memory_order_relaxed);
 
@@ -371,11 +431,11 @@ void test_phase1_partial_submit_fault(bool throw_bad_alloc) {
     deps.pool_threads = 6U;
     deps.first_host = 1;
     deps.last_host = 16;
-    deps.ping_probe = [&](const std::string&) -> std::string {
+    deps.ping_probe = [&](const std::string&) -> PingResult {
         if (!latch.arrive_and_wait()) {
             latch_timeouts.fetch_add(1, std::memory_order_relaxed);
         }
-        return "1 packets transmitted, 1 received\n";
+        return {true, {}};
     };
     deps.reverse_dns_lookup = [&](const std::string& ip) -> std::string {
         completed.fetch_add(1, std::memory_order_acq_rel);
@@ -437,8 +497,8 @@ void test_phase2_partial_submit_fault(bool throw_bad_alloc) {
     deps.pool_threads = 8U;
     deps.first_host = 1;
     deps.last_host = 8;
-    deps.ping_probe = [](const std::string&) -> std::string {
-        return "1 packets transmitted, 1 received\n";
+    deps.ping_probe = [](const std::string&) -> PingResult {
+        return {true, {}};
     };
     deps.reverse_dns_lookup = [](const std::string& ip) -> std::string {
         return "h-" + ip;
@@ -578,7 +638,7 @@ void test_worker_exceptions_cancellation_and_fds() {
         deps.pool_threads = 4U;
         deps.first_host = 1;
         deps.last_host = 5;
-        deps.ping_probe = [](const std::string& ip) -> std::string {
+        deps.ping_probe = [](const std::string& ip) -> PingResult {
             if (ip == "192.0.2.1") {
                 throw std::runtime_error("phase1 \x1b[31mboom\nline2");
             }
@@ -586,7 +646,7 @@ void test_worker_exceptions_cancellation_and_fds() {
                 throw 7;
             }
             if (ip == "192.0.2.3" || ip == "192.0.2.4") {
-                return "1 packets transmitted, 1 received\n";
+                return {true, {}};
             }
             return {};
         };
@@ -659,9 +719,9 @@ void test_worker_exceptions_cancellation_and_fds() {
         deps.pool_threads = 4U;
         deps.first_host = 1;
         deps.last_host = 20;
-        deps.ping_probe = [&](const std::string&) -> std::string {
+        deps.ping_probe = [&](const std::string&) -> PingResult {
             ping_calls.fetch_add(1, std::memory_order_relaxed);
-            return "1 packets transmitted, 1 received\n";
+            return {true, {}};
         };
         deps.tcp_port_probe_ms = [&](const std::string&, int, int) -> std::pair<bool, int> {
             port_calls.fetch_add(1, std::memory_order_relaxed);
@@ -697,10 +757,10 @@ void test_exhaustive_oom_sweep() {
     deps.pool_threads = 4U;
     deps.first_host = 1;
     deps.last_host = 6;
-    deps.ping_probe = [](const std::string& ip) -> std::string {
+    deps.ping_probe = [](const std::string& ip) -> PingResult {
         if (ip == "192.0.2.1" || ip == "192.0.2.2" ||
             ip == "192.0.2.3" || ip == "192.0.2.4") {
-            return "1 packets transmitted, 1 received\n";
+            return {true, {}};
         }
         return {};
     };
@@ -779,9 +839,14 @@ std::string safe_exec(const std::vector<std::string>&, int) {
     return {};
 }
 
-bool tcp_probe(const std::string&, int, int) {
+bool tcp_host_answers(const std::string&, int, int) {
     g_unexpected_network_calls.fetch_add(1, std::memory_order_relaxed);
     return false;
+}
+
+ProcessResult run_process(const std::vector<std::string>&, int, const std::atomic<bool>*, std::size_t) {
+    g_unexpected_network_calls.fetch_add(1, std::memory_order_relaxed);
+    return {};
 }
 
 std::pair<bool, int> tcp_probe_ms(const std::string&, int, int) {
@@ -799,6 +864,8 @@ int main() {
 
     test_normal_multi_host_execution();
     test_sub_millisecond_open_port_is_reported();
+    test_ping_failure_is_reported();
+    test_cancel_during_port_scan_keeps_partial_results();
     test_phase1_partial_submit_fault(true);
     test_phase1_partial_submit_fault(false);
     test_phase2_partial_submit_fault(true);
