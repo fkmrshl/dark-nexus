@@ -167,6 +167,10 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TraceFilterMap, summary, finding
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TraceChange, kind, ttl_before, ttl_after, text)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(TraceDiff, summary, baseline, changes)
 
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(NetworkPort, port, service, banner)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(NetworkHost, ip, hostname, os_guess, found_by, ports_checked, ports)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(NetworkScanReport, subnet, probed_ports, hosts)
+
 inline void to_json(json& j, const PortScanReport& scan) {
     j = json{{"protocol", scan.protocol}, {"open_count", scan.open_count}, {"scanned_count", scan.scanned_count},
              {"filtered_ports", scan.filtered_ports}, {"filtered_count", scan.filtered_ports.size()},
@@ -238,6 +242,7 @@ namespace nlohmann {
                 j["subdomain_coverage"] = OutputWriter::subdomain_coverage(r);
             }
             if (r.port_scan) j["port_scan"] = *r.port_scan;
+            if (r.network_scan) j["network_scan"] = *r.network_scan;
             if (r.trace_info) j["trace_info"] = *r.trace_info;
             if (r.trace_filter) j["trace_filter"] = *r.trace_filter;
             if (r.trace_diff) j["trace_diff"] = *r.trace_diff;
@@ -270,6 +275,12 @@ namespace nlohmann {
                 r.port_scan = port_scan->get<PortScanReport>();
             } else {
                 r.port_scan.reset();
+            }
+            const auto network_scan = j.find("network_scan");
+            if (network_scan != j.end() && !network_scan->is_null()) {
+                r.network_scan = network_scan->get<NetworkScanReport>();
+            } else {
+                r.network_scan.reset();
             }
             j.at("subdomains").get_to(r.subdomains);
             r.subdomain_candidates = j.value("subdomain_candidates", std::vector<SubEntry>{});

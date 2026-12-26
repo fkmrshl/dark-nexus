@@ -169,6 +169,45 @@ bool test_port_scan_reports() {
     return true;
 }
 
+bool test_network_scan_reports() {
+    ScanResult report;
+    report.scan_type = "netscan";
+    report.target = "192.0.2.5";
+    if (json(report).contains("network_scan")) return false;
+    if (json(report).get<ScanResult>().network_scan) return false;
+
+    report.network_scan = NetworkScanReport{"192.0.2.0/24", {22, 8080}, {
+        {"192.0.2.5", "nas.example", "Linux", "ping", 2, {{22, "SSH", "=SSH \x1b[31m, \"fixture\""}, {8080, "HTTP-Alt", ""}}},
+        {"192.0.2.9", "", "unknown", "tcp", 1, {}}}};
+    const json expected = json::parse(R"({"subnet":"192.0.2.0/24","probed_ports":[22,8080],"hosts":[
+        {"ip":"192.0.2.5","hostname":"nas.example","os_guess":"Linux","found_by":"ping","ports_checked":2,
+         "ports":[{"port":22,"service":"SSH","banner":"=SSH \u001b[31m, \"fixture\""},
+                  {"port":8080,"service":"HTTP-Alt","banner":""}]},
+        {"ip":"192.0.2.9","hostname":"","os_guess":"unknown","found_by":"tcp","ports_checked":1,"ports":[]}]})");
+    const json encoded = json::parse(OutputWriter::to_json_str(report));
+    if (encoded.at("network_scan") != expected || !encoded.at("ports").empty()) return false;
+    if (json(encoded.get<ScanResult>()).at("network_scan") != expected) return false;
+
+    std::ostringstream csv_out, txt_out;
+    if (!OutputWriter::write_stream(report, csv_out, "csv") || !OutputWriter::write_stream(report, txt_out, "txt"))
+        return false;
+    for (const char* token : {"network_port,192.0.2.5,192.0.2.5:22,SSH,", "network_port,192.0.2.5,192.0.2.5:8080,HTTP-Alt,",
+                              "network_host,192.0.2.5,192.0.2.9,,", "\"\"host_count\"\":2"}) {
+        if (csv_out.str().find(token) == std::string::npos) return false;
+    }
+    if (csv_out.str().find("network_host,192.0.2.5,192.0.2.5,") != std::string::npos) return false;
+    for (const char* token : {"Network scan (192.0.2.0/24)", "192.0.2.5  [nas.example]  OS: Linux  found by: ping  ports checked: 2/2",
+                              "  22/tcp  SSH", "192.0.2.9  OS: unknown  found by: tcp  ports checked: 1/2"}) {
+        if (txt_out.str().find(token) == std::string::npos) return false;
+    }
+    if (txt_out.str().find('\x1b') != std::string::npos) return false;
+
+    report.errors = {"fixture"};
+    if (OutputWriter::completion_status(report, false) != "partial") return false;
+    report.network_scan->hosts.clear();
+    return OutputWriter::completion_status(report, false) == "failed";
+}
+
 bool test_port_scan_completion_status() {
     struct Fixture {
         const char* name;
@@ -784,6 +823,10 @@ int main() {
     if (!test_unicode_display()) return 1;
     if (!test_port_scan_reports()) {
         std::cerr << "Port Scan report serialization or compatibility check failed\n";
+        return 1;
+    }
+    if (!test_network_scan_reports()) {
+        std::cerr << "Network scan report check failed\n";
         return 1;
     }
     if (!test_port_scan_completion_status()) return 1;

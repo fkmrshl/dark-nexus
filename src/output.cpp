@@ -356,6 +356,20 @@ void csv_row(std::ostream& out, const std::string& type, const ScanResult& resul
         << csv(value) << ',' << csv(details.dump(-1, ' ', false, json::error_handler_t::replace)) << '\n';
 }
 
+// One row per open port; a host without open ports gets a row of its own.
+void write_network_scan_csv(const ScanResult& result, const NetworkScanReport& scan, std::ostream& out) {
+    for (const auto& host : scan.hosts) {
+        json details = host;
+        details.erase("ports");
+        if (host.ports.empty()) csv_row(out, "network_host", result, host.ip, host.hostname, details);
+        for (const auto& port : host.ports) {
+            details["port"] = port.port;
+            details["banner"] = port.banner;
+            csv_row(out, "network_port", result, host.ip + ":" + std::to_string(port.port), port.service, details);
+        }
+    }
+}
+
 void write_csv_report(const ScanResult& result, std::ostream& out) {
     out << "record_type,target,identifier,value,details\n";
     json metadata = {{"schema_version", result.schema_version}, {"resolved_ip", result.resolved_ip},
@@ -369,6 +383,10 @@ void write_csv_report(const ScanResult& result, std::ostream& out) {
         metadata["subdomain_coverage"] = OutputWriter::subdomain_coverage(result);
     }
     if (result.port_scan) metadata["port_scan"] = *result.port_scan;
+    if (result.network_scan)
+        metadata["network_scan"] = {{"subnet", result.network_scan->subnet},
+                                    {"probed_ports", result.network_scan->probed_ports},
+                                    {"host_count", result.network_scan->hosts.size()}};
     if (result.trace_info) metadata["trace_info"] = *result.trace_info;
     if (result.trace_filter) metadata["trace_filter"] = *result.trace_filter;
     if (result.trace_diff) metadata["trace_diff"] = *result.trace_diff;
@@ -384,6 +402,7 @@ void write_csv_report(const ScanResult& result, std::ostream& out) {
     if (!result.os_guess.empty()) csv_row(out, "os", result, result.resolved_ip, result.os_guess, json::object());
     for (const auto& port : result.ports)
         csv_row(out, "port", result, std::to_string(port.port), port.service, json(port));
+    if (result.network_scan) write_network_scan_csv(result, *result.network_scan, out);
     for (const auto& subdomain : result.subdomains)
         csv_row(out, "subdomain", result, subdomain.sub, subdomain.title, json(subdomain));
     for (const auto& candidate : result.subdomain_candidates)
@@ -504,6 +523,19 @@ void write_port_scan_text(const PortScanReport& scan, std::ostream& out) {
         << "  Speed: " << scan.ports_per_sec << " ports/sec\n";
 }
 
+void write_network_scan_text(const NetworkScanReport& scan, std::ostream& out) {
+    out << "\nNetwork scan (" << sanitize_display(scan.subnet) << ")\n  Hosts: " << scan.hosts.size() << '\n';
+    for (const auto& host : scan.hosts) {
+        out << sanitize_display(host.ip);
+        if (!host.hostname.empty()) out << "  [" << sanitize_display(host.hostname) << ']';
+        out << "  OS: " << sanitize_display(host.os_guess) << "  found by: " << sanitize_display(host.found_by)
+            << "  ports checked: " << host.ports_checked << '/' << scan.probed_ports.size() << '\n';
+        for (const auto& port : host.ports)
+            out << "  " << port.port << "/tcp  " << sanitize_display(port.service)
+                << "  " << sanitize_display(port.banner) << '\n';
+    }
+}
+
 void write_port_text(const PortEntry& p, std::ostream& out) {
     const auto write_field = [&](const char* label, const std::string& value) {
         if (!value.empty()) out << "  " << label << ": " << sanitize_display(value) << '\n';
@@ -567,6 +599,7 @@ void write_text_report(const ScanResult& r, std::ostream& out) {
             << "\nISP: " << sanitize_display(r.geo_isp) << "\nAS: " << sanitize_display(r.geo_as) << '\n';
     if (!r.os_guess.empty()) out << "\nOS: " << sanitize_display(r.os_guess) << '\n';
     if (r.port_scan) write_port_scan_text(*r.port_scan, out);
+    if (r.network_scan) write_network_scan_text(*r.network_scan, out);
     if (!r.ports.empty()) {
         out << "\nPorts\n";
         for (const auto& p : r.ports) write_port_text(p, out);
@@ -756,6 +789,7 @@ std::string OutputWriter::completion_status(const ScanResult& r, bool cancelled)
     if (r.errors.empty()) return "complete";
     if (!r.ports.empty() || !r.subdomains.empty() || !r.subdomain_candidates.empty() ||
         !r.trace.empty() || !r.dns_records.empty() || !r.whois_records.empty() ||
+        (r.network_scan && !r.network_scan->hosts.empty()) ||
         !r.open_ports.empty() || !r.os_guess.empty() || !r.geo_country.empty() || !r.geo_city.empty())
         return "partial";
     // Closed ports are counted in scanned_count and have no report rows.

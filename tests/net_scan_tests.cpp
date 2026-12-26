@@ -305,6 +305,24 @@ void test_normal_multi_host_execution() {
 
     const std::string linux_os = guess_os_from_ports({22, 80, 443});
     const std::string win_os = guess_os_from_ports({445, 3389, 5985});
+    check(g_result.network_scan.has_value(), "test1: the report has a network scan");
+    if (g_result.network_scan) {
+        const NetworkScanReport& scan = *g_result.network_scan;
+        check(scan.subnet == "192.0.2.0/24" && scan.probed_ports.size() == 10U && scan.hosts.size() == 3U,
+              "test1: report has the subnet, the probed ports and 3 hosts");
+        if (scan.hosts.size() == 3U) {
+            const NetworkHost& first = scan.hosts[0];
+            check(first.ip == "192.0.2.1" && first.hostname == "linux-box.example" && first.found_by == "ping" &&
+                      first.os_guess == linux_os && first.ports_checked == 10 && first.ports.size() == 3U &&
+                      first.ports[0].port == 22 && first.ports[0].service == "ssh" &&
+                      first.ports[0].banner == "SSH-2.0-OpenSSH_8.9",
+                  "test1: report keeps host details and open ports");
+            check(scan.hosts[1].found_by == "tcp" && scan.hosts[1].ports.size() == 3U,
+                  "test1: report tells a host found by TCP");
+            check(scan.hosts[2].ip == "192.0.2.3" && scan.hosts[2].ports.empty() && scan.hosts[2].ports_checked == 10,
+                  "test1: report keeps a host without open ports");
+        }
+    }
     check(out.find("os: " + linux_os) != std::string::npos &&
               out.find("os: " + win_os) != std::string::npos,
           "test1: OS guesses for Linux and Windows hosts rendered");

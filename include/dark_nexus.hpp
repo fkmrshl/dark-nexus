@@ -413,6 +413,27 @@ struct SubdomainDnsStats {
     SubdomainWordlistStats wordlist;
 };
 
+struct NetworkPort {
+    int port = 0;
+    std::string service;
+    std::string banner;
+};
+
+struct NetworkHost {
+    std::string ip;
+    std::string hostname;
+    std::string os_guess;
+    std::string found_by;         // ping, tcp
+    int ports_checked = 0;        // below probed_ports.size(): the scan stopped early
+    std::vector<NetworkPort> ports;
+};
+
+struct NetworkScanReport {
+    std::string subnet;
+    std::vector<int> probed_ports;
+    std::vector<NetworkHost> hosts;
+};
+
 struct ProtectedInputPath {
     std::string path;
     std::string description;
@@ -442,6 +463,7 @@ struct ScanResult {
     std::string os_guess;
     std::vector<PortEntry> ports;
     std::optional<PortScanReport> port_scan;
+    std::optional<NetworkScanReport> network_scan;
     std::vector<SubEntry> subdomains;
     std::vector<SubEntry> subdomain_candidates;
     SubdomainDnsStats subdomain_dns;
