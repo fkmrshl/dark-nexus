@@ -300,7 +300,7 @@ int main(int argc, char** argv) {
                            terminal::ColorMode::Auto;
         terminal::configure(color);
         if (options.help) { std::cout << cli::help(options.doctor ? "doctor" : options.module); return 0; }
-        if (options.version) { std::cout << "dark-nexus 2.1.0\n"; return 0; }
+        if (options.version) { std::cout << "dark-nexus " DARK_NEXUS_VERSION "\n"; return 0; }
         if (options.list_modules) { std::cout << cli::modules(); return 0; }
         if (options.doctor) {
             ignore_signal(SIGPIPE);

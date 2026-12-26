@@ -46,6 +46,7 @@
 #include <unordered_map>
 #include <optional>
 
+#include "version.hpp"
 #include "colors.hpp"
 #include "logger.hpp"
 #include "subdomain_profile.hpp"
@@ -421,7 +422,7 @@ class SubdomainReportLock;
 
 struct ScanResult {
     std::string schema_version = "3.0";
-    std::string tool_version = "dark-nexus/2.1.0";
+    std::string tool_version = "dark-nexus/" DARK_NEXUS_VERSION;
     std::string scan_type;
     std::string target;
     std::string resolved_ip;

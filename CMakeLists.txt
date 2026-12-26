@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.15)
-project(dark_nexus VERSION 2.1.0 LANGUAGES CXX C)
+project(dark_nexus VERSION 2.2.0 LANGUAGES CXX C)
+add_compile_definitions("$<$<COMPILE_LANGUAGE:CXX>:DARK_NEXUS_VERSION=\"${PROJECT_VERSION}\">")
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

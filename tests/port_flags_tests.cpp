@@ -5,6 +5,7 @@
 #include "port_vuln.hpp"
 #include "os_fingerprint.hpp"
 #include "security.hpp"
+#include "shared_edge.hpp"
 #include <cstdio>
 #include <fstream>
 #include <map>
@@ -2101,6 +2102,49 @@ int main() {
         }
     }
     reset();
+    {
+        // CDN addresses: the first and last of a range, its neighbours, both families.
+        const auto is = [](const char* address, const char* owner) {
+            const char* const found = shared_edge::owner(address);
+            return found != nullptr && std::string(found) == owner;
+        };
+        check(is("104.16.0.0", "Cloudflare") && is("104.23.255.255", "Cloudflare") && is("104.27.255.255", "Cloudflare") &&
+                  is("172.64.0.0", "Cloudflare") && is("172.71.255.255", "Cloudflare") && is("131.0.75.255", "Cloudflare") &&
+                  is("::ffff:104.16.0.1", "Cloudflare") && is("2606:4700::1", "Cloudflare") &&
+                  is("2a06:98c7:ffff::", "Cloudflare") && is("151.101.0.0", "Fastly") && is("2a04:4e43::1", "Fastly"),
+              "CDN ranges are recognized up to their bounds");
+        for (const char* address : {"104.15.255.255", "104.28.0.0", "172.63.255.255", "172.72.0.0", "131.0.76.0",
+                                    "151.102.0.0", "2606:4701::", "2a06:98c8::", "2a04:4e45::", "127.0.0.1", "::1",
+                                    "192.0.2.1", "2001:db8::1", "example.com", "", "104.16.0.0/13"})
+            check(shared_edge::owner(address) == nullptr, "not a CDN address");
+        bool canonical = true;
+        for (const auto& range : shared_edge::RANGES) {
+            const auto network = shared_edge::parse(range.network);
+            canonical = canonical && network.size != 0U && range.bits > 0 && range.bits < static_cast<int>(network.size * 8U);
+            for (int bit = range.bits; canonical && bit < static_cast<int>(network.size * 8U); ++bit)
+                canonical = ((network.value[static_cast<std::size_t>(bit / 8)] >> (7 - bit % 8)) & 1) == 0;
+        }
+        check(canonical, "CDN ranges are networks without host bits");
+    }
+    reset();
+    for (const bool cdn : {true, false}) {
+        // The scan itself runs on the stubs above; no packet leaves the test.
+        resolved_override = cdn ? "104.16.0.1" : "192.0.2.1";
+        overrides = PortScanOverrides{};
+        overrides.connect = true;
+        overrides.threads = 1;
+        overrides.http = overrides.tls = false;
+        output.str("");
+        port_scan("site.example", 0, 0, false, 3, {}, ScanAddrFamily::Auto, {80}, overrides);
+        const std::string text = "104.16.0.1 is a shared Cloudflare address";
+        const auto shown = output.str().find(text);
+        check(cdn ? g_result.warnings.size() == 1 && g_result.warnings[0].find(text) == 0 &&
+                        shown != std::string::npos && shown < output.str().find("PHASE 0")
+                  : g_result.warnings.empty() && shown == std::string::npos,
+              "a CDN target is reported before the first probe, other targets are not");
+        check(g_result.errors.empty() && connects.load() > 0, "the CDN warning does not stop the scan");
+        reset();
+    }
     {
         // Item 24: Preset consistency (TOP100 subset of TOP1000), deduplicated HTTP/TLS tables,
         // and UDP open|filtered terminology.

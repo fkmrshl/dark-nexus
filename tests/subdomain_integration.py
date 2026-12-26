@@ -5,11 +5,15 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+
+VERSION = re.search(r'^project\(\S+ VERSION ([0-9.]+)',
+                    (Path(__file__).resolve().parent.parent / 'CMakeLists.txt').read_text(), re.M).group(1)
 
 
 BINARY = str(Path(sys.argv.pop(1)).resolve())
@@ -96,7 +100,7 @@ class SubdomainPipelineTests(unittest.TestCase):
                 automatic = self.module_report()
                 self.assertEqual(automatic, canonical)
                 self.assertEqual(automatic['schema_version'], '3.0')
-                self.assertEqual(automatic['tool_version'], 'dark-nexus/2.1.0')
+                self.assertEqual(automatic['tool_version'], 'dark-nexus/' + VERSION)
                 self.assertNotIn('results', automatic)
                 expected_counts = {'resolved': len(report['subdomains']),
                                    'candidates': len(report['subdomain_candidates']),

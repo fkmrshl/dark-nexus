@@ -11,6 +11,7 @@
 #include "../include/dark_nexus.hpp"
 #include "../include/port_scan_engine.hpp"
 #include "../include/security.hpp"
+#include "../include/shared_edge.hpp"
 #include "../include/os_fingerprint.hpp"
 #include "../include/port_enrich.hpp"
 #include "../include/port_probe.hpp"
@@ -1185,6 +1186,18 @@ void port_scan(const std::string& ip, int start, int end_port, bool scan_udp, in
     }
 
     print_header("PORT SCAN // " + sanitize_display(scan_ip));
+
+    if (const char* const cdn = shared_edge::owner(scan_ip)) {
+        const std::string text = sanitize(scan_ip) + " is a shared " + cdn +
+            " address: the open ports are those of the CDN, not of the server behind the site, "
+            "and the owner of the site cannot permit a scan of it";
+        std::cout << YELLOW << "  [!] " << text << "\n" << RESET;
+        {
+            std::lock_guard<std::mutex> lk(g_result_mtx);
+            g_result.warnings.push_back(text);
+        }
+        LOG_WARN("port_scan", text);
+    }
 
     PortScanConfig cfg{};
     cfg.ip = scan_ip;

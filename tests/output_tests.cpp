@@ -851,7 +851,7 @@ int main() {
     const auto roundtrip = parsed.get<ScanResult>();
     if (roundtrip.subdomains.at(0).title != subdomain.title) return 1;
     if (json(roundtrip.subdomain_dns) != json(result.subdomain_dns) ||
-        parsed.at("tool_version") != "dark-nexus/2.1.0") return 1;
+        parsed.at("tool_version") != "dark-nexus/" DARK_NEXUS_VERSION) return 1;
     if (roundtrip.subdomains[0].stack != subdomain.stack ||
         roundtrip.subdomains[0].discovery_sources != subdomain.discovery_sources ||
         roundtrip.subdomains[0].doh_fallback != "used" ||

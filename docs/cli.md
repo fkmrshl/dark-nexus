@@ -156,6 +156,8 @@ dark-nexus --portscan 127.0.0.1 --top-ports 100 --exclude 21-25,80
 | `--tls` / `--no-tls` | Enable/disable optional TLS inspection (TCP only; default on) |
 | `--http` / `--no-http` | Enable/disable optional HTTP inspection (TCP only; default on) |
 
+A target address in a published Cloudflare or Fastly range gets a warning before the first probe, on the terminal and in the report's `warnings`: such an address serves many sites, so its open ports are those of the CDN, not of the server behind the site, and the site's owner cannot permit the scan. The scan continues. The ranges are built in (`include/shared_edge.hpp`), nothing is looked up; other CDNs are not recognized.
+
 Port numbers must be in `1..65535`. Lists are deduplicated, ranges must be ascending, and exclusions are applied after selection. Selecting no ports is an error. `--ports` and `--top-ports` are alternative selectors. `--udp` and `--connect` are mutually exclusive. Explicit `--retries`, `--tls`, and `--http` apply to TCP scans and cannot be combined with `--udp`; `--tls`/`--no-tls` and `--http`/`--no-http` are mutually exclusive pairs. Pairing an IPv4 literal with `--ipv6` or an IPv6 literal with `--ipv4` is rejected as a usage error (exit `2`) before opening `--log-file` or starting the scan.
 
 The preset names are historical, not port counts: `100` and `1000` select the existing built-in sorted lists (`46` and `268` ports, respectively, with `100` strictly included in `1000`). Use `--ports 1-65535` for an explicit complete port range. Higher timing profiles use more concurrency, higher per-scan rate limits, and shorter timeouts. Exact effective values depend on the profile and engine calibration.
